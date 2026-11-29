@@ -1,0 +1,18 @@
+Total Control — Third-Party Notices & Attributions
+
+1. PawnIO Modules (`assets/pawnio/IntelMSR.bin`, `LpcIO.bin`, `SmbusI801.bin`)
+   Copyright (C) 2023-2025 namazso & contributors (https://github.com/namazso/PawnIO.Modules)
+   Licensed under the GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later).
+   See `assets/pawnio/COPYING` for the full license text.
+
+2. Nuvoton NCT6687D register map reference
+   Informed by LibreHardwareMonitor (MPL-2.0) and the Linux `nct6683`/`nct6687d` drivers.
+
+3. MSI Mystic Light 185-byte HID & ENE SMBus protocol references
+   Informed by OpenRGB (https://gitlab.com/CalcProgrammer1/OpenRGB) protocol documentation.
+
+4. Fan curve & control loop domain engine
+   Adapted from the owner's clean-room Rust `fancontrol-library` (ThermalLab) build.
+
+5. PC Pulse local LAN protocol compatibility
+   Compatible with the owner's `StrokeDot/PCPulse` Windows & Android companion protocol.

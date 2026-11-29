@@ -1,0 +1,514 @@
+pub mod nct6687d;
+pub mod nvidia;
+pub mod pawnio;
+pub mod win_sys;
+
+use crate::core::config::AppConfig;
+use crate::core::engine::SmartCoolingEngine;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FanReading {
+    pub id: String,
+    pub label: String,
+    pub rpm: u32,
+    pub current_percent: f32,
+    pub target_percent: f32,
+    pub is_gpu: bool,
+    pub controllable: bool,
+    pub connected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ServiceConflicts {
+    pub fancontrol_running: bool,
+    pub mystic_light_running: bool,
+    pub lightkeeper_running: bool,
+    pub msi_center_running: bool,
+}
+
+impl ServiceConflicts {
+    pub fn has_fan_conflict(&self) -> bool {
+        self.fancontrol_running
+    }
+
+    pub fn has_rgb_conflict(&self) -> bool {
+        self.mystic_light_running || self.lightkeeper_running
+    }
+
+    pub fn summary(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.fancontrol_running {
+            out.push("FanControl.Service is running — stop or uninstall FanControl before enabling fan takeover.".into());
+        }
+        if self.mystic_light_running || self.lightkeeper_running {
+            out.push("MSI Mystic Light / LightKeeperService is running — disable them before enabling RGB takeover.".into());
+        }
+        if self.msi_center_running {
+            out.push("MSI Center Service is running.".into());
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemIdentity {
+    pub computer_name: String,
+    pub motherboard_vendor: String,
+    pub motherboard_model: String,
+    pub motherboard_rev: String,
+    pub bios_version: String,
+    pub bios_date: String,
+    pub cpu_name: String,
+    pub gpu_name: String,
+}
+
+impl Default for SystemIdentity {
+    fn default() -> Self {
+        Self {
+            computer_name: "My PC".into(),
+            motherboard_vendor: "MSI".into(),
+            motherboard_model: "PRO B760M-A WIFI (MS-7D99)".into(),
+            motherboard_rev: "2.0".into(),
+            bios_version: "A.D0".into(),
+            bios_date: "08/02/2025".into(),
+            cpu_name: "Intel Core i7-14700KF".into(),
+            gpu_name: "NVIDIA GeForce RTX 4070 Ti SUPER".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryPoint {
+    pub cpu_pct: f32,
+    pub gpu_pct: f32,
+    pub ram_pct: f32,
+    pub vram_pct: f32,
+    pub cpu_temp_c: f32,
+    pub gpu_temp_c: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareSnapshot {
+    pub timestamp: DateTime<Utc>,
+    pub identity: SystemIdentity,
+    pub cpu_usage_pct: f32,
+    pub cpu_temp_c: Option<f32>,
+    pub motherboard_temp_c: Option<f32>,
+    pub vrm_temp_c: Option<f32>,
+    pub ram_usage_pct: f32,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+    pub gpu_name: Option<String>,
+    pub gpu_usage_pct: Option<f32>,
+    pub gpu_temp_c: Option<f32>,
+    pub gpu_power_w: Option<f32>,
+    pub vram_used_mb: Option<f32>,
+    pub vram_total_mb: Option<f32>,
+    pub net_down_mbs: f32,
+    pub net_up_mbs: f32,
+    pub fans: Vec<FanReading>,
+    pub conflicts: ServiceConflicts,
+    pub pawnio_available: bool,
+    pub nct6687d_available: bool,
+    pub nvml_available: bool,
+    pub emergency_cooling: bool,
+    pub active_alerts: Vec<String>,
+}
+
+impl Default for HardwareSnapshot {
+    fn default() -> Self {
+        Self {
+            timestamp: Utc::now(),
+            identity: SystemIdentity::default(),
+            cpu_usage_pct: 0.0,
+            cpu_temp_c: None,
+            motherboard_temp_c: None,
+            vrm_temp_c: None,
+            ram_usage_pct: 0.0,
+            ram_used_gb: 0.0,
+            ram_total_gb: 32.0,
+            gpu_name: None,
+            gpu_usage_pct: None,
+            gpu_temp_c: None,
+            gpu_power_w: None,
+            vram_used_mb: None,
+            vram_total_mb: None,
+            net_down_mbs: 0.0,
+            net_up_mbs: 0.0,
+            fans: Vec::new(),
+            conflicts: ServiceConflicts::default(),
+            pawnio_available: false,
+            nct6687d_available: false,
+            nvml_available: false,
+            emergency_cooling: false,
+            active_alerts: Vec::new(),
+        }
+    }
+}
+
+impl HardwareSnapshot {
+    pub fn vram_usage_pct(&self) -> f32 {
+        match (self.vram_used_mb, self.vram_total_mb) {
+            (Some(u), Some(t)) if t > 0.0 => ((u / t) * 100.0).clamp(0.0, 100.0),
+            _ => 0.0,
+        }
+    }
+}
+
+/// Multi-resolution ring buffer storing 1-second samples up to 1 hour (3600 points).
+#[derive(Debug, Clone)]
+pub struct TelemetryHistory {
+    samples: VecDeque<TelemetryPoint>,
+    capacity: usize,
+}
+
+impl TelemetryHistory {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            samples: VecDeque::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    pub fn push(&mut self, point: TelemetryPoint) {
+        if self.samples.len() >= self.capacity {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(point);
+    }
+
+    /// Return up to `max_points` downsampled evenly across the trailing `window_secs`.
+    pub fn window(&self, window_secs: usize, max_points: usize) -> Vec<TelemetryPoint> {
+        let len = self.samples.len();
+        if len == 0 || max_points == 0 {
+            return Vec::new();
+        }
+        let take = len.min(window_secs.max(1));
+        let start = len - take;
+        if take <= max_points {
+            return self.samples.iter().skip(start).cloned().collect();
+        }
+        let step = take as f32 / max_points as f32;
+        (0..max_points)
+            .map(|i| {
+                let idx = start + ((i as f32 * step) as usize).min(take - 1);
+                self.samples[idx].clone()
+            })
+            .collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+}
+
+pub struct HardwareManager {
+    win_sampler: win_sys::WindowsSystemSampler,
+    pawn: Option<pawnio::PawnIo>,
+    nct: Option<nct6687d::Nct6687d>,
+    nvml: Option<nvidia::NvidiaMonitor>,
+    identity: SystemIdentity,
+    cooling: SmartCoolingEngine,
+    pub last_snapshot: HardwareSnapshot,
+    pub history: TelemetryHistory,
+    tick_counter: u64,
+    cached_conflicts: ServiceConflicts,
+}
+
+impl HardwareManager {
+    pub fn new() -> Self {
+        let identity = win_sys::read_system_identity();
+        let pawn = pawnio::PawnIo::open().ok();
+        let nct = pawn
+            .as_ref()
+            .and_then(|p| nct6687d::Nct6687d::probe(p).ok());
+        let nvml = nvidia::NvidiaMonitor::open().ok();
+        let conflicts = win_sys::check_service_conflicts();
+
+        let mut mgr = Self {
+            win_sampler: win_sys::WindowsSystemSampler::new(),
+            pawn,
+            nct,
+            nvml,
+            identity,
+            cooling: SmartCoolingEngine::new(),
+            last_snapshot: HardwareSnapshot::default(),
+            history: TelemetryHistory::new(3600),
+            tick_counter: 0,
+            cached_conflicts: conflicts,
+        };
+        mgr.last_snapshot.identity = mgr.identity.clone();
+        mgr.last_snapshot.pawnio_available = mgr.pawn.is_some();
+        mgr.last_snapshot.nct6687d_available = mgr.nct.is_some();
+        mgr.last_snapshot.nvml_available = mgr.nvml.is_some();
+        mgr.last_snapshot.conflicts = mgr.cached_conflicts.clone();
+        mgr
+    }
+
+    pub fn pawnio(&self) -> Option<&pawnio::PawnIo> {
+        self.pawn.as_ref()
+    }
+
+    pub fn poll_and_apply(&mut self, cfg: &AppConfig) -> HardwareSnapshot {
+        self.tick_counter += 1;
+        if self.tick_counter % 10 == 1 {
+            self.cached_conflicts = win_sys::check_service_conflicts();
+        }
+
+        let sys = self.win_sampler.sample();
+        let cpu_temp = self
+            .pawn
+            .as_ref()
+            .and_then(|p| p.read_intel_package_temp_c().ok());
+
+        let (mb_temp, vrm_temp, nct_fans) = match (&self.pawn, &self.nct) {
+            (Some(p), Some(nct)) => {
+                let readings = nct.read_sensors(p);
+                (readings.system_temp_c, readings.vrm_temp_c, readings.fans)
+            }
+            _ => (None, None, Vec::new()),
+        };
+
+        let gpu = self.nvml.as_ref().and_then(|n| n.sample().ok());
+        if let Some(ref g) = gpu {
+            if !g.name.is_empty() {
+                self.identity.gpu_name = g.name.clone();
+            }
+        }
+
+        let profile = cfg.active_profile();
+        self.cooling.clear_emergency_flag();
+
+        let mut fans = Vec::new();
+
+        // Motherboard fans (NCT6687D)
+        if !nct_fans.is_empty() {
+            for f in &nct_fans {
+                if f.index >= 2 && f.rpm == 0 {
+                    // Hide unpopulated System Fan headers automatically (keep CPU & Pump always visible)
+                    continue;
+                }
+                let id = format!("nct6687d/{}", f.index);
+                let chan_cfg = cfg.fan_channels.iter().find(|c| c.id == id);
+                let label = chan_cfg
+                    .map(|c| c.label.clone())
+                    .unwrap_or_else(|| f.default_name.to_string());
+                let (manual, manual_pct, min_p, max_p, su, sd, start_p, stop_p) = chan_cfg
+                    .map(|c| {
+                        (
+                            c.manual_override,
+                            c.manual_percent,
+                            c.min_percent,
+                            c.max_percent,
+                            c.step_up,
+                            c.step_down,
+                            c.start_percent,
+                            c.stop_percent,
+                        )
+                    })
+                    .unwrap_or((false, 45.0, 20.0, 100.0, 8.0, 6.0, 25.0, 15.0));
+
+                let target = self.cooling.compute_channel(
+                    &id,
+                    false,
+                    profile.cooling_mode,
+                    &profile.custom_curve.cpu_points,
+                    &profile.custom_curve.gpu_points,
+                    &profile.custom_curve.hysteresis,
+                    manual,
+                    manual_pct,
+                    cpu_temp,
+                    gpu.as_ref().and_then(|g| g.temp_c),
+                    Some(f.rpm),
+                    min_p,
+                    max_p,
+                    su,
+                    sd,
+                    start_p,
+                    stop_p,
+                );
+
+                // Write to hardware ONLY if user explicitly enabled fan control AND FanControl.Service is not conflicting
+                if cfg.enable_fan_control && !self.cached_conflicts.fancontrol_running {
+                    if let (Some(p), Some(nct)) = (&self.pawn, &mut self.nct) {
+                        let _ = nct.set_fan_duty(p, f.index, target);
+                    }
+                }
+
+                fans.push(FanReading {
+                    id,
+                    label,
+                    rpm: f.rpm,
+                    current_percent: f.duty_percent,
+                    target_percent: target,
+                    is_gpu: false,
+                    controllable: true,
+                    connected: f.rpm > 0 || f.index < 2,
+                });
+            }
+        }
+
+        // GPU fans (NVML)
+        if let Some(ref g) = gpu {
+            for (idx, gf) in g.fans.iter().enumerate() {
+                let id = format!("nvapi/{idx}");
+                let chan_cfg = cfg.fan_channels.iter().find(|c| c.id == id);
+                let label = chan_cfg
+                    .map(|c| c.label.clone())
+                    .unwrap_or_else(|| format!("GPU Fan {}", idx + 1));
+                let (manual, manual_pct, min_p, max_p, su, sd, start_p, stop_p) = chan_cfg
+                    .map(|c| {
+                        (
+                            c.manual_override,
+                            c.manual_percent,
+                            c.min_percent,
+                            c.max_percent,
+                            c.step_up,
+                            c.step_down,
+                            c.start_percent,
+                            c.stop_percent,
+                        )
+                    })
+                    .unwrap_or((false, 40.0, 0.0, 100.0, 8.0, 8.0, 30.0, 20.0));
+
+                let target = self.cooling.compute_channel(
+                    &id,
+                    true,
+                    profile.cooling_mode,
+                    &profile.custom_curve.cpu_points,
+                    &profile.custom_curve.gpu_points,
+                    &profile.custom_curve.hysteresis,
+                    manual,
+                    manual_pct,
+                    cpu_temp,
+                    g.temp_c,
+                    gf.rpm,
+                    min_p,
+                    max_p,
+                    su,
+                    sd,
+                    start_p,
+                    stop_p,
+                );
+
+                if cfg.enable_fan_control && !self.cached_conflicts.fancontrol_running {
+                    if let Some(nv) = &self.nvml {
+                        let _ = nv.set_fan_duty(idx as u32, target.round() as u32);
+                    }
+                }
+
+                fans.push(FanReading {
+                    id,
+                    label,
+                    rpm: gf.rpm.unwrap_or(0),
+                    current_percent: gf.duty_percent as f32,
+                    target_percent: target,
+                    is_gpu: true,
+                    controllable: true,
+                    connected: true,
+                });
+            }
+        }
+
+        let mut active_alerts = Vec::new();
+        if cfg.alerts.enabled {
+            if let Some(ct) = cpu_temp {
+                if ct >= cfg.alerts.cpu_high_temp_c {
+                    active_alerts.push(format!(
+                        "High CPU temperature: {:.0}°C (limit {:.0}°C)",
+                        ct, cfg.alerts.cpu_high_temp_c
+                    ));
+                }
+            }
+            if let Some(gt) = gpu.as_ref().and_then(|g| g.temp_c) {
+                if gt >= cfg.alerts.gpu_high_temp_c {
+                    active_alerts.push(format!(
+                        "High GPU temperature: {:.0}°C (limit {:.0}°C)",
+                        gt, cfg.alerts.gpu_high_temp_c
+                    ));
+                }
+            }
+        }
+
+        let snap = HardwareSnapshot {
+            timestamp: Utc::now(),
+            identity: self.identity.clone(),
+            cpu_usage_pct: sys.cpu_usage_pct,
+            cpu_temp_c: cpu_temp,
+            motherboard_temp_c: mb_temp,
+            vrm_temp_c: vrm_temp,
+            ram_usage_pct: sys.ram_usage_pct,
+            ram_used_gb: sys.ram_used_gb,
+            ram_total_gb: sys.ram_total_gb,
+            gpu_name: gpu.as_ref().map(|g| g.name.clone()),
+            gpu_usage_pct: gpu.as_ref().and_then(|g| g.usage_pct),
+            gpu_temp_c: gpu.as_ref().and_then(|g| g.temp_c),
+            gpu_power_w: gpu.as_ref().and_then(|g| g.power_w),
+            vram_used_mb: gpu.as_ref().and_then(|g| g.vram_used_mb),
+            vram_total_mb: gpu.as_ref().and_then(|g| g.vram_total_mb),
+            net_down_mbs: sys.net_down_mbs,
+            net_up_mbs: sys.net_up_mbs,
+            fans,
+            conflicts: self.cached_conflicts.clone(),
+            pawnio_available: self.pawn.is_some(),
+            nct6687d_available: self.nct.is_some(),
+            nvml_available: self.nvml.is_some(),
+            emergency_cooling: self.cooling.emergency_active,
+            active_alerts,
+        };
+
+        self.history.push(TelemetryPoint {
+            cpu_pct: snap.cpu_usage_pct,
+            gpu_pct: snap.gpu_usage_pct.unwrap_or(0.0),
+            ram_pct: snap.ram_usage_pct,
+            vram_pct: snap.vram_usage_pct(),
+            cpu_temp_c: snap.cpu_temp_c.unwrap_or(0.0),
+            gpu_temp_c: snap.gpu_temp_c.unwrap_or(0.0),
+        });
+
+        self.last_snapshot = snap.clone();
+        snap
+    }
+
+    /// Restore motherboard and GPU fans back to automatic BIOS/driver defaults on clean exit.
+    pub fn restore_fans_to_default(&mut self) {
+        if let (Some(p), Some(nct)) = (&self.pawn, &mut self.nct) {
+            nct.restore_all_defaults(p);
+        }
+        if let Some(nv) = &self.nvml {
+            nv.restore_all_defaults();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_history_ring_buffer_and_downsampling() {
+        let mut h = TelemetryHistory::new(100);
+        for i in 0..150 {
+            h.push(TelemetryPoint {
+                cpu_pct: i as f32,
+                gpu_pct: 50.0,
+                ram_pct: 40.0,
+                vram_pct: 30.0,
+                cpu_temp_c: 45.0,
+                gpu_temp_c: 55.0,
+            });
+        }
+        assert_eq!(h.len(), 100);
+        let w = h.window(60, 20);
+        assert_eq!(w.len(), 20);
+        assert!((w[0].cpu_pct - 90.0).abs() < 1.0);
+        assert!((w[19].cpu_pct - 147.0).abs() < 4.0);
+    }
+}

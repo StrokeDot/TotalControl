@@ -1,0 +1,603 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+pub const EMERGENCY_CPU_TEMP_C: f32 = 92.0;
+pub const EMERGENCY_GPU_TEMP_C: f32 = 86.0;
+pub const DEFAULT_HYSTERESIS_UP: f64 = 2.0;
+pub const DEFAULT_HYSTERESIS_DOWN: f64 = 2.0;
+pub const DEFAULT_RESPONSE_UP: i32 = 1;
+pub const DEFAULT_RESPONSE_DOWN: i32 = 2;
+pub const START_SPIN_UP_TIMEOUT: i32 = 6;
+pub const START_SPIN_UP_KICK: f32 = 3.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CoolingMode {
+    Quiet,
+    Balanced,
+    Performance,
+    Custom,
+}
+
+impl CoolingMode {
+    pub const ALL: [CoolingMode; 4] = [
+        CoolingMode::Quiet,
+        CoolingMode::Balanced,
+        CoolingMode::Performance,
+        CoolingMode::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CoolingMode::Quiet => "Quiet (Auto)",
+            CoolingMode::Balanced => "Balanced (Auto)",
+            CoolingMode::Performance => "Performance (Auto)",
+            CoolingMode::Custom => "Custom Curve",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            CoolingMode::Quiet => "Quiet",
+            CoolingMode::Balanced => "Balanced",
+            CoolingMode::Performance => "Performance",
+            CoolingMode::Custom => "Custom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CurvePoint {
+    pub temp_c: f32,
+    pub percent: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HysteresisConfig {
+    pub hysteresis_up: f64,
+    pub hysteresis_down: f64,
+    pub response_time_up: i32,
+    pub response_time_down: i32,
+    pub ignore_at_limits: bool,
+}
+
+impl Default for HysteresisConfig {
+    fn default() -> Self {
+        Self {
+            hysteresis_up: DEFAULT_HYSTERESIS_UP,
+            hysteresis_down: DEFAULT_HYSTERESIS_DOWN,
+            response_time_up: DEFAULT_RESPONSE_UP,
+            response_time_down: DEFAULT_RESPONSE_DOWN,
+            ignore_at_limits: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResponseTime {
+    automatic_reset: bool,
+    count: i32,
+    pub value: i32,
+}
+
+impl ResponseTime {
+    pub fn new(automatic_reset: bool, value: i32) -> Self {
+        Self {
+            automatic_reset,
+            count: 0,
+            value: value.max(1),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.count = 0;
+    }
+
+    pub fn trigger(&mut self) -> bool {
+        self.count += 1;
+        let fired = self.count >= self.value;
+        if fired && self.automatic_reset {
+            self.reset();
+        }
+        fired
+    }
+}
+
+/// Asymmetric hysteresis gate adapted from the clean-room `fancontrol-library` Rust engine.
+#[derive(Debug, Clone)]
+pub struct Hysteresis {
+    up: ResponseTime,
+    down: ResponseTime,
+    latched: Option<f64>,
+    pub config: HysteresisConfig,
+}
+
+impl Hysteresis {
+    pub fn new(config: HysteresisConfig) -> Self {
+        let up = ResponseTime::new(true, config.response_time_up);
+        let down = ResponseTime::new(true, config.response_time_down);
+        Self {
+            up,
+            down,
+            latched: None,
+            config,
+        }
+    }
+
+    pub fn set_config(&mut self, config: HysteresisConfig) {
+        if self.config != config {
+            self.up.value = config.response_time_up.max(1);
+            self.down.value = config.response_time_down.max(1);
+            self.config = config;
+            self.reset();
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.up.reset();
+        self.down.reset();
+        self.latched = None;
+    }
+
+    pub fn latched_temp(&self) -> Option<f32> {
+        self.latched.map(|v| v as f32)
+    }
+
+    pub fn trigger(&mut self, current_temp: f32, is_outside_limits: bool) -> bool {
+        let current = current_temp as f64;
+        let Some(prev) = self.latched else {
+            self.latched = Some(current);
+            return true;
+        };
+
+        let (up_fired, down_fired) = if is_outside_limits && self.config.ignore_at_limits {
+            (self.up.trigger(), self.down.trigger())
+        } else if current - prev >= self.config.hysteresis_up {
+            self.down.reset();
+            (self.up.trigger(), false)
+        } else if prev - current >= self.config.hysteresis_down {
+            self.up.reset();
+            (false, self.down.trigger())
+        } else {
+            self.up.reset();
+            self.down.reset();
+            (false, false)
+        };
+
+        if up_fired || down_fired {
+            self.latched = Some(current);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Evaluate a sorted piecewise-linear fan curve, returning `(duty_percent, is_outside_limits)`.
+pub fn evaluate_curve(points: &[CurvePoint], temp_c: f32) -> (f32, bool) {
+    if points.is_empty() {
+        return (50.0, true);
+    }
+    if points.len() == 1 {
+        return (points[0].percent.clamp(0.0, 100.0), true);
+    }
+    let first = points[0];
+    if temp_c <= first.temp_c {
+        return (first.percent.clamp(0.0, 100.0), true);
+    }
+    let last = points[points.len() - 1];
+    if temp_c >= last.temp_c {
+        return (last.percent.clamp(0.0, 100.0), true);
+    }
+
+    for pair in points.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        if temp_c <= b.temp_c {
+            let span = b.temp_c - a.temp_c;
+            if span.abs() < f32::EPSILON {
+                return (a.percent.clamp(0.0, 100.0), false);
+            }
+            let t = ((temp_c - a.temp_c) / span).clamp(0.0, 1.0);
+            let out = a.percent + (b.percent - a.percent) * t;
+            return (out.clamp(0.0, 100.0), false);
+        }
+    }
+    (last.percent.clamp(0.0, 100.0), true)
+}
+
+/// Built-in automatic curves for CPU/Pump/Case and GPU fans.
+pub fn preset_cpu_curve(mode: CoolingMode) -> Vec<CurvePoint> {
+    match mode {
+        CoolingMode::Quiet => vec![
+            CurvePoint { temp_c: 35.0, percent: 30.0 },
+            CurvePoint { temp_c: 55.0, percent: 42.0 },
+            CurvePoint { temp_c: 70.0, percent: 60.0 },
+            CurvePoint { temp_c: 82.0, percent: 82.0 },
+            CurvePoint { temp_c: 90.0, percent: 100.0 },
+        ],
+        CoolingMode::Balanced | CoolingMode::Custom => vec![
+            CurvePoint { temp_c: 35.0, percent: 38.0 },
+            CurvePoint { temp_c: 50.0, percent: 50.0 },
+            CurvePoint { temp_c: 65.0, percent: 68.0 },
+            CurvePoint { temp_c: 76.0, percent: 85.0 },
+            CurvePoint { temp_c: 85.0, percent: 100.0 },
+        ],
+        CoolingMode::Performance => vec![
+            CurvePoint { temp_c: 30.0, percent: 50.0 },
+            CurvePoint { temp_c: 48.0, percent: 66.0 },
+            CurvePoint { temp_c: 62.0, percent: 82.0 },
+            CurvePoint { temp_c: 75.0, percent: 95.0 },
+            CurvePoint { temp_c: 82.0, percent: 100.0 },
+        ],
+    }
+}
+
+pub fn preset_gpu_curve(mode: CoolingMode) -> Vec<CurvePoint> {
+    match mode {
+        CoolingMode::Quiet => vec![
+            CurvePoint { temp_c: 45.0, percent: 0.0 },
+            CurvePoint { temp_c: 52.0, percent: 32.0 },
+            CurvePoint { temp_c: 68.0, percent: 55.0 },
+            CurvePoint { temp_c: 78.0, percent: 75.0 },
+            CurvePoint { temp_c: 85.0, percent: 100.0 },
+        ],
+        CoolingMode::Balanced | CoolingMode::Custom => vec![
+            CurvePoint { temp_c: 40.0, percent: 30.0 },
+            CurvePoint { temp_c: 55.0, percent: 46.0 },
+            CurvePoint { temp_c: 68.0, percent: 68.0 },
+            CurvePoint { temp_c: 78.0, percent: 85.0 },
+            CurvePoint { temp_c: 84.0, percent: 100.0 },
+        ],
+        CoolingMode::Performance => vec![
+            CurvePoint { temp_c: 35.0, percent: 45.0 },
+            CurvePoint { temp_c: 52.0, percent: 65.0 },
+            CurvePoint { temp_c: 65.0, percent: 82.0 },
+            CurvePoint { temp_c: 76.0, percent: 100.0 },
+        ],
+    }
+}
+
+pub fn preset_hysteresis(mode: CoolingMode) -> HysteresisConfig {
+    match mode {
+        CoolingMode::Quiet => HysteresisConfig {
+            hysteresis_up: 2.5,
+            hysteresis_down: 3.0,
+            response_time_up: 2,
+            response_time_down: 3,
+            ignore_at_limits: true,
+        },
+        CoolingMode::Balanced | CoolingMode::Custom => HysteresisConfig {
+            hysteresis_up: 2.0,
+            hysteresis_down: 2.5,
+            response_time_up: 1,
+            response_time_down: 2,
+            ignore_at_limits: true,
+        },
+        CoolingMode::Performance => HysteresisConfig {
+            hysteresis_up: 1.5,
+            hysteresis_down: 2.5,
+            response_time_up: 1,
+            response_time_down: 2,
+            ignore_at_limits: true,
+        },
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChannelControllerState {
+    pub current_percent: f32,
+    pub target_percent: f32,
+    pub spin_up_ticks: i32,
+    pub hysteresis: Hysteresis,
+    pub latched_output: f32,
+}
+
+impl ChannelControllerState {
+    pub fn new(initial_percent: f32, hysteresis_cfg: HysteresisConfig) -> Self {
+        Self {
+            current_percent: initial_percent.clamp(0.0, 100.0),
+            target_percent: initial_percent.clamp(0.0, 100.0),
+            spin_up_ticks: 0,
+            hysteresis: Hysteresis::new(hysteresis_cfg),
+            latched_output: initial_percent.clamp(0.0, 100.0),
+        }
+    }
+
+    /// Compute the next smooth duty percentage with asymmetric slew-rate limiting and spin-up boost.
+    pub fn step_towards(
+        &mut self,
+        raw_target: f32,
+        paired_rpm: Option<u32>,
+        min_pct: f32,
+        max_pct: f32,
+        step_up: f32,
+        step_down: f32,
+        start_pct: f32,
+        stop_pct: f32,
+        emergency: bool,
+    ) -> f32 {
+        if emergency {
+            self.target_percent = 100.0;
+            self.current_percent = 100.0;
+            self.spin_up_ticks = 0;
+            return 100.0;
+        }
+
+        let clamped_target = raw_target.clamp(min_pct.min(max_pct), max_pct.clamp(0.0, 100.0));
+        self.target_percent = clamped_target;
+
+        let effective_stop = if start_pct > 0.0 && (stop_pct <= 0.0 || stop_pct >= start_pct) {
+            (start_pct - 1.0).max(0.0)
+        } else {
+            stop_pct.max(0.0)
+        };
+
+        let fan_stopped = paired_rpm.is_some_and(|rpm| rpm == 0) || self.current_percent <= effective_stop;
+        if fan_stopped && clamped_target > effective_stop && start_pct > 0.0 {
+            if self.spin_up_ticks < START_SPIN_UP_TIMEOUT {
+                self.spin_up_ticks += 1;
+                self.current_percent = clamped_target.max(start_pct).clamp(0.0, 100.0);
+                return self.current_percent;
+            } else if paired_rpm == Some(0) {
+                self.current_percent = (self.current_percent + START_SPIN_UP_KICK).clamp(0.0, 100.0);
+                return self.current_percent;
+            }
+        } else {
+            self.spin_up_ticks = 0;
+        }
+
+        let delta = (clamped_target - self.current_percent)
+            .clamp(-step_down.abs().max(1.0), step_up.abs().max(1.0));
+        let mut next = (self.current_percent + delta).clamp(0.0, 100.0);
+
+        if clamped_target <= effective_stop && next <= effective_stop && min_pct <= effective_stop {
+            next = 0.0;
+        }
+
+        self.current_percent = next;
+        next
+    }
+}
+
+/// Coordinates automatic temperature-driven fan targets across all detected fan channels.
+#[derive(Debug, Default)]
+pub struct SmartCoolingEngine {
+    states: HashMap<String, ChannelControllerState>,
+    pub emergency_active: bool,
+}
+
+impl SmartCoolingEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn compute_channel(
+        &mut self,
+        channel_id: &str,
+        is_gpu_channel: bool,
+        mode: CoolingMode,
+        custom_cpu: &[CurvePoint],
+        custom_gpu: &[CurvePoint],
+        custom_hyst: &HysteresisConfig,
+        manual_override: bool,
+        manual_percent: f32,
+        cpu_temp_c: Option<f32>,
+        gpu_temp_c: Option<f32>,
+        paired_rpm: Option<u32>,
+        min_pct: f32,
+        max_pct: f32,
+        step_up: f32,
+        step_down: f32,
+        start_pct: f32,
+        stop_pct: f32,
+    ) -> f32 {
+        let cpu_emergency = cpu_temp_c.is_some_and(|t| t >= EMERGENCY_CPU_TEMP_C);
+        let gpu_emergency = gpu_temp_c.is_some_and(|t| t >= EMERGENCY_GPU_TEMP_C);
+        let emergency = if is_gpu_channel {
+            gpu_emergency
+        } else {
+            cpu_emergency || gpu_emergency
+        };
+        if emergency {
+            self.emergency_active = true;
+        }
+
+        let hyst_cfg = if mode == CoolingMode::Custom {
+            custom_hyst.clone()
+        } else {
+            preset_hysteresis(mode)
+        };
+
+        let state = self
+            .states
+            .entry(channel_id.to_string())
+            .or_insert_with(|| ChannelControllerState::new(40.0, hyst_cfg.clone()));
+        state.hysteresis.set_config(hyst_cfg);
+
+        let desired = if manual_override {
+            manual_percent.clamp(0.0, 100.0)
+        } else {
+            // Automatic smart source selection:
+            // GPU fans track GPU core temp; CPU/Pump/Case fans track CPU temp (or max(CPU, GPU) for case cooling)
+            let source_temp = if is_gpu_channel {
+                gpu_temp_c.unwrap_or(50.0)
+            } else {
+                match (cpu_temp_c, gpu_temp_c) {
+                    (Some(c), Some(g)) if channel_id.contains("sys") || channel_id.contains("pump") => {
+                        c.max(g - 5.0)
+                    }
+                    (Some(c), _) => c,
+                    (None, Some(g)) => g,
+                    (None, None) => 50.0,
+                }
+            };
+
+            let curve = if mode == CoolingMode::Custom {
+                if is_gpu_channel { custom_gpu } else { custom_cpu }
+            } else if is_gpu_channel {
+                &preset_gpu_curve(mode)
+            } else {
+                &preset_cpu_curve(mode)
+            };
+
+            let (raw_duty, outside) = evaluate_curve(curve, source_temp);
+            if state.hysteresis.trigger(source_temp, outside) {
+                state.latched_output = raw_duty;
+            }
+            state.latched_output
+        };
+
+        state.step_towards(
+            desired,
+            paired_rpm,
+            min_pct,
+            max_pct,
+            step_up,
+            step_down,
+            start_pct,
+            stop_pct,
+            emergency,
+        )
+    }
+
+    pub fn clear_emergency_flag(&mut self) {
+        self.emergency_active = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curve_interpolates_and_clamps_correctly() {
+        let curve = vec![
+            CurvePoint { temp_c: 40.0, percent: 20.0 },
+            CurvePoint { temp_c: 80.0, percent: 80.0 },
+        ];
+        assert_eq!(evaluate_curve(&curve, 30.0), (20.0, true));
+        assert_eq!(evaluate_curve(&curve, 60.0), (50.0, false));
+        assert_eq!(evaluate_curve(&curve, 90.0), (80.0, true));
+    }
+
+    #[test]
+    fn smart_cooling_ramps_up_when_hot_and_cools_down_smoothly() {
+        let mut eng = SmartCoolingEngine::new();
+        let hyst = HysteresisConfig::default();
+
+        // Warm idle: 40C -> Balanced curve ~42%
+        let mut duty = 0.0;
+        for _ in 0..8 {
+            duty = eng.compute_channel(
+                "nct6687d/0",
+                false,
+                CoolingMode::Balanced,
+                &[],
+                &[],
+                &hyst,
+                false,
+                40.0,
+                Some(40.0),
+                Some(38.0),
+                Some(1200),
+                20.0,
+                100.0,
+                8.0,
+                6.0,
+                25.0,
+                15.0,
+            );
+        }
+        assert!((duty - 42.0).abs() < 1.5, "idle duty expected ~42%, got {duty}");
+
+        // Under load: 76C -> Balanced curve 85%
+        for _ in 0..10 {
+            duty = eng.compute_channel(
+                "nct6687d/0",
+                false,
+                CoolingMode::Balanced,
+                &[],
+                &[],
+                &hyst,
+                false,
+                40.0,
+                Some(76.0),
+                Some(65.0),
+                Some(2400),
+                20.0,
+                100.0,
+                8.0,
+                6.0,
+                25.0,
+                15.0,
+            );
+        }
+        assert!((duty - 85.0).abs() < 1.0, "load duty expected 85%, got {duty}");
+
+        // Cool back down to 40C -> spins back down smoothly after response delay
+        for _ in 0..15 {
+            duty = eng.compute_channel(
+                "nct6687d/0",
+                false,
+                CoolingMode::Balanced,
+                &[],
+                &[],
+                &hyst,
+                false,
+                40.0,
+                Some(40.0),
+                Some(38.0),
+                Some(1800),
+                20.0,
+                100.0,
+                8.0,
+                6.0,
+                25.0,
+                15.0,
+            );
+        }
+        assert!((duty - 42.0).abs() < 1.5, "cooldown duty expected ~42%, got {duty}");
+    }
+
+    #[test]
+    fn thermal_emergency_overrides_manual_low_setting() {
+        let mut eng = SmartCoolingEngine::new();
+        let hyst = HysteresisConfig::default();
+        let duty = eng.compute_channel(
+            "nct6687d/0",
+            false,
+            CoolingMode::Quiet,
+            &[],
+            &[],
+            &hyst,
+            true,
+            25.0, // user forced manual 25%
+            Some(94.0), // emergency!
+            Some(50.0),
+            Some(900),
+            20.0,
+            100.0,
+            8.0,
+            6.0,
+            25.0,
+            15.0,
+        );
+        assert_eq!(duty, 100.0);
+        assert!(eng.emergency_active);
+    }
+
+    #[test]
+    fn hysteresis_blocks_small_jitter() {
+        let mut h = Hysteresis::new(HysteresisConfig {
+            hysteresis_up: 3.0,
+            hysteresis_down: 3.0,
+            response_time_up: 1,
+            response_time_down: 1,
+            ignore_at_limits: true,
+        });
+        assert!(h.trigger(50.0, false));
+        assert!(!h.trigger(51.5, false));
+        assert!(!h.trigger(48.5, false));
+        assert!(h.trigger(53.2, false));
+    }
+}

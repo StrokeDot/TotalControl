@@ -1,0 +1,282 @@
+//! Nuvoton NCT6687D Super I/O EC-space fan & temperature driver over signed PawnIO `LpcIO.bin`.
+//! Register map verified against LibreHardwareMonitor's `Nct677X.cs` for MSI PRO B760M-A WIFI (`MS-7D99`).
+
+use crate::core::hardware::pawnio::{NamedBusMutex, PawnIo};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const EC_PAGE_OFFSET: u16 = 0x04;
+const EC_INDEX_OFFSET: u16 = 0x05;
+const EC_DATA_OFFSET: u16 = 0x06;
+const EC_PAGE_RELEASE: u8 = 0xFF;
+
+const NCT6687D_CHIP_ID_HI: u8 = 0xD5;
+const NCT6687D_CHIP_ID_LO_MASK: u8 = 0xF0;
+const NCT6687D_CHIP_ID_LO_VAL: u8 = 0x90; // 0xD59x = NCT6687D
+
+const FAN_RPM_REGS: [u16; 8] = [0x140, 0x142, 0x144, 0x146, 0x148, 0x14A, 0x14C, 0x14E];
+const FAN_PWM_OUT_REGS: [u16; 8] = [0x160, 0x161, 0x162, 0x163, 0x164, 0x165, 0x166, 0x167];
+const FAN_PWM_CMD_REGS: [u16; 8] = [0xA28, 0xA29, 0xA2A, 0xA2B, 0xA2C, 0xA2D, 0xA2E, 0xA2F];
+const FAN_CONTROL_MODE_REG: u16 = 0xA00;
+const FAN_PWM_REQUEST_REG: u16 = 0xA01;
+const FAN_CFG_REQUEST: u8 = 0x80;
+const FAN_CFG_COMPLETE: u8 = 0x40;
+
+const TEMP_SYSTEM_REG: u16 = 0x102;
+const TEMP_MOS_VRM_REG: u16 = 0x104;
+
+pub const FAN_NAMES: [&str; 8] = [
+    "CPU Fan",
+    "Pump Fan",
+    "System Fan #1",
+    "System Fan #2",
+    "System Fan #3",
+    "System Fan #4",
+    "System Fan #5",
+    "System Fan #6",
+];
+
+#[derive(Debug, Clone)]
+pub struct NctFanReading {
+    pub index: usize,
+    pub default_name: &'static str,
+    pub rpm: u32,
+    pub duty_percent: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NctSensorReadings {
+    pub system_temp_c: Option<f32>,
+    pub vrm_temp_c: Option<f32>,
+    pub fans: Vec<NctFanReading>,
+}
+
+pub struct Nct6687d {
+    base_port: u16,
+    saved_mode_bits: [Option<u8>; 8],
+    saved_pwm_cmd: [Option<u8>; 8],
+}
+
+impl Nct6687d {
+    /// Probes LPC slots 0 (`0x2E`) and 1 (`0x4E`) for an NCT6687D Super I/O chip (read-only probe).
+    pub fn probe(pawn: &PawnIo) -> Result<Self, String> {
+        let _lock = NamedBusMutex::acquire_isa(100)
+            .ok_or_else(|| "Timed out acquiring ISA bus mutex".to_string())?;
+
+        for slot in [0u64, 1u64] {
+            let port = if slot == 0 { 0x2Eu64 } else { 0x4Eu64 };
+            pawn.exec_lpc("ioctl_select_slot", &[slot], &mut [])?;
+            // Enter Nuvoton extended function mode: write 0x87 twice to register port
+            pawn.exec_lpc("ioctl_pio_outb", &[port, 0x87], &mut [])?;
+            pawn.exec_lpc("ioctl_pio_outb", &[port, 0x87], &mut [])?;
+
+            let mut id_out = [0u64; 1];
+            let ok = pawn.exec_lpc("ioctl_superio_inw", &[0x20], &mut id_out).is_ok();
+            let chip_id = id_out[0] as u16;
+            let hi = (chip_id >> 8) as u8;
+            let lo = (chip_id & 0xFF) as u8;
+
+            if ok && hi == NCT6687D_CHIP_ID_HI && (lo & NCT6687D_CHIP_ID_LO_MASK) == NCT6687D_CHIP_ID_LO_VAL {
+                // Select LDN 0x0B (EC / Hardware Monitor) and read base address register 0x60
+                pawn.exec_lpc("ioctl_superio_outb", &[0x07, 0x0B], &mut [])?;
+                let mut bar_out = [0u64; 1];
+                pawn.exec_lpc("ioctl_superio_inw", &[0x60], &mut bar_out)?;
+                let base_port = (bar_out[0] as u16) & 0xFFF8;
+
+                // Register BARs inside LpcIO so pio_inb/pio_outb are permitted on this BAR
+                pawn.exec_lpc("ioctl_find_bars", &[], &mut [])?;
+                // Exit extended function mode
+                let _ = pawn.exec_lpc("ioctl_pio_outb", &[port, 0xAA], &mut []);
+
+                if base_port >= 0x100 && base_port != 0xFFF8 {
+                    return Ok(Self {
+                        base_port,
+                        saved_mode_bits: [None; 8],
+                        saved_pwm_cmd: [None; 8],
+                    });
+                }
+            }
+            let _ = pawn.exec_lpc("ioctl_pio_outb", &[port, 0xAA], &mut []);
+        }
+
+        Err("NCT6687D Super I/O not found".into())
+    }
+
+    fn read_ec_byte(&self, pawn: &PawnIo, address: u16) -> Result<u8, String> {
+        let page = (address >> 8) as u64;
+        let index = (address & 0xFF) as u64;
+        let page_port = (self.base_port + EC_PAGE_OFFSET) as u64;
+        let idx_port = (self.base_port + EC_INDEX_OFFSET) as u64;
+        let data_port = (self.base_port + EC_DATA_OFFSET) as u64;
+
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut out = [0u64; 1];
+        loop {
+            pawn.exec_lpc("ioctl_pio_inb", &[page_port], &mut out)?;
+            if (out[0] as u8) == EC_PAGE_RELEASE || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        if (out[0] as u8) != EC_PAGE_RELEASE {
+            pawn.exec_lpc("ioctl_pio_outb", &[page_port, EC_PAGE_RELEASE as u64], &mut [])?;
+        }
+
+        pawn.exec_lpc("ioctl_pio_outb", &[page_port, page], &mut [])?;
+        pawn.exec_lpc("ioctl_pio_outb", &[idx_port, index], &mut [])?;
+        pawn.exec_lpc("ioctl_pio_inb", &[data_port], &mut out)?;
+        let val = out[0] as u8;
+        let _ = pawn.exec_lpc("ioctl_pio_outb", &[page_port, EC_PAGE_RELEASE as u64], &mut []);
+        Ok(val)
+    }
+
+    fn write_ec_byte(&self, pawn: &PawnIo, address: u16, value: u8) -> Result<(), String> {
+        let page = (address >> 8) as u64;
+        let index = (address & 0xFF) as u64;
+        let page_port = (self.base_port + EC_PAGE_OFFSET) as u64;
+        let idx_port = (self.base_port + EC_INDEX_OFFSET) as u64;
+        let data_port = (self.base_port + EC_DATA_OFFSET) as u64;
+
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut out = [0u64; 1];
+        loop {
+            pawn.exec_lpc("ioctl_pio_inb", &[page_port], &mut out)?;
+            if (out[0] as u8) == EC_PAGE_RELEASE || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        if (out[0] as u8) != EC_PAGE_RELEASE {
+            pawn.exec_lpc("ioctl_pio_outb", &[page_port, EC_PAGE_RELEASE as u64], &mut [])?;
+        }
+
+        pawn.exec_lpc("ioctl_pio_outb", &[page_port, page], &mut [])?;
+        pawn.exec_lpc("ioctl_pio_outb", &[idx_port, index], &mut [])?;
+        pawn.exec_lpc("ioctl_pio_outb", &[data_port, value as u64], &mut [])?;
+        let _ = pawn.exec_lpc("ioctl_pio_outb", &[page_port, EC_PAGE_RELEASE as u64], &mut []);
+        Ok(())
+    }
+
+    pub fn read_sensors(&self, pawn: &PawnIo) -> NctSensorReadings {
+        let Some(_lock) = NamedBusMutex::acquire_isa(50) else {
+            return NctSensorReadings::default();
+        };
+
+        let read_temp = |reg: u16| -> Option<f32> {
+            let hi = self.read_ec_byte(pawn, reg).ok()? as i8 as f32;
+            let lo = self.read_ec_byte(pawn, reg + 1).ok()?;
+            let t = hi + 0.5 * ((lo >> 7) & 1) as f32;
+            if (0.0..=125.0).contains(&t) { Some(t) } else { None }
+        };
+
+        let mut fans = Vec::with_capacity(8);
+        for i in 0..8 {
+            let hi = self.read_ec_byte(pawn, FAN_RPM_REGS[i]).unwrap_or(0);
+            let lo = self.read_ec_byte(pawn, FAN_RPM_REGS[i] + 1).unwrap_or(0);
+            let rpm = decode_nct6687_rpm(hi, lo);
+            let pwm_raw = self.read_ec_byte(pawn, FAN_PWM_OUT_REGS[i]).unwrap_or(0);
+            let duty_percent = pwm_byte_to_percent(pwm_raw);
+            fans.push(NctFanReading {
+                index: i,
+                default_name: FAN_NAMES[i],
+                rpm,
+                duty_percent,
+            });
+        }
+
+        NctSensorReadings {
+            system_temp_c: read_temp(TEMP_SYSTEM_REG),
+            vrm_temp_c: read_temp(TEMP_MOS_VRM_REG),
+            fans,
+        }
+    }
+
+    /// Sets manual PWM duty (0–100%) on fan channel `0..8`, saving original BIOS mode on first write.
+    pub fn set_fan_duty(&mut self, pawn: &PawnIo, index: usize, percent: f32) -> Result<(), String> {
+        if index >= 8 {
+            return Err("Fan index out of range".into());
+        }
+        let _lock = NamedBusMutex::acquire_isa(100)
+            .ok_or_else(|| "Timed out acquiring ISA bus mutex".to_string())?;
+
+        let bit_mask = 1u8 << index;
+        if self.saved_mode_bits[index].is_none() {
+            let orig_mode = self.read_ec_byte(pawn, FAN_CONTROL_MODE_REG)?;
+            let orig_cmd = self.read_ec_byte(pawn, FAN_PWM_CMD_REGS[index])?;
+            self.saved_mode_bits[index] = Some(orig_mode & bit_mask);
+            self.saved_pwm_cmd[index] = Some(orig_cmd);
+        }
+
+        let pwm = percent_to_pwm_byte(percent);
+        self.write_ec_byte(pawn, FAN_PWM_REQUEST_REG, FAN_CFG_REQUEST)?;
+        thread::sleep(Duration::from_millis(50));
+
+        let mode = self.read_ec_byte(pawn, FAN_CONTROL_MODE_REG)?;
+        self.write_ec_byte(pawn, FAN_CONTROL_MODE_REG, mode | bit_mask)?;
+        self.write_ec_byte(pawn, FAN_PWM_CMD_REGS[index], pwm)?;
+
+        self.write_ec_byte(pawn, FAN_PWM_REQUEST_REG, FAN_CFG_COMPLETE)?;
+        thread::sleep(Duration::from_millis(50));
+        Ok(())
+    }
+
+    pub fn restore_all_defaults(&mut self, pawn: &PawnIo) {
+        let Some(_lock) = NamedBusMutex::acquire_isa(150) else {
+            return;
+        };
+        for i in 0..8 {
+            if let (Some(orig_bit), Some(orig_cmd)) = (self.saved_mode_bits[i], self.saved_pwm_cmd[i]) {
+                let bit_mask = 1u8 << i;
+                if let Ok(mode) = self.read_ec_byte(pawn, FAN_CONTROL_MODE_REG) {
+                    let restored = (mode & !bit_mask) | orig_bit;
+                    let _ = self.write_ec_byte(pawn, FAN_CONTROL_MODE_REG, restored);
+                    let _ = self.write_ec_byte(pawn, FAN_PWM_REQUEST_REG, FAN_CFG_REQUEST);
+                    thread::sleep(Duration::from_millis(50));
+                    let _ = self.write_ec_byte(pawn, FAN_PWM_CMD_REGS[i], orig_cmd);
+                    let _ = self.write_ec_byte(pawn, FAN_PWM_REQUEST_REG, FAN_CFG_COMPLETE);
+                    thread::sleep(Duration::from_millis(50));
+                }
+                self.saved_mode_bits[i] = None;
+                self.saved_pwm_cmd[i] = None;
+            }
+        }
+    }
+}
+
+pub fn decode_nct6687_rpm(hi: u8, lo: u8) -> u32 {
+    let raw = ((hi as u32) << 8) | (lo as u32);
+    if raw == 0xFFFF || raw == 0xFFF8 || raw < 100 {
+        0
+    } else {
+        raw
+    }
+}
+
+pub fn percent_to_pwm_byte(percent: f32) -> u8 {
+    ((percent.clamp(0.0, 100.0) / 100.0) * 255.0).round() as u8
+}
+
+pub fn pwm_byte_to_percent(pwm: u8) -> f32 {
+    ((pwm as f32 / 255.0) * 1000.0).round() / 10.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pwm_conversion_bounds() {
+        assert_eq!(percent_to_pwm_byte(0.0), 0);
+        assert_eq!(percent_to_pwm_byte(50.0), 128);
+        assert_eq!(percent_to_pwm_byte(100.0), 255);
+        assert_eq!(percent_to_pwm_byte(140.0), 255);
+        assert!((pwm_byte_to_percent(128) - 50.2).abs() < 0.2);
+    }
+
+    #[test]
+    fn rpm_decoder_filters_disconnected_sentinels() {
+        assert_eq!(decode_nct6687_rpm(0xFF, 0xFF), 0);
+        assert_eq!(decode_nct6687_rpm(0x00, 0x00), 0);
+        assert_eq!(decode_nct6687_rpm(0x05, 0x8C), 1420);
+    }
+}
