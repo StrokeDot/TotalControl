@@ -79,18 +79,8 @@ pub fn build_window_icon() -> egui::IconData {
     }
 }
 
-/// Paints the owner's logo texture inside `rect` with a soft neon halo behind it.
-pub fn paint_logo_image(painter: &Painter, rect: Rect, tex: &TextureHandle, with_glow: bool) {
-    if with_glow {
-        let c = rect.center();
-        let r = rect.width().min(rect.height()) * 0.56;
-        painter.circle_filled(c, r * 1.15, Color32::from_rgba_unmultiplied(168, 85, 247, 22));
-        painter.circle_filled(
-            c + vec2(r * 0.14, r * 0.10),
-            r * 0.78,
-            Color32::from_rgba_unmultiplied(34, 211, 238, 20),
-        );
-    }
+/// Paints the owner's crisp Total Control logo cleanly (zero clunky flat circles behind it).
+pub fn paint_logo_image(painter: &Painter, rect: Rect, tex: &TextureHandle, _with_glow: bool) {
     painter.image(
         tex.id(),
         rect,

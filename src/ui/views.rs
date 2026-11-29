@@ -22,10 +22,76 @@ use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Ui, vec2};
 pub fn render_cooling_page(app: &mut TotalControlApp, ui: &mut Ui) {
     ui.label(RichText::new("Cooling & Smart Auto Fans").size(22.0).strong());
     ui.label(
-        RichText::new("Fans automatically ramp up as temperatures rise and spin down quietly as temperatures fall — zero manual setup required.")
+        RichText::new("Fans automatically ramp up as temperatures rise and spin down quietly as temperatures fall — AIO Pump is locked safely at >= 65%.")
             .size(12.5)
             .color(TEXT_SECONDARY),
     );
+    ui.add_space(10.0);
+
+    // Clear Live Auto Cooling status & 1-click Enable / Pause banner right at the top
+    let fc_running = app.snapshot.conflicts.fancontrol_running;
+    let fan_ctrl_on = app.config.enable_fan_control;
+    let banner_border = if fan_ctrl_on && !fc_running {
+        Color32::from_rgba_unmultiplied(34, 197, 94, 145)
+    } else if fc_running {
+        Color32::from_rgba_unmultiplied(245, 158, 11, 140)
+    } else {
+        Color32::from_rgba_unmultiplied(34, 211, 238, 145)
+    };
+    egui::Frame::NONE
+        .fill(CARD_BG)
+        .stroke(Stroke::new(1.2_f32, banner_border))
+        .corner_radius(CornerRadius::same(13))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if fc_running {
+                    status_pill(ui, "FanControl.Service Running", NEON_AMBER);
+                    ui.label(
+                        RichText::new("Stop FanControl.Service in Terminal (Admin) first so Total Control can drive your AIO Pump & fans safely.")
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                } else if fan_ctrl_on {
+                    status_pill(ui, "Auto Cooling Active", NEON_GREEN);
+                    ui.label(
+                        RichText::new("AIO Pump (>=65% safe floor), Radiator Fans & GPU Fans are tracking CPU/GPU temperatures automatically.")
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let pause_btn = egui::Button::new(RichText::new("Pause & Restore BIOS").size(12.0).color(TEXT_PRIMARY))
+                            .fill(CARD_BG_ALT)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(8));
+                        if ui.add(pause_btn).clicked() {
+                            app.config.enable_fan_control = false;
+                            app.hw.restore_fans_to_default();
+                            app.mark_dirty();
+                            app.notify("Auto Cooling paused — restored motherboard & GPU fans to default control.");
+                        }
+                    });
+                } else {
+                    status_pill(ui, "Ready for Auto Cooling", NEON_CYAN);
+                    ui.label(
+                        RichText::new("FanControl is stopped — click Enable Auto Cooling to take over AIO Pump & Radiator Fans.")
+                            .size(12.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let enable_btn = egui::Button::new(
+                            RichText::new("Enable Auto Cooling").size(12.5).strong().color(TEXT_PRIMARY),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(34, 211, 238, 60))
+                        .stroke(Stroke::new(1.2_f32, NEON_CYAN))
+                        .corner_radius(CornerRadius::same(8));
+                        if ui.add(enable_btn).clicked() {
+                            app.enable_live_fan_control_if_safe();
+                        }
+                    });
+                }
+            });
+        });
     ui.add_space(10.0);
 
     // Mode presets
@@ -783,90 +849,104 @@ pub fn render_drivers_page(app: &mut TotalControlApp, ui: &mut Ui) {
                 );
                 ui.add_space(10.0);
 
-                // Side-by-side Installed vs Latest Official BIOS boxes
+                // Side-by-side Installed vs Latest Official BIOS boxes (explicit top-down layout!)
                 let avail_w = ui.available_width();
                 let gap = 10.0;
                 let col_w = ((avail_w - gap) * 0.5).max(160.0);
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
 
-                    ui.allocate_ui(vec2(col_w, 56.0), |ui| {
-                        egui::Frame::NONE
-                            .fill(CARD_BG_ALT)
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.set_width((col_w - 26.0).max(120.0));
-                                ui.label(RichText::new("INSTALLED ON YOUR PC").size(10.0).color(TEXT_MUTED));
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("BIOS {}", bios.installed_version))
-                                            .size(16.0)
-                                            .strong()
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("· Released {}", bios.installed_date))
-                                            .size(11.5)
-                                            .color(TEXT_SECONDARY),
-                                    );
+                    ui.allocate_ui_with_layout(
+                        vec2(col_w, 60.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            egui::Frame::NONE
+                                .fill(CARD_BG_ALT)
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width((col_w - 26.0).max(120.0));
+                                    ui.vertical(|ui| {
+                                        ui.label(RichText::new("INSTALLED ON YOUR PC").size(10.0).color(TEXT_MUTED));
+                                        ui.add_space(2.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("BIOS {}", bios.installed_version))
+                                                    .size(16.0)
+                                                    .strong()
+                                                    .color(TEXT_PRIMARY),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("· Released {}", bios.installed_date))
+                                                    .size(11.5)
+                                                    .color(TEXT_SECONDARY),
+                                            );
+                                        });
+                                    });
                                 });
-                            });
-                    });
+                        },
+                    );
 
                     ui.add_space(gap);
 
-                    ui.allocate_ui(vec2(col_w, 56.0), |ui| {
-                        let latest_border = if bios_update {
-                            Color32::from_rgba_unmultiplied(245, 158, 11, 130)
-                        } else if bios.status == UpdateStatus::UpToDate {
-                            Color32::from_rgba_unmultiplied(34, 197, 94, 110)
-                        } else {
-                            BORDER_SUBTLE
-                        };
-                        egui::Frame::NONE
-                            .fill(CARD_BG_ALT)
-                            .stroke(Stroke::new(1.0_f32, latest_border))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.set_width((col_w - 26.0).max(120.0));
-                                ui.label(RichText::new("LATEST OFFICIAL (MSI)").size(10.0).color(TEXT_MUTED));
-                                ui.horizontal(|ui| {
-                                    let latest_ver_txt = bios
-                                        .latest_version
-                                        .as_deref()
-                                        .map(|v| format!("BIOS {v}"))
-                                        .unwrap_or_else(|| {
-                                            if app.checking_drivers {
-                                                "Checking...".into()
+                    ui.allocate_ui_with_layout(
+                        vec2(col_w, 60.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            let latest_border = if bios_update {
+                                Color32::from_rgba_unmultiplied(245, 158, 11, 130)
+                            } else if bios.status == UpdateStatus::UpToDate {
+                                Color32::from_rgba_unmultiplied(34, 197, 94, 110)
+                            } else {
+                                BORDER_SUBTLE
+                            };
+                            egui::Frame::NONE
+                                .fill(CARD_BG_ALT)
+                                .stroke(Stroke::new(1.0_f32, latest_border))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width((col_w - 26.0).max(120.0));
+                                    ui.vertical(|ui| {
+                                        ui.label(RichText::new("LATEST OFFICIAL (MSI)").size(10.0).color(TEXT_MUTED));
+                                        ui.add_space(2.0);
+                                        ui.horizontal(|ui| {
+                                            let latest_ver_txt = bios
+                                                .latest_version
+                                                .as_deref()
+                                                .map(|v| format!("BIOS {v}"))
+                                                .unwrap_or_else(|| {
+                                                    if app.checking_drivers {
+                                                        "Checking...".into()
+                                                    } else {
+                                                        "Click Check for Updates".into()
+                                                    }
+                                                });
+                                            let ver_col = if bios_update {
+                                                NEON_AMBER
+                                            } else if bios.status == UpdateStatus::UpToDate {
+                                                NEON_GREEN
                                             } else {
-                                                "Click Check for Updates".into()
+                                                TEXT_SECONDARY
+                                            };
+                                            ui.label(RichText::new(latest_ver_txt).size(16.0).strong().color(ver_col));
+                                            if let Some(dt) = &bios.latest_date {
+                                                let size_txt = bios
+                                                    .latest_size_mb
+                                                    .map(|mb| format!(" · {mb:.1} MB"))
+                                                    .unwrap_or_default();
+                                                ui.label(
+                                                    RichText::new(format!("· {dt}{size_txt}"))
+                                                        .size(11.5)
+                                                        .color(TEXT_SECONDARY),
+                                                );
                                             }
                                         });
-                                    let ver_col = if bios_update {
-                                        NEON_AMBER
-                                    } else if bios.status == UpdateStatus::UpToDate {
-                                        NEON_GREEN
-                                    } else {
-                                        TEXT_SECONDARY
-                                    };
-                                    ui.label(RichText::new(latest_ver_txt).size(16.0).strong().color(ver_col));
-                                    if let Some(dt) = &bios.latest_date {
-                                        let size_txt = bios
-                                            .latest_size_mb
-                                            .map(|mb| format!(" · {mb:.1} MB"))
-                                            .unwrap_or_default();
-                                        ui.label(
-                                            RichText::new(format!("· {dt}{size_txt}"))
-                                                .size(11.5)
-                                                .color(TEXT_SECONDARY),
-                                        );
-                                    }
+                                    });
                                 });
-                            });
-                    });
+                        },
+                    );
                 });
 
                 if let Some(notes) = &bios.release_notes {
@@ -984,9 +1064,13 @@ pub fn render_drivers_page(app: &mut TotalControlApp, ui: &mut Ui) {
                 if col_idx == 1 {
                     ui.add_space(gap);
                 }
-                ui.allocate_ui(vec2(card_w, 10.0), |ui| {
-                    render_single_driver_card(app, ui, item, card_w);
-                });
+                ui.allocate_ui_with_layout(
+                    vec2(card_w, 10.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        render_single_driver_card(app, ui, item, card_w);
+                    },
+                );
             }
         });
         ui.add_space(10.0);
@@ -1011,142 +1095,147 @@ fn render_single_driver_card(app: &mut TotalControlApp, ui: &mut Ui, item: &Driv
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_width((card_w - 26.0).max(220.0));
-
-            // Row 1: Icon + Plain-English Name + Status Pill
-            ui.horizontal(|ui| {
-                let (icon_box, _) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::hover());
-                ui.painter().rect_filled(
-                    icon_box,
-                    CornerRadius::same(8),
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26),
-                );
-                paint_icon(ui.painter(), icon_box.shrink(5.0), icon, accent);
-                ui.add_space(4.0);
-                ui.label(RichText::new(item.kind.label()).size(14.0).strong().color(TEXT_PRIMARY));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    driver_status_badge(ui, item.status, app.checking_drivers);
-                });
-            });
-
-            ui.add_space(4.0);
-            // Row 2: Plain-English description + actual hardware model
-            ui.label(
-                RichText::new(item.kind.plain_description())
-                    .size(11.5)
-                    .color(TEXT_SECONDARY),
-            );
-            ui.label(
-                RichText::new(&item.device_name)
-                    .size(10.5)
-                    .color(TEXT_MUTED),
-            );
-
-            ui.add_space(8.0);
-            // Row 3: Clear side-by-side Installed vs Latest comparison box
-            egui::Frame::NONE
-                .fill(CARD_BG_ALT)
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(64, 80, 128, 70)))
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::symmetric(10, 7))
-                .show(ui, |ui| {
-                    let inner_w = ui.available_width();
-                    let half = ((inner_w - 8.0) * 0.5).max(95.0);
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.allocate_ui(vec2(half, 34.0), |ui| {
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("INSTALLED").size(9.5).color(TEXT_MUTED));
-                                ui.label(
-                                    RichText::new(&item.installed_version)
-                                        .size(12.5)
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
-                                );
-                                ui.label(RichText::new(&item.installed_date).size(10.5).color(TEXT_SECONDARY));
-                            });
-                        });
-
-                        ui.add_space(8.0);
-
-                        ui.allocate_ui(vec2(half, 34.0), |ui| {
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(format!("LATEST ({})", item.source_name.to_uppercase()))
-                                        .size(9.5)
-                                        .color(TEXT_MUTED),
-                                );
-                                let latest_ver = item.latest_version.as_deref().unwrap_or(if app.checking_drivers {
-                                    "Checking..."
-                                } else {
-                                    "—"
-                                });
-                                let ver_col = if is_update {
-                                    NEON_AMBER
-                                } else if item.status == UpdateStatus::UpToDate {
-                                    NEON_GREEN
-                                } else {
-                                    TEXT_SECONDARY
-                                };
-                                ui.label(RichText::new(latest_ver).size(12.5).strong().color(ver_col));
-                                let latest_dt = item.latest_date.as_deref().unwrap_or(if item.status == UpdateStatus::UpToDate {
-                                    "Current"
-                                } else {
-                                    "—"
-                                });
-                                ui.label(RichText::new(latest_dt).size(10.5).color(TEXT_SECONDARY));
-                            });
-                        });
+            ui.vertical(|ui| {
+                // Row 1: Icon + Plain-English Name + Status Pill
+                ui.horizontal(|ui| {
+                    let (icon_box, _) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        icon_box,
+                        CornerRadius::same(8),
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26),
+                    );
+                    paint_icon(ui.painter(), icon_box.shrink(5.0), icon, accent);
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(item.kind.label()).size(14.0).strong().color(TEXT_PRIMARY));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        driver_status_badge(ui, item.status, app.checking_drivers);
                     });
                 });
 
-            ui.add_space(8.0);
-            // Row 4: Clean actions
-            ui.horizontal(|ui| {
-                if let Some(url) = &item.download_url {
-                    let btn_txt = if is_update {
-                        "Get Update"
-                    } else {
-                        "Official Link"
-                    };
-                    let btn = egui::Button::new(
-                        RichText::new(btn_txt)
-                            .size(11.5)
-                            .color(if is_update { TEXT_PRIMARY } else { TEXT_SECONDARY }),
-                    )
-                    .fill(if is_update {
-                        Color32::from_rgba_unmultiplied(245, 158, 11, 52)
-                    } else {
-                        CARD_BG_ALT
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if is_update { NEON_AMBER } else { BORDER_SUBTLE },
-                    ))
-                    .corner_radius(CornerRadius::same(7));
-                    if ui.add(btn).clicked() {
-                        let _ = open::that(url);
-                    }
-                }
+                ui.add_space(5.0);
+                // Row 2: Plain-English description + actual hardware model
+                ui.label(
+                    RichText::new(item.kind.plain_description())
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
+                );
+                ui.label(
+                    RichText::new(&item.device_name)
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                );
 
-                if let Some(inf) = &item.inf_name {
-                    let bk_btn = egui::Button::new(RichText::new("Backup Current").size(11.5).color(TEXT_SECONDARY))
-                        .fill(CARD_BG_ALT)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                ui.add_space(8.0);
+                // Row 3: Clear side-by-side Installed vs Latest comparison box
+                egui::Frame::NONE
+                    .fill(CARD_BG_ALT)
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(64, 80, 128, 70)))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        let inner_w = ui.available_width();
+                        let half = ((inner_w - 8.0) * 0.5).max(95.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.allocate_ui_with_layout(
+                                vec2(half, 42.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.label(RichText::new("INSTALLED").size(9.5).color(TEXT_MUTED));
+                                    ui.label(
+                                        RichText::new(&item.installed_version)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                    ui.label(RichText::new(&item.installed_date).size(10.5).color(TEXT_SECONDARY));
+                                },
+                            );
+
+                            ui.add_space(8.0);
+
+                            ui.allocate_ui_with_layout(
+                                vec2(half, 42.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!("LATEST ({})", item.source_name.to_uppercase()))
+                                            .size(9.5)
+                                            .color(TEXT_MUTED),
+                                    );
+                                    let latest_ver = item.latest_version.as_deref().unwrap_or(if app.checking_drivers {
+                                        "Checking..."
+                                    } else {
+                                        "—"
+                                    });
+                                    let ver_col = if is_update {
+                                        NEON_AMBER
+                                    } else if item.status == UpdateStatus::UpToDate {
+                                        NEON_GREEN
+                                    } else {
+                                        TEXT_SECONDARY
+                                    };
+                                    ui.label(RichText::new(latest_ver).size(12.5).strong().color(ver_col));
+                                    let latest_dt = item.latest_date.as_deref().unwrap_or(if item.status == UpdateStatus::UpToDate {
+                                        "Current"
+                                    } else {
+                                        "—"
+                                    });
+                                    ui.label(RichText::new(latest_dt).size(10.5).color(TEXT_SECONDARY));
+                                },
+                            );
+                        });
+                    });
+
+                ui.add_space(8.0);
+                // Row 4: Clean actions
+                ui.horizontal(|ui| {
+                    if let Some(url) = &item.download_url {
+                        let btn_txt = if is_update {
+                            "Get Update"
+                        } else {
+                            "Official Link"
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(btn_txt)
+                                .size(11.5)
+                                .color(if is_update { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                        )
+                        .fill(if is_update {
+                            Color32::from_rgba_unmultiplied(245, 158, 11, 52)
+                        } else {
+                            CARD_BG_ALT
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if is_update { NEON_AMBER } else { BORDER_SUBTLE },
+                        ))
                         .corner_radius(CornerRadius::same(7));
-                    if ui
-                        .add(bk_btn)
-                        .on_hover_text("Saves a rollback copy of your current working driver before you update")
-                        .clicked()
-                    {
-                        match driver_checker::backup_driver_before_update(inf) {
-                            Ok(path) => {
-                                app.driver_report.last_backup_dir = Some(path.clone());
-                                app.notify(format!("Saved backup of {} to {}", item.kind.label(), path.display()));
-                            }
-                            Err(e) => app.notify(format!("Backup needs Run as Administrator: {e}")),
+                        if ui.add(btn).clicked() {
+                            let _ = open::that(url);
                         }
                     }
-                }
+
+                    if let Some(inf) = &item.inf_name {
+                        let bk_btn = egui::Button::new(RichText::new("Backup Current").size(11.5).color(TEXT_SECONDARY))
+                            .fill(CARD_BG_ALT)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(7));
+                        if ui
+                            .add(bk_btn)
+                            .on_hover_text("Saves a rollback copy of your current working driver before you update")
+                            .clicked()
+                        {
+                            match driver_checker::backup_driver_before_update(inf) {
+                                Ok(path) => {
+                                    app.driver_report.last_backup_dir = Some(path.clone());
+                                    app.notify(format!("Saved backup of {} to {}", item.kind.label(), path.display()));
+                                }
+                                Err(e) => app.notify(format!("Backup needs Run as Administrator: {e}")),
+                            }
+                        }
+                    }
+                });
             });
         });
 }
