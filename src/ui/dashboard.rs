@@ -1,7 +1,8 @@
-//! Main Total Control Dashboard matching the owner's dark-neon mockup:
-//! real logo, luminous aurora wave, top status strip with dividers & icons, 4 animated turbine fans,
-//! dark-glass motherboard RGB, 3D angled clickable DDR5 RAM sticks (auto-detected from SMBIOS),
-//! glowing smartphone Phone Monitor bezel, and area-filled Live Performance chart with 4-across tiles.
+//! Main Total Control Dashboard closely matching the owner's dark-neon mockup:
+//! single-screen zero-scroll proportions, real logo + silky aurora wave, top status strip with
+//! icons & vertical dividers, perfectly aligned 4 animated fans, studio-lit Motherboard & 3D
+//! angled clickable DDR5 RAM sticks (SMBIOS auto-detected), glowing gradient Phone bezel,
+//! and area-filled Live Performance chart with 4 horizontal glowing stat tiles.
 
 use crate::core::engine::CoolingMode;
 use crate::core::rgb::RgbEffect;
@@ -10,12 +11,13 @@ use crate::ui::icons::{IconKind, paint_icon};
 use crate::ui::logo::{
     card_header_title, interactive_ram_preview, neon_color_picker_row, neon_slider, neon_toggle,
     paint_gradient_bar, paint_header_ribbon, paint_logo_image, paint_mini_fan,
-    paint_motherboard_preview, paint_status_dot, phone_feature_row, status_pill,
+    paint_mini_phone_graphic, paint_motherboard_preview, paint_phone_bezel_glow, paint_status_dot,
+    phone_feature_row, status_pill,
 };
 use crate::ui::theme::{
-    self, BORDER_GLOW_CYAN, BORDER_GLOW_PURPLE, BORDER_SUBTLE, CARD_BG_ALT, NEON_AMBER,
-    NEON_BLUE, NEON_CYAN, NEON_GREEN, NEON_PINK, NEON_PURPLE, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, card_frame, phone_frame,
+    self, BORDER_GLOW_CYAN, BORDER_GLOW_PURPLE, BORDER_SUBTLE, CARD_BG_ALT, NEON_AMBER, NEON_BLUE,
+    NEON_CYAN, NEON_GREEN, NEON_PINK, NEON_PURPLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    card_frame, phone_frame,
 };
 use crate::ui::{ChartWindow, NavPage, TotalControlApp};
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Ui, pos2, vec2};
@@ -23,9 +25,9 @@ use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Ui, pos2, vec2};
 pub fn render_dashboard(app: &mut TotalControlApp, ui: &mut Ui) {
     let time = ui.input(|i| i.time);
 
-    // 1. Seamless hero banner with owner's real logo, flowing aurora wave, and Active Profile box
+    // 1. Seamless hero banner with owner's real logo, silky aurora wave, and Active Profile box
     render_hero_banner(app, ui, time);
-    ui.add_space(8.0);
+    ui.add_space(7.0);
 
     // Elevation banner when running non-elevated
     if !app.snapshot.is_elevated {
@@ -33,12 +35,12 @@ pub fn render_dashboard(app: &mut TotalControlApp, ui: &mut Ui) {
             .fill(Color32::from_rgb(38, 28, 16))
             .stroke(Stroke::new(1.0_f32, NEON_AMBER))
             .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 7))
+            .inner_margin(Margin::symmetric(12, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Standard Mode: CPU temp, motherboard fans (NCT6687D), and SMBus RAM RGB need Administrator access for PawnIO.")
-                            .size(12.0)
+                            .size(11.5)
                             .color(NEON_AMBER),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -51,18 +53,18 @@ pub fn render_dashboard(app: &mut TotalControlApp, ui: &mut Ui) {
                     });
                 });
             });
-        ui.add_space(8.0);
+        ui.add_space(7.0);
     }
 
     // 2. Top system summary strip: PANDORA | CPU | GPU | RAM | MB & BIOS (with icons + dividers)
     render_top_metrics_strip(app, ui);
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 
-    // 3. Main middle grid: Left (4 Animated Fans) | Center (Motherboard + 3D Interactive RAM) | Right (Phone Bezel)
+    // 3. Main middle grid: Left (Cooling 4 Fans) | Center (Motherboard + 3D RAM) | Right (Phone Bezel)
     let avail = ui.available_width();
-    let phone_w = (avail * 0.235).clamp(228.0, 276.0);
-    let remaining = (avail - phone_w - 20.0).max(520.0);
-    let left_w = remaining * 0.475;
+    let phone_w = (avail * 0.232).clamp(224.0, 268.0);
+    let remaining = (avail - phone_w - 18.0).max(520.0);
+    let left_w = remaining * 0.47;
     let center_w = remaining - left_w;
 
     ui.horizontal_top(|ui| {
@@ -71,18 +73,18 @@ pub fn render_dashboard(app: &mut TotalControlApp, ui: &mut Ui) {
             egui::Layout::top_down(egui::Align::Min),
             |ui| render_cooling_card(app, ui, time),
         );
-        ui.add_space(10.0);
+        ui.add_space(9.0);
 
         ui.allocate_ui_with_layout(
             vec2(center_w, 0.0),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 render_motherboard_rgb_card(app, ui, time);
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 render_ram_rgb_card(app, ui, time);
             },
         );
-        ui.add_space(10.0);
+        ui.add_space(9.0);
 
         ui.allocate_ui_with_layout(
             vec2(phone_w, 0.0),
@@ -91,7 +93,7 @@ pub fn render_dashboard(app: &mut TotalControlApp, ui: &mut Ui) {
         );
     });
 
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 
     // 4. Bottom full-width Live Performance graph + 4 horizontal glowing neon tiles (CPU, GPU, RAM, VRAM)
     render_live_performance_card(app, ui);
@@ -99,41 +101,40 @@ pub fn render_dashboard(app: &mut TotalControlApp, ui: &mut Ui) {
 
 fn render_hero_banner(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
     let width = ui.available_width();
-    let (banner_rect, _) = ui.allocate_exact_size(vec2(width, 66.0), egui::Sense::hover());
+    let (banner_rect, _) = ui.allocate_exact_size(vec2(width, 60.0), egui::Sense::hover());
 
     let painter = ui.painter();
-    // Seamless dark atmospheric backdrop (no boxy heavy border, like the mockup)
-    painter.rect_filled(banner_rect, CornerRadius::same(14), Color32::from_rgb(10, 13, 27));
-    paint_header_ribbon(painter, banner_rect.shrink(2.0), time);
+    painter.rect_filled(banner_rect, CornerRadius::same(12), Color32::from_rgb(9, 12, 24));
+    paint_header_ribbon(painter, banner_rect, time);
 
     let mut child = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(banner_rect.shrink2(vec2(12.0, 6.0)))
+            .max_rect(banner_rect.shrink2(vec2(10.0, 4.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
 
-    let (logo_rect, _) = child.allocate_exact_size(vec2(48.0, 48.0), egui::Sense::hover());
+    let (logo_rect, _) = child.allocate_exact_size(vec2(44.0, 44.0), egui::Sense::hover());
     paint_logo_image(child.painter(), logo_rect, &app.logo_tex, true);
     child.add_space(10.0);
 
     child.vertical(|ui| {
-        ui.label(RichText::new("Total Control").size(23.0).strong().color(TEXT_PRIMARY));
+        ui.label(RichText::new("Total Control").size(22.0).strong().color(TEXT_PRIMARY));
         ui.label(
             RichText::new("Your PC. Lights. Cooling. Performance. All in one place.")
-                .size(12.0)
+                .size(11.5)
                 .color(TEXT_SECONDARY),
         );
     });
 
     child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         egui::Frame::NONE
-            .fill(Color32::from_rgba_unmultiplied(15, 19, 38, 236))
+            .fill(Color32::from_rgba_unmultiplied(15, 19, 38, 238))
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(12, 6))
+            .corner_radius(CornerRadius::same(11))
+            .inner_margin(Margin::symmetric(11, 5))
             .show(ui, |ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("Active Profile").size(10.5).color(TEXT_MUTED));
+                    ui.label(RichText::new("Active Profile").size(10.0).color(TEXT_MUTED));
                     ui.horizontal(|ui| {
                         let current = app.config.active_profile.clone();
                         let names: Vec<String> =
@@ -141,7 +142,7 @@ fn render_hero_banner(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                         let mut selected = current.clone();
                         egui::ComboBox::from_id_salt("hero_profile_combo")
                             .selected_text(RichText::new(&selected).strong())
-                            .width(152.0)
+                            .width(148.0)
                             .show_ui(ui, |ui| {
                                 for n in &names {
                                     ui.selectable_value(&mut selected, n.clone(), n);
@@ -174,78 +175,78 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
 
     let frame_resp = card_frame().show(ui, |ui| {
         ui.columns(5, |cols| {
-            // 1. PANDORA PC Card with custom gaming tower illustration
+            // 1. PANDORA PC Card
             cols[0].horizontal(|ui| {
-                let (tower_rect, _) = ui.allocate_exact_size(vec2(46.0, 50.0), egui::Sense::hover());
+                let (tower_rect, _) = ui.allocate_exact_size(vec2(42.0, 46.0), egui::Sense::hover());
                 paint_icon(ui.painter(), tower_rect, IconKind::PcTower, NEON_CYAN);
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(&s.identity.computer_name).size(15.0).strong().color(TEXT_PRIMARY));
+                    ui.label(RichText::new(&s.identity.computer_name).size(14.5).strong().color(TEXT_PRIMARY));
                     ui.horizontal(|ui| {
                         paint_status_dot(ui, NEON_GREEN);
-                        ui.label(RichText::new("Online").size(12.0).color(NEON_GREEN).strong());
+                        ui.label(RichText::new("Online").size(11.5).color(NEON_GREEN).strong());
                     });
-                    ui.label(RichText::new("MS-7D99 · i7-14700KF").size(10.5).color(TEXT_MUTED));
+                    ui.label(RichText::new("MS-7D99 · i7-14700KF").size(10.0).color(TEXT_MUTED));
                 });
             });
 
-            // 2. CPU with vector CPU chip icon
+            // 2. CPU
             cols[1].vertical(|ui| {
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), egui::Sense::hover());
                     paint_icon(ui.painter(), r, IconKind::Cpu, NEON_CYAN);
-                    ui.label(RichText::new("CPU").size(12.0).color(TEXT_SECONDARY).strong());
+                    ui.label(RichText::new("CPU").size(11.5).color(TEXT_SECONDARY).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{:.0}%", s.cpu_usage_pct)).size(12.0).color(NEON_CYAN));
+                        ui.label(RichText::new(format!("{:.0}%", s.cpu_usage_pct)).size(11.5).color(NEON_CYAN));
                     });
                 });
-                ui.label(RichText::new(cpu_temp).size(22.0).strong().color(TEXT_PRIMARY));
-                paint_gradient_bar(ui, s.cpu_usage_pct / 100.0, 6.0, NEON_GREEN, NEON_CYAN);
+                ui.label(RichText::new(cpu_temp).size(20.5).strong().color(TEXT_PRIMARY));
+                paint_gradient_bar(ui, s.cpu_usage_pct / 100.0, 5.5, NEON_GREEN, NEON_CYAN);
             });
 
-            // 3. GPU with vector GPU icon
+            // 3. GPU
             cols[2].vertical(|ui| {
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), egui::Sense::hover());
                     paint_icon(ui.painter(), r, IconKind::Gpu, NEON_BLUE);
-                    ui.label(RichText::new("GPU").size(12.0).color(TEXT_SECONDARY).strong());
+                    ui.label(RichText::new("GPU").size(11.5).color(TEXT_SECONDARY).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{gpu_pct:.0}%")).size(12.0).color(NEON_BLUE));
+                        ui.label(RichText::new(format!("{gpu_pct:.0}%")).size(11.5).color(NEON_BLUE));
                     });
                 });
-                ui.label(RichText::new(gpu_temp).size(22.0).strong().color(TEXT_PRIMARY));
-                paint_gradient_bar(ui, gpu_pct / 100.0, 6.0, NEON_CYAN, NEON_BLUE);
+                ui.label(RichText::new(gpu_temp).size(20.5).strong().color(TEXT_PRIMARY));
+                paint_gradient_bar(ui, gpu_pct / 100.0, 5.5, NEON_CYAN, NEON_BLUE);
             });
 
-            // 4. RAM with vector RAM icon
+            // 4. RAM
             cols[3].vertical(|ui| {
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), egui::Sense::hover());
                     paint_icon(ui.painter(), r, IconKind::Ram, NEON_PURPLE);
-                    ui.label(RichText::new("RAM").size(12.0).color(TEXT_SECONDARY).strong());
+                    ui.label(RichText::new("RAM").size(11.5).color(TEXT_SECONDARY).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!("{:.1} / {:.0} GB", s.ram_used_gb, s.ram_total_gb))
-                                .size(11.0)
+                                .size(10.5)
                                 .color(TEXT_MUTED),
                         );
                     });
                 });
                 ui.label(
                     RichText::new(format!("{:.0}%", s.ram_usage_pct))
-                        .size(22.0)
+                        .size(20.5)
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
-                paint_gradient_bar(ui, s.ram_usage_pct / 100.0, 6.0, NEON_PURPLE, NEON_PINK);
+                paint_gradient_bar(ui, s.ram_usage_pct / 100.0, 5.5, NEON_PURPLE, NEON_PINK);
             });
 
-            // 5. Motherboard & BIOS Updates (Storage excluded per owner preference)
+            // 5. MB & BIOS
             cols[4].vertical(|ui| {
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), egui::Sense::hover());
                     paint_icon(ui.painter(), r, IconKind::Shield, NEON_PINK);
-                    ui.label(RichText::new("MB & BIOS").size(12.0).color(TEXT_SECONDARY).strong());
+                    ui.label(RichText::new("MB & BIOS").size(11.5).color(TEXT_SECONDARY).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Check").clicked() {
                             check_drivers = true;
@@ -254,26 +255,26 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
                 });
                 ui.label(
                     RichText::new(format!("BIOS {}", s.identity.bios_version))
-                        .size(18.0)
+                        .size(17.5)
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
                 ui.label(
                     RichText::new(format!("PRO B760M-A · {ram_kit}"))
-                        .size(10.5)
+                        .size(10.0)
                         .color(NEON_CYAN),
                 );
             });
         });
     });
 
-    // Subtle vertical hairline dividers between the 5 strip columns (matching the mockup!)
+    // Subtle vertical hairline dividers between columns (matching mockup)
     let r = frame_resp.response.rect;
     for i in 1..5 {
         let x = r.left() + r.width() * (i as f32 / 5.0);
         ui.painter().line_segment(
-            [pos2(x, r.top() + 14.0), pos2(x, r.bottom() - 14.0)],
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(72, 86, 138, 90)),
+            [pos2(x, r.top() + 12.0), pos2(x, r.bottom() - 12.0)],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(72, 86, 138, 85)),
         );
     }
 
@@ -285,15 +286,16 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
 
 fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
     card_frame().show(ui, |ui| {
+        ui.set_min_height(318.0);
         ui.horizontal(|ui| {
-            card_header_title(ui, IconKind::Fan, NEON_CYAN, "Cooling (Fans)", 15.5);
+            card_header_title(ui, IconKind::Fan, NEON_CYAN, "Cooling (Fans)", 15.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Curves >").clicked() {
                     app.page = NavPage::Cooling;
                 }
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(5.0);
 
         let fan_count = app.snapshot.fans.len();
         ui.horizontal(|ui| {
@@ -311,7 +313,7 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                 let prev = mode;
                 egui::ComboBox::from_id_salt("dash_cooling_mode")
                     .selected_text(mode.label())
-                    .width(134.0)
+                    .width(128.0)
                     .show_ui(ui, |ui| {
                         for m in CoolingMode::ALL {
                             ui.selectable_value(&mut mode, m, m.label());
@@ -326,10 +328,10 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
         });
 
         if app.snapshot.conflicts.fancontrol_running {
-            ui.add_space(5.0);
+            ui.add_space(4.0);
             ui.label(
-                RichText::new("Note: FanControl.Service is active — showing live targets safely without conflicting.")
-                    .size(11.0)
+                RichText::new("FanControl.Service active — monitoring live targets safely without conflicting.")
+                    .size(10.5)
                     .color(NEON_AMBER),
             );
         }
@@ -343,15 +345,11 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                     .color(TEXT_MUTED),
             );
         } else {
-            // 2-column grid showing ALL motherboard + GPU detected fans animated simultaneously!
-            let avail_w = ui.available_width();
-            let tile_w = ((avail_w - 8.0) * 0.5).max(162.0);
-
-            egui::Grid::new("dash_animated_fans_grid")
-                .num_columns(2)
-                .spacing(vec2(8.0, 8.0))
-                .show(ui, |ui| {
-                    for (idx, fan) in app.snapshot.fans.iter().enumerate() {
+            // Perfectly aligned 2-column rows (ZERO stair-stepping!) — every detected fan spins live!
+            let fans = app.snapshot.fans.clone();
+            for row in fans.chunks(2) {
+                ui.columns(2, |cols| {
+                    for (col_idx, fan) in row.iter().enumerate() {
                         let accent = if fan.is_gpu { NEON_BLUE } else { NEON_CYAN };
                         let border_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 85);
 
@@ -359,12 +357,12 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                             .fill(CARD_BG_ALT)
                             .stroke(Stroke::new(1.0_f32, border_col))
                             .corner_radius(CornerRadius::same(11))
-                            .inner_margin(Margin::symmetric(9, 8))
-                            .show(ui, |ui| {
-                                ui.set_width((tile_w - 20.0).max(138.0));
+                            .inner_margin(Margin::symmetric(9, 9))
+                            .show(&mut cols[col_idx], |ui| {
+                                ui.set_min_height(66.0);
                                 ui.horizontal(|ui| {
                                     let (wheel_rect, _) =
-                                        ui.allocate_exact_size(vec2(48.0, 48.0), egui::Sense::hover());
+                                        ui.allocate_exact_size(vec2(50.0, 50.0), egui::Sense::hover());
                                     paint_mini_fan(
                                         ui.painter(),
                                         wheel_rect,
@@ -384,7 +382,7 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 RichText::new(format!("{} RPM", fan.rpm))
-                                                    .size(11.5)
+                                                    .size(11.0)
                                                     .color(TEXT_SECONDARY),
                                             );
                                             ui.with_layout(
@@ -399,7 +397,7 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                                                 },
                                             );
                                         });
-                                        ui.add_space(3.0);
+                                        ui.add_space(4.0);
                                         paint_gradient_bar(
                                             ui,
                                             fan.target_percent / 100.0,
@@ -410,12 +408,30 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                                     });
                                 });
                             });
-
-                        if idx % 2 == 1 {
-                            ui.end_row();
-                        }
                     }
                 });
+                ui.add_space(8.0);
+            }
+
+            // Compact live cooling summary footer inside Cooling card to balance card height cleanly
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let cpu_t = app
+                    .snapshot
+                    .cpu_temp_c
+                    .map(|t| format!("CPU {t:.0}°C"))
+                    .unwrap_or_else(|| "CPU --".into());
+                let gpu_t = app
+                    .snapshot
+                    .gpu_temp_c
+                    .map(|t| format!("GPU {t:.0}°C"))
+                    .unwrap_or_else(|| "GPU --".into());
+                ui.label(
+                    RichText::new(format!("Auto targets follow {cpu_t} · {gpu_t} smoothly with 2°C hysteresis"))
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                );
+            });
         }
     });
 }
@@ -426,7 +442,7 @@ fn render_motherboard_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64
 
     card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
-            card_header_title(ui, IconKind::Motherboard, NEON_CYAN, "Motherboard Lighting", 15.0);
+            card_header_title(ui, IconKind::Motherboard, NEON_CYAN, "Motherboard Lighting", 14.5);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mb = &mut app.config.active_profile_mut().motherboard_rgb;
                 if neon_toggle(ui, &mut mb.enabled).changed() {
@@ -437,22 +453,22 @@ fn render_motherboard_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64
                 }
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(5.0);
 
         ui.horizontal(|ui| {
             let preview_cfg = app.config.active_profile().motherboard_rgb.clone();
-            let (rect, _) = ui.allocate_exact_size(vec2(142.0, 96.0), egui::Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(vec2(148.0, 94.0), egui::Sense::hover());
             paint_motherboard_preview(ui.painter(), rect, &preview_cfg, time, &app.logo_tex);
 
             ui.add_space(8.0);
             ui.vertical(|ui| {
                 let mb = &mut app.config.active_profile_mut().motherboard_rgb;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Effect").size(11.5).color(TEXT_SECONDARY));
+                    ui.label(RichText::new("Effect").size(11.0).color(TEXT_SECONDARY));
                     let prev = mb.effect;
                     egui::ComboBox::from_id_salt("dash_mb_effect")
                         .selected_text(mb.effect.label())
-                        .width(122.0)
+                        .width(120.0)
                         .show_ui(ui, |ui| {
                             for e in RgbEffect::ALL {
                                 ui.selectable_value(&mut mb.effect, e, e.label());
@@ -463,19 +479,19 @@ fn render_motherboard_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Color").size(11.5).color(TEXT_SECONDARY));
+                    ui.label(RichText::new("Color").size(11.0).color(TEXT_SECONDARY));
                     if neon_color_picker_row(ui, mb) {
                         apply_needed = true;
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Speed").size(11.5).color(TEXT_SECONDARY));
+                    ui.label(RichText::new("Speed").size(11.0).color(TEXT_SECONDARY));
                     if neon_slider(ui, &mut mb.speed, NEON_PURPLE, NEON_PINK).changed() {
                         apply_needed = true;
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Bright").size(11.5).color(TEXT_SECONDARY));
+                    ui.label(RichText::new("Bright").size(11.0).color(TEXT_SECONDARY));
                     if neon_slider(ui, &mut mb.brightness, NEON_BLUE, NEON_PURPLE).changed() {
                         apply_needed = true;
                     }
@@ -484,13 +500,9 @@ fn render_motherboard_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64
         });
 
         if !app.config.enable_rgb_control {
-            ui.add_space(5.0);
+            ui.add_space(3.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Preview only (Safe Monitor Mode)")
-                        .size(10.5)
-                        .color(TEXT_MUTED),
-                );
+                ui.label(RichText::new("Preview only (Safe Monitor Mode)").size(10.0).color(TEXT_MUTED));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .small_button(RichText::new("Enable Live RGB").color(NEON_CYAN))
@@ -519,14 +531,14 @@ fn render_ram_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
 
     let detected_sticks = app.snapshot.identity.ram_sticks.clone();
     let kit_summary = app.snapshot.identity.ram_kit_summary();
-    let card_title = format!("RAM Lighting ({kit_summary})");
 
     let mut apply_needed = false;
     let mut enable_live_clicked = false;
 
     card_frame().show(ui, |ui| {
+        // Short crisp header like the mockup — ZERO text collision with Sync/Toggle!
         ui.horizontal(|ui| {
-            card_header_title(ui, IconKind::Ram, NEON_PURPLE, &card_title, 14.5);
+            card_header_title(ui, IconKind::Ram, NEON_PURPLE, "RAM Lighting", 14.5);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Full >").on_hover_text("Open full RAM RGB page").clicked() {
                     app.page = NavPage::LightingRam;
@@ -551,17 +563,17 @@ fn render_ram_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                 }
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(5.0);
 
         let sticks_snapshot = app.config.active_profile().ram_sticks.clone();
         let synced_snapshot = app.config.active_profile().ram_rgb.clone();
         let sync_all = app.config.active_profile().ram_sync_all;
 
         ui.horizontal(|ui| {
-            // 3D angled glowing DDR5 RAM preview showing ONLY the motherboard's installed sticks!
+            // Studio-lit 3D angled glowing DDR5 RAM preview showing ONLY the installed sticks!
             if interactive_ram_preview(
                 ui,
-                vec2(142.0, 112.0),
+                vec2(148.0, 108.0),
                 &detected_sticks,
                 &sticks_snapshot,
                 &synced_snapshot,
@@ -582,12 +594,11 @@ fn render_ram_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                     app.selected_ram_stick = 0;
                 }
 
-                // Exact installed stick selector pills (from SMBIOS slot names, no fake extra sticks!)
                 ui.horizontal(|ui| {
                     if prof.ram_sync_all {
                         ui.label(
                             RichText::new(format!("All {stick_count} Sticks Synced"))
-                                .size(11.5)
+                                .size(11.0)
                                 .strong()
                                 .color(NEON_PURPLE),
                         );
@@ -600,7 +611,7 @@ fn render_ram_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                                 .unwrap_or_else(|| format!("Stick {}", i + 1));
                             let btn = egui::Button::new(
                                 RichText::new(slot_lbl)
-                                    .size(11.0)
+                                    .size(10.5)
                                     .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
                             )
                             .fill(if active { Color32::from_rgb(38, 30, 82) } else { CARD_BG_ALT })
@@ -623,11 +634,11 @@ fn render_ram_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                 };
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Effect").size(11.5).color(TEXT_SECONDARY));
+                    ui.label(RichText::new("Effect").size(11.0).color(TEXT_SECONDARY));
                     let prev = target_zone.effect;
                     egui::ComboBox::from_id_salt("dash_ram_effect")
                         .selected_text(target_zone.effect.label())
-                        .width(122.0)
+                        .width(120.0)
                         .show_ui(ui, |ui| {
                             for e in RgbEffect::ALL {
                                 ui.selectable_value(&mut target_zone.effect, e, e.label());
@@ -638,19 +649,19 @@ fn render_ram_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Color").size(11.5).color(TEXT_SECONDARY));
+                    ui.label(RichText::new("Color").size(11.0).color(TEXT_SECONDARY));
                     if neon_color_picker_row(ui, target_zone) {
                         apply_needed = true;
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Speed").size(11.5).color(TEXT_SECONDARY));
+                    ui.label(RichText::new("Speed").size(11.0).color(TEXT_SECONDARY));
                     if neon_slider(ui, &mut target_zone.speed, NEON_PURPLE, NEON_PINK).changed() {
                         apply_needed = true;
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Bright").size(11.5).color(TEXT_SECONDARY));
+                    ui.label(RichText::new("Bright").size(11.0).color(TEXT_SECONDARY));
                     if neon_slider(ui, &mut target_zone.brightness, NEON_CYAN, NEON_PURPLE).changed() {
                         apply_needed = true;
                     }
@@ -658,21 +669,20 @@ fn render_ram_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
             });
         });
 
-        // Clear live hardware indicator + 1-click Live RGB enable right inside the RAM card!
-        ui.add_space(5.0);
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             if app.config.enable_rgb_control {
                 let ene_n = app.rgb.status.ram_modules_detected.len();
                 let (txt, col) = if ene_n > 0 {
-                    (format!("Live Hardware RGB · {ene_n} SMBus stick(s) linked"), NEON_GREEN)
+                    (format!("{kit_summary} · Live RGB ({ene_n} SMBus linked)"), NEON_GREEN)
                 } else {
-                    ("Live RGB ON · Click Full > Re-probe if sticks didn't respond".into(), NEON_AMBER)
+                    (format!("{kit_summary} · Live RGB ON (click Full > Re-probe)"), NEON_AMBER)
                 };
                 paint_status_dot(ui, col);
                 ui.label(RichText::new(txt).size(10.5).color(col));
             } else {
                 ui.label(
-                    RichText::new("Preview only — real RAM sticks stay untouched until enabled")
+                    RichText::new(format!("{kit_summary} · Preview only"))
                         .size(10.5)
                         .color(TEXT_MUTED),
                 );
@@ -703,22 +713,23 @@ fn render_phone_card(app: &mut TotalControlApp, ui: &mut Ui) {
     let running = app.phone.is_running();
 
     let resp = phone_frame().show(ui, |ui| {
-        // Subtle smartphone top speaker notch (matching the mockup's phone bezel!)
+        ui.set_min_height(314.0);
+        // Subtle smartphone top speaker pill
         ui.vertical_centered(|ui| {
-            let (notch_r, _) = ui.allocate_exact_size(vec2(54.0, 5.0), egui::Sense::hover());
+            let (notch_r, _) = ui.allocate_exact_size(vec2(52.0, 4.5), egui::Sense::hover());
             ui.painter().rect_filled(
                 notch_r,
                 CornerRadius::same(3),
                 Color32::from_rgb(38, 46, 82),
             );
         });
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         ui.horizontal(|ui| {
-            let (icon_rect, _) = ui.allocate_exact_size(vec2(26.0, 26.0), egui::Sense::hover());
+            let (icon_rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), egui::Sense::hover());
             paint_icon(ui.painter(), icon_rect, IconKind::Phone, NEON_CYAN);
             ui.vertical(|ui| {
-                ui.label(RichText::new("Connected Phone").size(11.0).color(TEXT_MUTED));
+                ui.label(RichText::new("Connected Phone").size(10.5).color(TEXT_MUTED));
                 let (status_str, col) = if connected {
                     ("My Phone (Android)", NEON_GREEN)
                 } else if running {
@@ -728,64 +739,68 @@ fn render_phone_card(app: &mut TotalControlApp, ui: &mut Ui) {
                 };
                 ui.horizontal(|ui| {
                     paint_status_dot(ui, col);
-                    ui.label(RichText::new(status_str).size(12.0).color(col).strong());
+                    ui.label(RichText::new(status_str).size(11.5).color(col).strong());
                 });
             });
         });
 
-        ui.add_space(10.0);
-        ui.label(RichText::new("Phone Monitoring").size(16.0).strong().color(TEXT_PRIMARY));
-        ui.label(
-            RichText::new("Live PC performance on your PC Pulse Android app.")
-                .size(11.5)
-                .color(TEXT_SECONDARY),
-        );
-        ui.add_space(10.0);
+        ui.add_space(6.0);
+        // Title + mini glowing phone preview tucked on the right (matching mockup!)
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Phone Monitoring").size(15.0).strong().color(TEXT_PRIMARY));
+                ui.label(
+                    RichText::new("Live PC performance\non your phone")
+                        .size(11.0)
+                        .color(TEXT_SECONDARY),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (mr, _) = ui.allocate_exact_size(vec2(42.0, 50.0), egui::Sense::hover());
+                paint_mini_phone_graphic(ui.painter(), mr);
+            });
+        });
+        ui.add_space(8.0);
 
-        phone_feature_row(ui, "Real-time system stats", running);
-        ui.add_space(6.0);
-        phone_feature_row(ui, "Temps, usage & fan speeds", running);
-        ui.add_space(6.0);
-        phone_feature_row(ui, "Lighting & profile status", running);
-        ui.add_space(6.0);
-        phone_feature_row(ui, "High-temp alerts", app.config.alerts.enabled);
-        ui.add_space(14.0);
+        phone_feature_row(ui, IconKind::Chart, NEON_CYAN, "Real-time system stats", running);
+        ui.add_space(5.0);
+        phone_feature_row(ui, IconKind::Fan, NEON_PINK, "Temps, usage & fan speeds", running);
+        ui.add_space(5.0);
+        phone_feature_row(ui, IconKind::Light, NEON_PURPLE, "Lighting & profile status", running);
+        ui.add_space(5.0);
+        phone_feature_row(ui, IconKind::Bell, NEON_AMBER, "High-temp alerts", app.config.alerts.enabled);
+        ui.add_space(10.0);
 
         let btn = egui::Button::new(
-            RichText::new("Open Phone Pairing & QR")
+            RichText::new("Open on Phone")
                 .size(12.0)
                 .strong()
                 .color(TEXT_PRIMARY),
         )
-        .fill(Color32::from_rgb(32, 42, 86))
+        .fill(Color32::from_rgb(28, 38, 78))
         .stroke(Stroke::new(1.1_f32, BORDER_GLOW_CYAN))
         .corner_radius(CornerRadius::same(10))
-        .min_size(vec2(ui.available_width(), 34.0));
+        .min_size(vec2(ui.available_width(), 32.0));
 
         if ui.add(btn).clicked() {
             app.page = NavPage::PhoneMonitor;
         }
     });
 
-    // Soft outer neon rim accent around the smartphone bezel
-    ui.painter().rect_stroke(
-        resp.response.rect.expand(1.5),
-        CornerRadius::same(24),
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(34, 211, 238, 60)),
-        egui::StrokeKind::Outside,
-    );
+    // Smooth cyan-to-purple-to-pink glowing neon smartphone bezel!
+    paint_phone_bezel_glow(ui.painter(), resp.response.rect);
 }
 
 fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
     card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
-            card_header_title(ui, IconKind::Chart, NEON_CYAN, "Live Performance", 15.5);
+            card_header_title(ui, IconKind::Chart, NEON_CYAN, "Live Performance", 14.5);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 for w in ChartWindow::ALL.into_iter().rev() {
                     let active = app.chart_window == w;
                     let btn = egui::Button::new(
                         RichText::new(w.label())
-                            .size(11.5)
+                            .size(11.0)
                             .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
                     )
                     .fill(if active { theme::NAV_ACTIVE_BG } else { CARD_BG_ALT })
@@ -798,50 +813,53 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
             });
         });
 
-        ui.add_space(6.0);
+        ui.add_space(5.0);
         let avail = ui.available_width();
-        let tiles_w = (avail * 0.34).clamp(290.0, 355.0);
-        let chart_w = (avail - tiles_w - 14.0).max(240.0);
+        let tiles_w = (avail * 0.34).clamp(296.0, 360.0);
+        let chart_w = (avail - tiles_w - 12.0).max(240.0);
 
         let s = &app.snapshot;
         let pts = app.hw.history.window(app.chart_window.seconds(), 90);
 
         ui.horizontal_top(|ui| {
-            ui.allocate_ui(vec2(chart_w, 104.0), |ui| {
-                paint_performance_chart(ui, &pts, 100.0);
+            ui.allocate_ui(vec2(chart_w, 88.0), |ui| {
+                paint_performance_chart(ui, &pts, 86.0);
             });
             ui.add_space(10.0);
 
-            // 4 tall neon-bordered rounded tiles in a SINGLE horizontal row (matching mockup!)
-            ui.allocate_ui(vec2(tiles_w, 104.0), |ui| {
-                let single_w = ((tiles_w - 24.0) / 4.0).max(58.0);
-                let tile = |ui: &mut Ui, title: &str, value: String, border: Color32| {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgb(13, 18, 36))
-                        .stroke(Stroke::new(1.4_f32, border))
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(Margin::symmetric(6, 16))
-                        .show(ui, |ui| {
-                            ui.set_min_size(vec2(single_w - 14.0, 62.0));
-                            ui.vertical_centered(|ui| {
-                                ui.label(RichText::new(title).size(11.0).color(border).strong());
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(value).size(19.0).strong().color(TEXT_PRIMARY));
-                            });
-                        });
-                };
-
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 7.0;
-                    tile(ui, "CPU", format!("{:.0}%", s.cpu_usage_pct), NEON_CYAN);
-                    tile(ui, "GPU", format!("{:.0}%", s.gpu_usage_pct.unwrap_or(0.0)), NEON_BLUE);
-                    tile(ui, "RAM", format!("{:.0}%", s.ram_usage_pct), NEON_PURPLE);
-                    tile(ui, "VRAM", format!("{:.0}%", s.vram_usage_pct()), NEON_PINK);
-                });
-            });
+            // FIXED: 4 equal columns so ALL FOUR glowing neon tiles (CPU, GPU, RAM, VRAM) render side-by-side!
+            ui.allocate_ui_with_layout(
+                vec2(tiles_w, 88.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    let metrics = [
+                        ("CPU", format!("{:.0}%", s.cpu_usage_pct), NEON_CYAN),
+                        ("GPU", format!("{:.0}%", s.gpu_usage_pct.unwrap_or(0.0)), NEON_BLUE),
+                        ("RAM", format!("{:.0}%", s.ram_usage_pct), NEON_PURPLE),
+                        ("VRAM", format!("{:.0}%", s.vram_usage_pct()), NEON_PINK),
+                    ];
+                    ui.columns(4, |cols| {
+                        for (idx, (title, value, border)) in metrics.into_iter().enumerate() {
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgb(13, 18, 36))
+                                .stroke(Stroke::new(1.4_f32, border))
+                                .corner_radius(CornerRadius::same(11))
+                                .inner_margin(Margin::symmetric(4, 14))
+                                .show(&mut cols[idx], |ui| {
+                                    ui.set_min_height(56.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(RichText::new(title).size(10.5).color(border).strong());
+                                        ui.add_space(4.0);
+                                        ui.label(RichText::new(value).size(18.5).strong().color(TEXT_PRIMARY));
+                                    });
+                                });
+                        }
+                    });
+                },
+            );
         });
 
-        ui.add_space(5.0);
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             status_pill(
                 ui,

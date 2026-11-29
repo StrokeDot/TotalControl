@@ -83,15 +83,15 @@ pub fn card_frame() -> egui::Frame {
         .fill(CARD_BG)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::symmetric(13, 10))
 }
 
 pub fn phone_frame() -> egui::Frame {
     egui::Frame::NONE
         .fill(PHONE_BG)
-        .stroke(Stroke::new(1.5_f32, BORDER_GLOW_PURPLE))
+        .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(22))
-        .inner_margin(Margin::same(16))
+        .inner_margin(Margin::symmetric(14, 12))
 }
 
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {

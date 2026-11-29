@@ -87,6 +87,8 @@ pub struct TotalControlApp {
     pub new_profile_name: String,
     last_poll: Instant,
     last_rgb_apply: Instant,
+    pending_ram_rgb_apply: bool,
+    pending_mb_rgb_apply: bool,
     config_dirty: bool,
 }
 
@@ -142,6 +144,8 @@ impl TotalControlApp {
             new_profile_name: String::new(),
             last_poll: Instant::now(),
             last_rgb_apply: Instant::now() - Duration::from_secs(1),
+            pending_ram_rgb_apply: false,
+            pending_mb_rgb_apply: false,
             config_dirty: false,
         };
 
@@ -167,14 +171,20 @@ impl TotalControlApp {
     pub fn apply_ram_rgb_throttled(&mut self) {
         if self.last_rgb_apply.elapsed() >= Duration::from_millis(140) {
             self.last_rgb_apply = Instant::now();
+            self.pending_ram_rgb_apply = false;
             self.apply_ram_rgb(false);
+        } else {
+            self.pending_ram_rgb_apply = true;
         }
     }
 
     pub fn apply_motherboard_rgb_throttled(&mut self) {
         if self.last_rgb_apply.elapsed() >= Duration::from_millis(140) {
             self.last_rgb_apply = Instant::now();
+            self.pending_mb_rgb_apply = false;
             self.apply_motherboard_rgb(false);
+        } else {
+            self.pending_mb_rgb_apply = true;
         }
     }
 
@@ -262,6 +272,17 @@ impl TotalControlApp {
     }
 
     fn poll_background_tasks(&mut self) {
+        if self.config.enable_rgb_control && self.last_rgb_apply.elapsed() >= Duration::from_millis(140) {
+            if self.pending_ram_rgb_apply {
+                self.pending_ram_rgb_apply = false;
+                self.last_rgb_apply = Instant::now();
+                self.apply_ram_rgb(false);
+            } else if self.pending_mb_rgb_apply {
+                self.pending_mb_rgb_apply = false;
+                self.last_rgb_apply = Instant::now();
+                self.apply_motherboard_rgb(false);
+            }
+        }
         if let Some(rx) = &self.driver_check_rx {
             if let Ok(rep) = rx.try_recv() {
                 self.driver_report = rep;
@@ -302,21 +323,21 @@ impl eframe::App for TotalControlApp {
 
         // Top navigation bar with owner's real logo + vector buttons
         egui::TopBottomPanel::top("tc_topbar")
-            .exact_height(46.0)
+            .exact_height(42.0)
             .frame(
                 egui::Frame::NONE
                     .fill(theme::BG_TOPBAR)
                     .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                    .inner_margin(Margin::symmetric(16, 6)),
+                    .inner_margin(Margin::symmetric(16, 5)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    let (logo_rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::hover());
+                    let (logo_rect, _) = ui.allocate_exact_size(vec2(26.0, 26.0), egui::Sense::hover());
                     logo::paint_logo_image(ui.painter(), logo_rect, &self.logo_tex, false);
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("Total Control")
-                            .size(17.0)
+                            .size(16.5)
                             .strong()
                             .color(theme::TEXT_PRIMARY),
                     );
@@ -340,7 +361,8 @@ impl eframe::App for TotalControlApp {
                             self.page = *target;
                         }
                         if idx + 1 < top_links.len() {
-                            ui.label(RichText::new("/").size(11.0).color(theme::BORDER_SUBTLE));
+                            let (dr, _) = ui.allocate_exact_size(vec2(8.0, 12.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dr.center(), 1.5, theme::TEXT_MUTED);
                         }
                     }
 
@@ -395,7 +417,7 @@ impl eframe::App for TotalControlApp {
             .frame(
                 egui::Frame::NONE
                     .fill(theme::BG_DEEP)
-                    .inner_margin(Margin::same(14)),
+                    .inner_margin(Margin::symmetric(14, 10)),
             )
             .show(ctx, |ui| {
                 if let Some((ref msg, when)) = self.toast {
@@ -493,7 +515,7 @@ impl TotalControlApp {
             painter.rect_filled(
                 rect,
                 CornerRadius::same(10),
-                Color32::from_rgba_unmultiplied(168, 85, 247, 25),
+                Color32::from_rgba_unmultiplied(168, 85, 247, 14),
             );
         }
 
