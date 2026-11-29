@@ -76,26 +76,68 @@ pub fn encode_zone_data(cfg: &ZoneLightingConfig) -> [u8; 10] {
     ]
 }
 
-/// Updates `JRGB1`, `JARGB_V2_1` (`j_rainbow_1`), and `JARGB_V2_2` (`j_rainbow_2`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MsiHeaderTarget {
+    AllHeaders,
+    Jrgb1,
+    JargbV2_1,
+    JargbV2_2,
+}
+
+impl MsiHeaderTarget {
+    pub const ALL: [MsiHeaderTarget; 4] = [
+        MsiHeaderTarget::AllHeaders,
+        MsiHeaderTarget::Jrgb1,
+        MsiHeaderTarget::JargbV2_1,
+        MsiHeaderTarget::JargbV2_2,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MsiHeaderTarget::AllHeaders => "All Headers Synced (JRGB1 + JARGB_V2_1/2)",
+            MsiHeaderTarget::Jrgb1 => "JRGB1 (12V 4-pin RGB)",
+            MsiHeaderTarget::JargbV2_1 => "JARGB_V2_1 (5V 3-pin ARGB #1)",
+            MsiHeaderTarget::JargbV2_2 => "JARGB_V2_2 (5V 3-pin ARGB #2)",
+        }
+    }
+}
+
+/// Updates selected header(s) (`JRGB1`, `JARGB_V2_1`, `JARGB_V2_2`, or all three)
 /// inside an existing 185-byte feature packet while preserving all other board bytes.
-pub fn patch_feature_packet_185(
+pub fn patch_feature_packet_185_target(
     packet: &mut [u8; PACKET_185_LEN],
     cfg: &ZoneLightingConfig,
+    target: MsiHeaderTarget,
     save_to_flash: bool,
 ) {
     packet[0] = REPORT_ID_185;
     let zone = encode_zone_data(cfg);
 
-    packet[OFFSET_JRGB1..OFFSET_JRGB1 + 10].copy_from_slice(&zone);
-    packet[OFFSET_JRAINBOW1..OFFSET_JRAINBOW1 + 10].copy_from_slice(&zone);
-    if packet[OFFSET_JRAINBOW1 + 10] == 0 {
-        packet[OFFSET_JRAINBOW1 + 10] = 100;
+    if matches!(target, MsiHeaderTarget::AllHeaders | MsiHeaderTarget::Jrgb1) {
+        packet[OFFSET_JRGB1..OFFSET_JRGB1 + 10].copy_from_slice(&zone);
     }
-    packet[OFFSET_JRAINBOW2..OFFSET_JRAINBOW2 + 10].copy_from_slice(&zone);
-    if packet[OFFSET_JRAINBOW2 + 10] == 0 {
-        packet[OFFSET_JRAINBOW2 + 10] = 100;
+    if matches!(target, MsiHeaderTarget::AllHeaders | MsiHeaderTarget::JargbV2_1) {
+        packet[OFFSET_JRAINBOW1..OFFSET_JRAINBOW1 + 10].copy_from_slice(&zone);
+        if packet[OFFSET_JRAINBOW1 + 10] == 0 {
+            packet[OFFSET_JRAINBOW1 + 10] = 100;
+        }
+    }
+    if matches!(target, MsiHeaderTarget::AllHeaders | MsiHeaderTarget::JargbV2_2) {
+        packet[OFFSET_JRAINBOW2..OFFSET_JRAINBOW2 + 10].copy_from_slice(&zone);
+        if packet[OFFSET_JRAINBOW2 + 10] == 0 {
+            packet[OFFSET_JRAINBOW2 + 10] = 100;
+        }
     }
     packet[OFFSET_SAVE_DATA] = if save_to_flash { 1 } else { 0 };
+}
+
+#[cfg(test)]
+pub fn patch_feature_packet_185(
+    packet: &mut [u8; PACKET_185_LEN],
+    cfg: &ZoneLightingConfig,
+    save_to_flash: bool,
+) {
+    patch_feature_packet_185_target(packet, cfg, MsiHeaderTarget::AllHeaders, save_to_flash);
 }
 
 #[cfg(windows)]
@@ -214,7 +256,11 @@ pub fn is_ms7d99_present() -> bool {
     }
 }
 
-pub fn apply_ms7d99_lighting(cfg: &ZoneLightingConfig, save_to_flash: bool) -> Result<(), String> {
+pub fn apply_ms7d99_lighting(
+    cfg: &ZoneLightingConfig,
+    target: MsiHeaderTarget,
+    save_to_flash: bool,
+) -> Result<(), String> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Devices::HumanInterfaceDevice::{HidD_GetFeature, HidD_SetFeature};
@@ -228,7 +274,7 @@ pub fn apply_ms7d99_lighting(cfg: &ZoneLightingConfig, save_to_flash: bool) -> R
         // Read current state first so untouched zones/flags remain intact
         let _ = unsafe { HidD_GetFeature(h, packet.as_mut_ptr() as *mut _, PACKET_185_LEN as u32) };
 
-        patch_feature_packet_185(&mut packet, cfg, save_to_flash);
+        patch_feature_packet_185_target(&mut packet, cfg, target, save_to_flash);
 
         let ok = unsafe { HidD_SetFeature(h, packet.as_mut_ptr() as *mut _, PACKET_185_LEN as u32) };
         unsafe { CloseHandle(h) };
@@ -240,7 +286,7 @@ pub fn apply_ms7d99_lighting(cfg: &ZoneLightingConfig, save_to_flash: bool) -> R
     }
     #[cfg(not(windows))]
     {
-        let _ = (cfg, save_to_flash);
+        let _ = (cfg, target, save_to_flash);
         Err("MSI HID control requires Windows".into())
     }
 }
@@ -276,6 +322,25 @@ mod tests {
         assert_eq!(pkt[OFFSET_JRAINBOW2 + 10], 100);
         // Save byte at 184
         assert_eq!(pkt[OFFSET_SAVE_DATA], 0);
+    }
+
+    #[test]
+    fn single_header_patch_preserves_other_headers() {
+        let mut pkt = [0u8; PACKET_185_LEN];
+        pkt[OFFSET_JRGB1] = 2; // existing Breathing on JRGB1
+        pkt[OFFSET_JRAINBOW2] = 26; // existing RainbowWave on JARGB_V2_2
+        let cfg = ZoneLightingConfig {
+            enabled: true,
+            effect: RgbEffect::Static,
+            speed: 50,
+            brightness: 100,
+            color: [10, 20, 30],
+            color2: [0, 0, 0],
+        };
+        patch_feature_packet_185_target(&mut pkt, &cfg, MsiHeaderTarget::JargbV2_1, false);
+        assert_eq!(pkt[OFFSET_JRGB1], 2, "JRGB1 must stay untouched");
+        assert_eq!(pkt[OFFSET_JRAINBOW1], 1, "JARGB_V2_1 must update to Static");
+        assert_eq!(pkt[OFFSET_JRAINBOW2], 26, "JARGB_V2_2 must stay untouched");
     }
 
     #[test]

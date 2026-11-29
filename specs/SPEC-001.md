@@ -27,7 +27,7 @@ MSI Center's background services caused PC instability and had to be mostly disa
 - No flashing BIOS from Windows and no silent background driver installs.
 - No cloud accounts, telemetry, or non-LAN exposure for Phone Monitor.
 - No Storage card/monitoring widget (excluded by owner).
-- No extra MSI Center modules yet (owner put Q3 on hold until they check MSI Center).
+- No extra MSI Center modules (owner confirmed MSI Center is bloated and dropped checking extras).
 - No live hardware writes during development before owner tests — verify thoroughly with unit tests and safe monitor-only defaults first.
 
 ## Answers to my questions
@@ -35,5 +35,5 @@ MSI Center's background services caused PC instability and had to be mostly disa
 - Q: Visual style? → A: Match the uploaded dark-neon mockup colors & geometric `TC` logo before the owner tests the app; drop Storage; keep motherboard/RAM driver & BIOS update awareness.
 - Q: Phone companion? → A: Reuse the existing PC Pulse Android app directly (rename or keep as PC Pulse later).
 - Q: Tech stack? → A: Pure Rust (`eframe`/`egui`), modular `core/` + `ui/`.
-- Q: Fan behavior & coexistence? → A: Fans must adjust automatically with temperature (no tedious manual FanControl setup); FanControl and MSI Mystic Light will be removed once Total Control is ready and verified.
-- Q: Extra MSI Center features? → A: On hold until owner checks MSI Center.
+- Q: Fan behavior & coexistence? → A: Fans must adjust automatically with temperature (no tedious manual FanControl setup) and detect only the actual fans physically present in the PC; FanControl and MSI Mystic Light will be removed once Total Control is ready and verified.
+- Q: Extra MSI Center features? → A: Dropped — stick cleanly to Cooling, Lighting (whatever is controllable), Live Monitoring + PC Pulse Phone, and Safe Motherboard Driver/BIOS Checker.

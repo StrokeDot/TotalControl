@@ -14,21 +14,48 @@ fn main() -> ExitCode {
             }
             "--diagnostics" => {
                 // Safe read-only diagnostic check (no GUI window, no hardware writes)
-                let id = core::hardware::win_sys::read_system_identity();
-                let conflicts = core::hardware::win_sys::check_service_conflicts();
-                let pawn_ok = core::hardware::pawnio::PawnIo::open().is_ok();
-                let nvml_ok = core::hardware::nvidia::NvidiaMonitor::open().is_ok();
-                let msi_hid = core::rgb::msi_hid::is_ms7d99_present();
+                let mut safe_cfg = core::config::AppConfig::default();
+                safe_cfg.enable_fan_control = false;
+                safe_cfg.enable_rgb_control = false;
+
+                let mut hw = core::hardware::HardwareManager::new();
+                let snap = hw.poll_and_apply(&safe_cfg);
+                let rgb = core::rgb::RgbManager::new(hw.pawnio());
+
                 println!("Total Control {} — Safe Read-Only Diagnostics", core::updater::CURRENT_VERSION);
-                println!("  PC: {} | Board: {} (BIOS {})", id.computer_name, id.motherboard_model, id.bios_version);
-                println!("  CPU: {}", id.cpu_name);
-                println!("  PawnIO: {pawn_ok} | NVML: {nvml_ok} | MSI 7D99 HID: {msi_hid}");
+                println!(
+                    "  PC: {} | Board: {} (BIOS {})",
+                    snap.identity.computer_name, snap.identity.motherboard_model, snap.identity.bios_version
+                );
+                println!("  CPU: {} ({:.1}% | temp: {:?})", snap.identity.cpu_name, snap.cpu_usage_pct, snap.cpu_temp_c);
+                println!(
+                    "  GPU: {:?} ({:?}% | temp: {:?}°C | power: {:?}W)",
+                    snap.gpu_name, snap.gpu_usage_pct, snap.gpu_temp_c, snap.gpu_power_w
+                );
+                println!("  RAM: {:.2} / {:.2} GB ({:.1}%)", snap.ram_used_gb, snap.ram_total_gb, snap.ram_usage_pct);
+                println!(
+                    "  Backends: Elevated={} | PawnIO={} (v0x{:X}) | NCT6687D={} | NVML={} | MSI 7D99 HID={}",
+                    snap.is_elevated, snap.pawnio_available, snap.pawnio_version, snap.nct6687d_available, snap.nvml_available, rgb.status.motherboard_detected
+                );
+                if let Some(p) = hw.pawnio() {
+                    if let Err(e) = p.read_intel_package_temp_c() {
+                        println!("  PawnIO MSR note: {e}");
+                    }
+                }
+                println!("  RGB RAM: {}", rgb.status.ram_detail);
+                println!("  Detected Fans ({}):", snap.fans.len());
+                for f in &snap.fans {
+                    println!(
+                        "    - {} [{}]: {} RPM | current {:.0}% | auto target {:.0}% | ctrl={}",
+                        f.label, f.id, f.rpm, f.current_percent, f.target_percent, f.controllable
+                    );
+                }
                 println!(
                     "  Services: FanControl={} MysticLight={} LightKeeper={} MSICenter={}",
-                    conflicts.fancontrol_running,
-                    conflicts.mystic_light_running,
-                    conflicts.lightkeeper_running,
-                    conflicts.msi_center_running
+                    snap.conflicts.fancontrol_running,
+                    snap.conflicts.mystic_light_running,
+                    snap.conflicts.lightkeeper_running,
+                    snap.conflicts.msi_center_running
                 );
                 return ExitCode::SUCCESS;
             }

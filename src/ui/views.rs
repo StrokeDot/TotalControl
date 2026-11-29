@@ -195,6 +195,21 @@ pub fn render_lighting_page(app: &mut TotalControlApp, ui: &mut Ui, is_motherboa
                 });
                 ui.add_space(6.0);
 
+                if is_motherboard {
+                    ui.horizontal(|ui| {
+                        ui.label("Header:");
+                        egui::ComboBox::from_id_salt("rgb_mb_header_target")
+                            .selected_text(app.selected_mb_header.label())
+                            .width(265.0)
+                            .show_ui(ui, |ui| {
+                                for h in crate::core::rgb::msi_hid::MsiHeaderTarget::ALL {
+                                    ui.selectable_value(&mut app.selected_mb_header, h, h.label());
+                                }
+                            });
+                    });
+                    ui.add_space(4.0);
+                }
+
                 ui.horizontal(|ui| {
                     ui.label("Effect:");
                     let prev = zone.effect;
@@ -289,6 +304,7 @@ pub fn render_performance_page(app: &mut TotalControlApp, ui: &mut Ui) {
             ui.label(format!("CPU Package Temp: {}", s.cpu_temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "—".into())));
             ui.label(format!("Motherboard Temp: {}", s.motherboard_temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "—".into())));
             ui.label(format!("VRM / MOS Temp: {}", s.vrm_temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "—".into())));
+            ui.label(format!("Chipset (PCH) Temp: {}", s.pch_temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "—".into())));
             ui.label(format!("RAM: {:.2} / {:.2} GB ({:.1}%)", s.ram_used_gb, s.ram_total_gb, s.ram_usage_pct));
         });
         card_frame().show(&mut cols[1], |ui| {
@@ -579,14 +595,24 @@ pub fn render_settings_page(app: &mut TotalControlApp, ui: &mut Ui) {
         ui.label(RichText::new("Hardware Backends & Service Conflict Guard").size(15.0).strong());
         ui.add_space(6.0);
         ui.horizontal(|ui| {
+            let pawn_lbl = if app.snapshot.pawnio_available {
+                format!("PawnIO v0x{:X}: Ready", app.snapshot.pawnio_version)
+            } else {
+                "PawnIO: Missing".into()
+            };
             status_pill(
                 ui,
-                if app.snapshot.pawnio_available { "PawnIO: Ready" } else { "PawnIO: Missing/No Admin" },
+                &pawn_lbl,
                 if app.snapshot.pawnio_available { NEON_GREEN } else { NEON_AMBER },
             );
             status_pill(
                 ui,
-                if app.snapshot.nct6687d_available { "NCT6687D: Ready" } else { "NCT6687D: Not Probed" },
+                if app.snapshot.is_elevated { "Admin: Elevated" } else { "Admin: Standard" },
+                if app.snapshot.is_elevated { NEON_GREEN } else { NEON_AMBER },
+            );
+            status_pill(
+                ui,
+                if app.snapshot.nct6687d_available { "NCT6687D: Ready" } else { "NCT6687D: Needs Admin" },
                 if app.snapshot.nct6687d_available { NEON_GREEN } else { NEON_AMBER },
             );
             status_pill(

@@ -14,18 +14,27 @@ const NCT6687D_CHIP_ID_HI: u8 = 0xD5;
 const NCT6687D_CHIP_ID_LO_MASK: u8 = 0xF0;
 const NCT6687D_CHIP_ID_LO_VAL: u8 = 0x90; // 0xD59x = NCT6687D
 
-const FAN_RPM_REGS: [u16; 8] = [0x140, 0x142, 0x144, 0x146, 0x148, 0x14A, 0x14C, 0x14E];
-const FAN_PWM_OUT_REGS: [u16; 8] = [0x160, 0x161, 0x162, 0x163, 0x164, 0x165, 0x166, 0x167];
+// Full 16-channel RPM register table from LibreHardwareMonitor Nct677X.cs (lines 559-574)
+const FAN_RPM_REGS: [u16; 16] = [
+    0x140, 0x142, 0x144, 0x146, 0x148, 0x14A, 0x14C, 0x14E,
+    0x150, 0x152, 0x154, 0x156, 0x158, 0x15A, 0x15C, 0x15E,
+];
+const FAN_PWM_OUT_REGS: [u16; 16] = [
+    0x160, 0x161, 0x162, 0x163, 0x164, 0x165, 0x166, 0x167,
+    0xE00, 0xE01, 0xE02, 0xE03, 0xE04, 0xE05, 0xE06, 0xE07,
+];
 const FAN_PWM_CMD_REGS: [u16; 8] = [0xA28, 0xA29, 0xA2A, 0xA2B, 0xA2C, 0xA2D, 0xA2E, 0xA2F];
 const FAN_CONTROL_MODE_REG: u16 = 0xA00;
 const FAN_PWM_REQUEST_REG: u16 = 0xA01;
 const FAN_CFG_REQUEST: u8 = 0x80;
 const FAN_CFG_COMPLETE: u8 = 0x40;
 
+const TEMP_CPU_EC_REG: u16 = 0x100;
 const TEMP_SYSTEM_REG: u16 = 0x102;
 const TEMP_MOS_VRM_REG: u16 = 0x104;
+const TEMP_PCH_REG: u16 = 0x106;
 
-pub const FAN_NAMES: [&str; 8] = [
+pub const FAN_NAMES: [&str; 16] = [
     "CPU Fan",
     "Pump Fan",
     "System Fan #1",
@@ -34,6 +43,14 @@ pub const FAN_NAMES: [&str; 8] = [
     "System Fan #4",
     "System Fan #5",
     "System Fan #6",
+    "System Fan #6 (Alt)",
+    "System Fan #5 (Alt)",
+    "System Fan #4 (Alt)",
+    "System Fan #3 (Alt)",
+    "System Fan #2 (Alt)",
+    "System Fan #1 (Alt)",
+    "Aux Fan #1",
+    "Aux Fan #2",
 ];
 
 #[derive(Debug, Clone)]
@@ -42,17 +59,20 @@ pub struct NctFanReading {
     pub default_name: &'static str,
     pub rpm: u32,
     pub duty_percent: f32,
+    pub controllable: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct NctSensorReadings {
+    pub ec_cpu_temp_c: Option<f32>,
     pub system_temp_c: Option<f32>,
     pub vrm_temp_c: Option<f32>,
+    pub pch_temp_c: Option<f32>,
     pub fans: Vec<NctFanReading>,
 }
 
 pub struct Nct6687d {
-    base_port: u16,
+    pub base_port: u16,
     saved_mode_bits: [Option<u8>; 8],
     saved_pwm_cmd: [Option<u8>; 8],
 }
@@ -99,7 +119,7 @@ impl Nct6687d {
             let _ = pawn.exec_lpc("ioctl_pio_outb", &[port, 0xAA], &mut []);
         }
 
-        Err("NCT6687D Super I/O not found".into())
+        Err("NCT6687D Super I/O not found (requires PawnIO + admin rights)".into())
     }
 
     fn read_ec_byte(&self, pawn: &PawnIo, address: u16) -> Result<u8, String> {
@@ -166,11 +186,11 @@ impl Nct6687d {
             let hi = self.read_ec_byte(pawn, reg).ok()? as i8 as f32;
             let lo = self.read_ec_byte(pawn, reg + 1).ok()?;
             let t = hi + 0.5 * ((lo >> 7) & 1) as f32;
-            if (0.0..=125.0).contains(&t) { Some(t) } else { None }
+            if (1.0..=125.0).contains(&t) { Some(t) } else { None }
         };
 
-        let mut fans = Vec::with_capacity(8);
-        for i in 0..8 {
+        let mut fans = Vec::with_capacity(16);
+        for i in 0..16 {
             let hi = self.read_ec_byte(pawn, FAN_RPM_REGS[i]).unwrap_or(0);
             let lo = self.read_ec_byte(pawn, FAN_RPM_REGS[i] + 1).unwrap_or(0);
             let rpm = decode_nct6687_rpm(hi, lo);
@@ -181,12 +201,15 @@ impl Nct6687d {
                 default_name: FAN_NAMES[i],
                 rpm,
                 duty_percent,
+                controllable: i < 8,
             });
         }
 
         NctSensorReadings {
+            ec_cpu_temp_c: read_temp(TEMP_CPU_EC_REG),
             system_temp_c: read_temp(TEMP_SYSTEM_REG),
             vrm_temp_c: read_temp(TEMP_MOS_VRM_REG),
+            pch_temp_c: read_temp(TEMP_PCH_REG),
             fans,
         }
     }
@@ -194,7 +217,7 @@ impl Nct6687d {
     /// Sets manual PWM duty (0–100%) on fan channel `0..8`, saving original BIOS mode on first write.
     pub fn set_fan_duty(&mut self, pawn: &PawnIo, index: usize, percent: f32) -> Result<(), String> {
         if index >= 8 {
-            return Err("Fan index out of range".into());
+            return Err("Fan index out of controllable range (0..8)".into());
         }
         let _lock = NamedBusMutex::acquire_isa(100)
             .ok_or_else(|| "Timed out acquiring ISA bus mutex".to_string())?;

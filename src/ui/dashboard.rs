@@ -21,7 +21,34 @@ pub fn render_dashboard(app: &mut TotalControlApp, ui: &mut Ui) {
 
     // 1. Hero banner with TC logo, glowing rainbow wave, and Active Profile selector
     render_hero_banner(app, ui, time);
-    ui.add_space(12.0);
+    ui.add_space(10.0);
+
+    // Elevation banner when running non-elevated (needed for PawnIO CPU temp, NCT6687D fans & DDR5 RAM RGB)
+    if !app.snapshot.is_elevated {
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(38, 28, 16))
+            .stroke(Stroke::new(1.0_f32, NEON_AMBER))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("⚠ Standard Mode: CPU temp, motherboard fans (NCT6687D), and DDR5 RAM RGB need Administrator access for PawnIO.")
+                            .size(12.0)
+                            .color(NEON_AMBER),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Relaunch as Administrator").clicked() {
+                            match crate::core::hardware::win_sys::relaunch_as_admin() {
+                                Ok(()) => std::process::exit(0),
+                                Err(e) => app.notify(e),
+                            }
+                        }
+                    });
+                });
+            });
+        ui.add_space(10.0);
+    }
 
     // 2. Top system summary strip: My PC | CPU | GPU | RAM | MB & BIOS Updates (NO Storage)
     render_top_metrics_strip(app, ui);

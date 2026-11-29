@@ -34,15 +34,6 @@ impl CoolingMode {
             CoolingMode::Custom => "Custom Curve",
         }
     }
-
-    pub fn short_label(self) -> &'static str {
-        match self {
-            CoolingMode::Quiet => "Quiet",
-            CoolingMode::Balanced => "Balanced",
-            CoolingMode::Performance => "Performance",
-            CoolingMode::Custom => "Custom",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -136,10 +127,6 @@ impl Hysteresis {
         self.up.reset();
         self.down.reset();
         self.latched = None;
-    }
-
-    pub fn latched_temp(&self) -> Option<f32> {
-        self.latched.map(|v| v as f32)
     }
 
     pub fn trigger(&mut self, current_temp: f32, is_outside_limits: bool) -> bool {

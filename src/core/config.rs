@@ -196,12 +196,7 @@ impl Default for AppConfig {
                 Profile::quiet_night(),
                 Profile::gaming_boost(),
             ],
-            fan_channels: vec![
-                FanChannelConfig::default_for("nct6687d/0", "CPU Fan"),
-                FanChannelConfig::default_for("nct6687d/1", "Pump Fan"),
-                FanChannelConfig::default_for("nvapi/0", "GPU Fan 1"),
-                FanChannelConfig::default_for("nvapi/1", "GPU Fan 2"),
-            ],
+            fan_channels: Vec::new(),
             enable_fan_control: false,
             enable_rgb_control: false,
             apply_rgb_on_startup: true,

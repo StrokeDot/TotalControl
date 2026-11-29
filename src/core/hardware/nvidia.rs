@@ -46,7 +46,6 @@ type FnSetDefaultFanV2 = unsafe extern "C" fn(device: NvmlDevice, fan: c_uint) -
 
 #[derive(Debug, Clone)]
 pub struct NvidiaFanSample {
-    pub index: u32,
     pub duty_percent: u32,
     pub rpm: Option<u32>,
 }
@@ -213,7 +212,6 @@ impl NvidiaMonitor {
                 }
             });
             fans.push(NvidiaFanSample {
-                index: idx,
                 duty_percent: duty,
                 rpm,
             });

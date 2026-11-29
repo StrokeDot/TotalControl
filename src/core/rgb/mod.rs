@@ -132,10 +132,16 @@ impl RgbManager {
         }
     }
 
-    pub fn apply_motherboard(&mut self, cfg: &ZoneLightingConfig, save_to_flash: bool) -> Result<(), String> {
-        msi_hid::apply_ms7d99_lighting(cfg, save_to_flash)?;
+    pub fn apply_motherboard(
+        &mut self,
+        cfg: &ZoneLightingConfig,
+        target: msi_hid::MsiHeaderTarget,
+        save_to_flash: bool,
+    ) -> Result<(), String> {
+        msi_hid::apply_ms7d99_lighting(cfg, target, save_to_flash)?;
         self.status.last_apply_message = Some(format!(
-            "Applied motherboard lighting: {} ({}% brightness)",
+            "Applied motherboard lighting ({}): {} ({}% brightness)",
+            target.label(),
             if cfg.enabled { cfg.effect.label() } else { "Off" },
             cfg.brightness
         ));

@@ -70,6 +70,7 @@ pub struct TotalControlApp {
     pub snapshot: HardwareSnapshot,
     pub page: NavPage,
     pub lighting_expanded: bool,
+    pub selected_mb_header: crate::core::rgb::msi_hid::MsiHeaderTarget,
     pub chart_window: ChartWindow,
     pub driver_report: DriverAuditReport,
     pub driver_check_rx: Option<Receiver<DriverAuditReport>>,
@@ -116,6 +117,7 @@ impl TotalControlApp {
             snapshot,
             page: NavPage::Dashboard,
             lighting_expanded: true,
+            selected_mb_header: crate::core::rgb::msi_hid::MsiHeaderTarget::AllHeaders,
             chart_window: ChartWindow::OneMin,
             driver_report,
             driver_check_rx: None,
@@ -183,7 +185,7 @@ impl TotalControlApp {
             return;
         }
         let cfg = self.config.active_profile().motherboard_rgb.clone();
-        match self.rgb.apply_motherboard(&cfg, save_to_flash) {
+        match self.rgb.apply_motherboard(&cfg, self.selected_mb_header, save_to_flash) {
             Ok(()) => self.notify("Motherboard RGB updated!"),
             Err(e) => self.notify(format!("Motherboard RGB: {e}")),
         }

@@ -280,6 +280,68 @@ pub fn check_service_conflicts() -> ServiceConflicts {
     }
 }
 
+/// Returns `true` if Total Control is running with Administrator elevation (required by PawnIO).
+pub fn is_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        let mut token: HANDLE = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len = 0u32;
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                &mut elev as *mut _ as *mut _,
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+        };
+        unsafe { CloseHandle(token) };
+        ok != 0 && elev.TokenIsElevated != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Launches an elevated copy of the current executable via Windows UAC (`runas`).
+pub fn relaunch_as_admin() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::{SHELLEXECUTEINFOW, ShellExecuteExW};
+
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+        let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+        let file: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.nShow = 1; // SW_SHOWNORMAL
+        let ok = unsafe { ShellExecuteExW(&mut info) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err("Administrator relaunch was cancelled or blocked.".into())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Elevation only supported on Windows".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

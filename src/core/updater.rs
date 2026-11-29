@@ -105,6 +105,7 @@ pub fn download_and_stage_update(asset_url: &str) -> Result<(PathBuf, PathBuf), 
         return Err("Downloaded file is not a valid Windows executable".into());
     }
     fs::write(&staged, &bytes).map_err(|e| format!("write staged exe: {e}"))?;
+    let _sha = crate::core::driver_checker::file_sha256(&staged)?;
     Ok((backup, staged))
 }
 

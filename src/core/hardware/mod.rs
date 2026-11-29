@@ -30,10 +30,6 @@ pub struct ServiceConflicts {
 }
 
 impl ServiceConflicts {
-    pub fn has_fan_conflict(&self) -> bool {
-        self.fancontrol_running
-    }
-
     pub fn has_rgb_conflict(&self) -> bool {
         self.mystic_light_running || self.lightkeeper_running
     }
@@ -98,6 +94,7 @@ pub struct HardwareSnapshot {
     pub cpu_temp_c: Option<f32>,
     pub motherboard_temp_c: Option<f32>,
     pub vrm_temp_c: Option<f32>,
+    pub pch_temp_c: Option<f32>,
     pub ram_usage_pct: f32,
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
@@ -112,8 +109,10 @@ pub struct HardwareSnapshot {
     pub fans: Vec<FanReading>,
     pub conflicts: ServiceConflicts,
     pub pawnio_available: bool,
+    pub pawnio_version: u32,
     pub nct6687d_available: bool,
     pub nvml_available: bool,
+    pub is_elevated: bool,
     pub emergency_cooling: bool,
     pub active_alerts: Vec<String>,
 }
@@ -127,6 +126,7 @@ impl Default for HardwareSnapshot {
             cpu_temp_c: None,
             motherboard_temp_c: None,
             vrm_temp_c: None,
+            pch_temp_c: None,
             ram_usage_pct: 0.0,
             ram_used_gb: 0.0,
             ram_total_gb: 32.0,
@@ -141,8 +141,10 @@ impl Default for HardwareSnapshot {
             fans: Vec::new(),
             conflicts: ServiceConflicts::default(),
             pawnio_available: false,
+            pawnio_version: 0,
             nct6687d_available: false,
             nvml_available: false,
+            is_elevated: false,
             emergency_cooling: false,
             active_alerts: Vec::new(),
         }
@@ -200,12 +202,9 @@ impl TelemetryHistory {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.samples.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.samples.is_empty()
     }
 }
 
@@ -263,18 +262,25 @@ impl HardwareManager {
         }
 
         let sys = self.win_sampler.sample();
-        let cpu_temp = self
+        let msr_cpu_temp = self
             .pawn
             .as_ref()
             .and_then(|p| p.read_intel_package_temp_c().ok());
 
-        let (mb_temp, vrm_temp, nct_fans) = match (&self.pawn, &self.nct) {
+        let (ec_cpu_temp, mb_temp, vrm_temp, pch_temp, nct_fans) = match (&self.pawn, &self.nct) {
             (Some(p), Some(nct)) => {
                 let readings = nct.read_sensors(p);
-                (readings.system_temp_c, readings.vrm_temp_c, readings.fans)
+                (
+                    readings.ec_cpu_temp_c,
+                    readings.system_temp_c,
+                    readings.vrm_temp_c,
+                    readings.pch_temp_c,
+                    readings.fans,
+                )
             }
-            _ => (None, None, Vec::new()),
+            _ => (None, None, None, None, Vec::new()),
         };
+        let cpu_temp = msr_cpu_temp.or(ec_cpu_temp);
 
         let gpu = self.nvml.as_ref().and_then(|n| n.sample().ok());
         if let Some(ref g) = gpu {
@@ -288,11 +294,11 @@ impl HardwareManager {
 
         let mut fans = Vec::new();
 
-        // Motherboard fans (NCT6687D)
+        // Motherboard fans (NCT6687D): detect ONLY actually connected/spinning headers automatically
         if !nct_fans.is_empty() {
             for f in &nct_fans {
-                if f.index >= 2 && f.rpm == 0 {
-                    // Hide unpopulated System Fan headers automatically (keep CPU & Pump always visible)
+                // Only display physically detected headers (spinning RPM > 0, or CPU/Pump if PWM > 0)
+                if f.rpm == 0 && (f.index >= 2 || f.duty_percent <= 0.1) {
                     continue;
                 }
                 let id = format!("nct6687d/{}", f.index);
@@ -336,7 +342,7 @@ impl HardwareManager {
                 );
 
                 // Write to hardware ONLY if user explicitly enabled fan control AND FanControl.Service is not conflicting
-                if cfg.enable_fan_control && !self.cached_conflicts.fancontrol_running {
+                if f.controllable && cfg.enable_fan_control && !self.cached_conflicts.fancontrol_running {
                     if let (Some(p), Some(nct)) = (&self.pawn, &mut self.nct) {
                         let _ = nct.set_fan_duty(p, f.index, target);
                     }
@@ -349,8 +355,8 @@ impl HardwareManager {
                     current_percent: f.duty_percent,
                     target_percent: target,
                     is_gpu: false,
-                    controllable: true,
-                    connected: f.rpm > 0 || f.index < 2,
+                    controllable: f.controllable,
+                    connected: f.rpm > 0,
                 });
             }
         }
@@ -444,6 +450,7 @@ impl HardwareManager {
             cpu_temp_c: cpu_temp,
             motherboard_temp_c: mb_temp,
             vrm_temp_c: vrm_temp,
+            pch_temp_c: pch_temp,
             ram_usage_pct: sys.ram_usage_pct,
             ram_used_gb: sys.ram_used_gb,
             ram_total_gb: sys.ram_total_gb,
@@ -458,8 +465,10 @@ impl HardwareManager {
             fans,
             conflicts: self.cached_conflicts.clone(),
             pawnio_available: self.pawn.is_some(),
+            pawnio_version: self.pawn.as_ref().map(|p| p.version).unwrap_or(0),
             nct6687d_available: self.nct.is_some(),
             nvml_available: self.nvml.is_some(),
+            is_elevated: win_sys::is_elevated(),
             emergency_cooling: self.cooling.emergency_active,
             active_alerts,
         };
