@@ -234,6 +234,28 @@ impl TotalControlApp {
         self.snapshot.identity.ram_sticks.len().max(1)
     }
 
+    pub fn set_cooling_mode(&mut self, mode: crate::core::engine::CoolingMode) {
+        self.config.active_profile_mut().cooling_mode = mode;
+        self.mark_dirty();
+        self.hw.notify_cooling_mode_changed();
+        self.snapshot = self.hw.poll_and_apply(&self.config);
+        if self.config.enable_fan_control && !self.snapshot.conflicts.fancontrol_running {
+            if self.snapshot.emergency_cooling {
+                self.notify(format!(
+                    "{} selected — Thermal Guard (95°C+) is temporarily holding 100% to protect CPU.",
+                    mode.label()
+                ));
+            } else {
+                self.notify(format!("Cooling set to {} — {}", mode.label(), mode.description()));
+            }
+        } else {
+            self.notify(format!(
+                "{} saved (Enable Auto Cooling to apply live to hardware).",
+                mode.label()
+            ));
+        }
+    }
+
     pub fn enable_live_fan_control_if_safe(&mut self) -> bool {
         if self.snapshot.conflicts.fancontrol_running {
             self.notify("FanControl.Service is still running. Stop it first before enabling Live Auto Cooling.");

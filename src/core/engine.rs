@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
-pub const EMERGENCY_CPU_TEMP_C: f32 = 92.0;
+pub const EMERGENCY_CPU_TEMP_C: f32 = 95.0;
 pub const EMERGENCY_GPU_TEMP_C: f32 = 86.0;
 pub const DEFAULT_HYSTERESIS_UP: f64 = 2.0;
 pub const DEFAULT_HYSTERESIS_DOWN: f64 = 2.0;
@@ -15,23 +15,64 @@ pub enum CoolingMode {
     Quiet,
     Balanced,
     Performance,
+    SteadySilent,
+    SteadyBalanced,
+    SteadyCool,
     Custom,
 }
 
 impl CoolingMode {
-    pub const ALL: [CoolingMode; 4] = [
+    pub const ALL: [CoolingMode; 7] = [
+        CoolingMode::Quiet,
+        CoolingMode::Balanced,
+        CoolingMode::Performance,
+        CoolingMode::SteadySilent,
+        CoolingMode::SteadyBalanced,
+        CoolingMode::SteadyCool,
+        CoolingMode::Custom,
+    ];
+
+    pub const AUTO_MODES: [CoolingMode; 4] = [
         CoolingMode::Quiet,
         CoolingMode::Balanced,
         CoolingMode::Performance,
         CoolingMode::Custom,
     ];
 
+    pub const STEADY_MODES: [CoolingMode; 3] = [
+        CoolingMode::SteadySilent,
+        CoolingMode::SteadyBalanced,
+        CoolingMode::SteadyCool,
+    ];
+
+    pub fn is_steady(self) -> bool {
+        matches!(
+            self,
+            CoolingMode::SteadySilent | CoolingMode::SteadyBalanced | CoolingMode::SteadyCool
+        )
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             CoolingMode::Quiet => "Quiet (Auto)",
             CoolingMode::Balanced => "Balanced (Auto)",
             CoolingMode::Performance => "Performance (Auto)",
+            CoolingMode::SteadySilent => "Steady Silent (40%)",
+            CoolingMode::SteadyBalanced => "Steady Balanced (55%)",
+            CoolingMode::SteadyCool => "Steady Cool (72%)",
             CoolingMode::Custom => "Custom Curve",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            CoolingMode::Quiet => "Gentle auto curve — keeps radiator fans calm up to 84°C.",
+            CoolingMode::Balanced => "Smooth 8-second averaged everyday auto curve.",
+            CoolingMode::Performance => "High-airflow auto curve for heavy gaming & rendering.",
+            CoolingMode::SteadySilent => "Constant Radiator 40% · AIO Pump 72% — zero up-and-down revving (95°C safety guard).",
+            CoolingMode::SteadyBalanced => "Constant Radiator 55% · AIO Pump 82% — steady cool airflow, zero revving (95°C safety guard).",
+            CoolingMode::SteadyCool => "Constant Radiator 72% · AIO Pump 92% — strong steady cooling, zero revving (95°C safety guard).",
+            CoolingMode::Custom => "Follows your custom curve or per-fan manual sliders.",
         }
     }
 }
@@ -192,15 +233,16 @@ pub fn evaluate_curve(points: &[CurvePoint], temp_c: f32) -> (f32, bool) {
     (last.percent.clamp(0.0, 100.0), true)
 }
 
-/// Built-in automatic curves for CPU/Radiator/Case and GPU fans (tuned for smooth 14th-gen Intel acoustics).
+/// Built-in automatic and steady curves for CPU/Radiator/Case and GPU fans (tuned for smooth 14th-gen Intel acoustics).
 pub fn preset_cpu_curve(mode: CoolingMode) -> Vec<CurvePoint> {
     match mode {
         CoolingMode::Quiet => vec![
-            CurvePoint { temp_c: 35.0, percent: 28.0 },
-            CurvePoint { temp_c: 58.0, percent: 38.0 },
-            CurvePoint { temp_c: 72.0, percent: 52.0 },
-            CurvePoint { temp_c: 82.0, percent: 70.0 },
-            CurvePoint { temp_c: 90.0, percent: 100.0 },
+            CurvePoint { temp_c: 35.0, percent: 26.0 },
+            CurvePoint { temp_c: 60.0, percent: 34.0 },
+            CurvePoint { temp_c: 75.0, percent: 44.0 },
+            CurvePoint { temp_c: 84.0, percent: 56.0 },
+            CurvePoint { temp_c: 90.0, percent: 78.0 },
+            CurvePoint { temp_c: 95.0, percent: 100.0 },
         ],
         CoolingMode::Balanced | CoolingMode::Custom => vec![
             CurvePoint { temp_c: 35.0, percent: 34.0 },
@@ -216,6 +258,18 @@ pub fn preset_cpu_curve(mode: CoolingMode) -> Vec<CurvePoint> {
             CurvePoint { temp_c: 78.0, percent: 92.0 },
             CurvePoint { temp_c: 85.0, percent: 100.0 },
         ],
+        CoolingMode::SteadySilent => vec![
+            CurvePoint { temp_c: 20.0, percent: 40.0 },
+            CurvePoint { temp_c: 94.0, percent: 40.0 },
+        ],
+        CoolingMode::SteadyBalanced => vec![
+            CurvePoint { temp_c: 20.0, percent: 55.0 },
+            CurvePoint { temp_c: 94.0, percent: 55.0 },
+        ],
+        CoolingMode::SteadyCool => vec![
+            CurvePoint { temp_c: 20.0, percent: 72.0 },
+            CurvePoint { temp_c: 94.0, percent: 72.0 },
+        ],
     }
 }
 
@@ -225,9 +279,9 @@ pub fn preset_pump_curve(mode: CoolingMode) -> Vec<CurvePoint> {
     match mode {
         CoolingMode::Quiet => vec![
             CurvePoint { temp_c: 40.0, percent: 68.0 },
-            CurvePoint { temp_c: 70.0, percent: 76.0 },
-            CurvePoint { temp_c: 84.0, percent: 90.0 },
-            CurvePoint { temp_c: 90.0, percent: 100.0 },
+            CurvePoint { temp_c: 75.0, percent: 72.0 },
+            CurvePoint { temp_c: 86.0, percent: 82.0 },
+            CurvePoint { temp_c: 95.0, percent: 100.0 },
         ],
         CoolingMode::Balanced | CoolingMode::Custom => vec![
             CurvePoint { temp_c: 40.0, percent: 72.0 },
@@ -240,19 +294,34 @@ pub fn preset_pump_curve(mode: CoolingMode) -> Vec<CurvePoint> {
             CurvePoint { temp_c: 62.0, percent: 92.0 },
             CurvePoint { temp_c: 78.0, percent: 100.0 },
         ],
+        CoolingMode::SteadySilent => vec![
+            CurvePoint { temp_c: 20.0, percent: 72.0 },
+            CurvePoint { temp_c: 94.0, percent: 72.0 },
+        ],
+        CoolingMode::SteadyBalanced => vec![
+            CurvePoint { temp_c: 20.0, percent: 82.0 },
+            CurvePoint { temp_c: 94.0, percent: 82.0 },
+        ],
+        CoolingMode::SteadyCool => vec![
+            CurvePoint { temp_c: 20.0, percent: 92.0 },
+            CurvePoint { temp_c: 94.0, percent: 92.0 },
+        ],
     }
 }
 
 pub fn preset_gpu_curve(mode: CoolingMode) -> Vec<CurvePoint> {
     match mode {
-        CoolingMode::Quiet => vec![
+        CoolingMode::Quiet | CoolingMode::SteadySilent => vec![
             CurvePoint { temp_c: 45.0, percent: 0.0 },
-            CurvePoint { temp_c: 52.0, percent: 32.0 },
-            CurvePoint { temp_c: 68.0, percent: 55.0 },
-            CurvePoint { temp_c: 78.0, percent: 75.0 },
-            CurvePoint { temp_c: 85.0, percent: 100.0 },
+            CurvePoint { temp_c: 55.0, percent: 30.0 },
+            CurvePoint { temp_c: 70.0, percent: 48.0 },
+            CurvePoint { temp_c: 80.0, percent: 68.0 },
+            CurvePoint { temp_c: 86.0, percent: 100.0 },
         ],
-        CoolingMode::Balanced | CoolingMode::Custom => vec![
+        CoolingMode::Balanced
+        | CoolingMode::SteadyBalanced
+        | CoolingMode::SteadyCool
+        | CoolingMode::Custom => vec![
             CurvePoint { temp_c: 40.0, percent: 30.0 },
             CurvePoint { temp_c: 55.0, percent: 46.0 },
             CurvePoint { temp_c: 68.0, percent: 68.0 },
@@ -270,14 +339,17 @@ pub fn preset_gpu_curve(mode: CoolingMode) -> Vec<CurvePoint> {
 
 pub fn preset_hysteresis(mode: CoolingMode) -> HysteresisConfig {
     match mode {
-        CoolingMode::Quiet => HysteresisConfig {
+        CoolingMode::Quiet | CoolingMode::SteadySilent => HysteresisConfig {
             hysteresis_up: 4.5,
             hysteresis_down: 5.5,
             response_time_up: 4,
             response_time_down: 6,
             ignore_at_limits: true,
         },
-        CoolingMode::Balanced | CoolingMode::Custom => HysteresisConfig {
+        CoolingMode::Balanced
+        | CoolingMode::SteadyBalanced
+        | CoolingMode::SteadyCool
+        | CoolingMode::Custom => HysteresisConfig {
             hysteresis_up: 3.5,
             hysteresis_down: 4.5,
             response_time_up: 3,
@@ -303,6 +375,10 @@ pub struct ChannelControllerState {
     pub latched_output: f32,
     /// Rolling temperature window (~8s for AIO/CPU, ~3s for GPU) to prevent noisy 1-second revving.
     pub temp_window: VecDeque<f32>,
+    /// Tracks the last CoolingMode applied to this channel so switching modes responds immediately.
+    pub last_mode: Option<CoolingMode>,
+    /// Short fast-slew window right after a mode switch so fans drop/rise right away when clicked.
+    pub mode_snap_ticks: u8,
 }
 
 impl ChannelControllerState {
@@ -314,7 +390,14 @@ impl ChannelControllerState {
             hysteresis: Hysteresis::new(hysteresis_cfg),
             latched_output: initial_percent.clamp(0.0, 100.0),
             temp_window: VecDeque::with_capacity(10),
+            last_mode: None,
+            mode_snap_ticks: 0,
         }
+    }
+
+    pub fn notify_mode_changed(&mut self) {
+        self.hysteresis.reset();
+        self.mode_snap_ticks = 3;
     }
 
     pub fn push_smoothed_temp(&mut self, temp_c: f32, window_len: usize) -> f32 {
@@ -449,8 +532,25 @@ impl SmartCoolingEngine {
             .or_insert_with(|| ChannelControllerState::new(initial_pct, hyst_cfg.clone()));
         state.hysteresis.set_config(hyst_cfg);
 
+        // If the user switched cooling modes (e.g., Balanced -> Quiet or Steady Silent),
+        // immediately clear hysteresis latch and allow a fast 3-tick transition so the change is heard right away!
+        if state.last_mode.is_some_and(|prev| prev != mode) {
+            state.notify_mode_changed();
+        }
+        state.last_mode = Some(mode);
+
         let desired = if manual_override {
             manual_percent.clamp(min_pct, max_pct)
+        } else if !is_gpu_channel && mode.is_steady() {
+            // Steady modes lock Radiator Fans & AIO Pump to an exact constant speed (zero revving!)
+            let curve = if is_pump_channel {
+                preset_pump_curve(mode)
+            } else {
+                preset_cpu_curve(mode)
+            };
+            let steady_pct = curve.first().map(|p| p.percent).unwrap_or(50.0);
+            state.latched_output = steady_pct;
+            steady_pct
         } else {
             // Automatic smart source selection:
             // GPU fans track GPU core temp; AIO pump tracks CPU temp; Radiator/Case fans track CPU & GPU
@@ -489,9 +589,15 @@ impl SmartCoolingEngine {
             state.latched_output
         };
 
-        // Keep ramps gentle (~3-4%/sec on CPU/AIO) so changes are gradual and pleasant to the ear
-        let effective_up = if is_gpu_channel { step_up } else { step_up.min(4.0) };
-        let effective_down = if is_gpu_channel { step_down } else { step_down.min(3.0) };
+        // Fast transition right after user clicks a new mode; gentle ~3-4%/s ramps during normal operation
+        let (effective_up, effective_down) = if state.mode_snap_ticks > 0 {
+            state.mode_snap_ticks -= 1;
+            (35.0_f32, 35.0_f32)
+        } else if is_gpu_channel {
+            (step_up, step_down)
+        } else {
+            (step_up.min(4.0), step_down.min(3.0))
+        };
 
         state.step_towards(
             desired,
@@ -504,6 +610,13 @@ impl SmartCoolingEngine {
             stop_pct,
             emergency,
         )
+    }
+
+    /// Force an immediate smooth transition across all channels when the user clicks a new preset or profile.
+    pub fn on_mode_changed(&mut self) {
+        for state in self.states.values_mut() {
+            state.notify_mode_changed();
+        }
     }
 
     pub fn clear_emergency_flag(&mut self) {
@@ -709,7 +822,7 @@ mod tests {
             &hyst,
             true,
             25.0, // user forced manual 25%
-            Some(94.0), // emergency!
+            Some(96.0), // emergency (>= 95C)!
             Some(50.0),
             Some(900),
             20.0,
@@ -720,6 +833,142 @@ mod tests {
             15.0,
         );
         assert_eq!(duty, 100.0);
+        assert!(eng.emergency_active);
+    }
+
+    #[test]
+    fn switching_to_quiet_drops_fan_speed_immediately() {
+        let mut eng = SmartCoolingEngine::new();
+        let hyst = HysteresisConfig::default();
+        let mut balanced = 0.0;
+        for _ in 0..12 {
+            balanced = eng.compute_channel(
+                "nct6687d/1",
+                false,
+                false,
+                CoolingMode::Balanced,
+                &[],
+                &[],
+                &hyst,
+                false,
+                40.0,
+                Some(78.0),
+                Some(35.0),
+                Some(1600),
+                20.0,
+                100.0,
+                8.0,
+                6.0,
+                25.0,
+                0.0,
+            );
+        }
+        assert!(balanced >= 70.0, "Balanced at 78C should be ~75%, got {balanced}");
+
+        // User clicks Quiet (Auto) -> should drop noticeably on the VERY FIRST tick!
+        let quiet_tick1 = eng.compute_channel(
+            "nct6687d/1",
+            false,
+            false,
+            CoolingMode::Quiet,
+            &[],
+            &[],
+            &hyst,
+            false,
+            40.0,
+            Some(78.0),
+            Some(35.0),
+            Some(1600),
+            20.0,
+            100.0,
+            8.0,
+            6.0,
+            25.0,
+            0.0,
+        );
+        assert!(
+            quiet_tick1 <= 52.0,
+            "Switching to Quiet at 78C must drop immediately (~48%), got {quiet_tick1} (was {balanced})"
+        );
+    }
+
+    #[test]
+    fn steady_modes_hold_constant_speed_with_thermal_guard() {
+        let mut eng = SmartCoolingEngine::new();
+        let hyst = HysteresisConfig::default();
+        for temp in [42.0_f32, 65.0, 82.0, 55.0, 88.0] {
+            let rad = eng.compute_channel(
+                "nct6687d/1",
+                false,
+                false,
+                CoolingMode::SteadySilent,
+                &[],
+                &[],
+                &hyst,
+                false,
+                40.0,
+                Some(temp),
+                Some(40.0),
+                Some(1050),
+                20.0,
+                100.0,
+                8.0,
+                6.0,
+                25.0,
+                0.0,
+            );
+            assert!(
+                (rad - 40.0).abs() < 0.01,
+                "SteadySilent radiator must stay locked at 40% at {temp}C, got {rad}"
+            );
+            let pump = eng.compute_channel(
+                "nct6687d/0",
+                false,
+                true,
+                CoolingMode::SteadySilent,
+                &[],
+                &[],
+                &hyst,
+                false,
+                72.0,
+                Some(temp),
+                Some(40.0),
+                Some(2900),
+                65.0,
+                100.0,
+                8.0,
+                6.0,
+                70.0,
+                0.0,
+            );
+            assert!(
+                (pump - 72.0).abs() < 0.01,
+                "SteadySilent pump must stay locked at 72% at {temp}C, got {pump}"
+            );
+        }
+
+        // Thermal emergency (>= 95C) still protects the CPU even in SteadySilent!
+        let emergency_rad = eng.compute_channel(
+            "nct6687d/1",
+            false,
+            false,
+            CoolingMode::SteadySilent,
+            &[],
+            &[],
+            &hyst,
+            false,
+            40.0,
+            Some(96.0),
+            Some(40.0),
+            Some(1050),
+            20.0,
+            100.0,
+            8.0,
+            6.0,
+            25.0,
+            0.0,
+        );
+        assert_eq!(emergency_rad, 100.0);
         assert!(eng.emergency_active);
     }
 

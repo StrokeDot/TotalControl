@@ -578,6 +578,11 @@ impl HardwareManager {
         snap
     }
 
+    /// Force immediate smooth transition when the user clicks a new Cooling Mode or Profile.
+    pub fn notify_cooling_mode_changed(&mut self) {
+        self.cooling.on_mode_changed();
+    }
+
     /// Restore motherboard and GPU fans back to automatic BIOS/driver defaults on clean exit.
     pub fn restore_fans_to_default(&mut self) {
         if let (Some(p), Some(nct)) = (&self.pawn, &mut self.nct) {

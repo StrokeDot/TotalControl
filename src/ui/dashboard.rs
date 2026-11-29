@@ -161,6 +161,8 @@ fn render_hero_banner(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                         if selected != current {
                             app.config.active_profile = selected;
                             app.mark_dirty();
+                            app.hw.notify_cooling_mode_changed();
+                            app.snapshot = app.hw.poll_and_apply(&app.config);
                             if app.config.enable_rgb_control && !app.snapshot.conflicts.has_rgb_conflict() {
                                 app.apply_motherboard_rgb(false);
                                 app.apply_ram_rgb(false);
@@ -361,15 +363,14 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
                 let prev = mode;
                 egui::ComboBox::from_id_salt("dash_cooling_mode")
                     .selected_text(mode.label())
-                    .width(128.0)
+                    .width(152.0)
                     .show_ui(ui, |ui| {
                         for m in CoolingMode::ALL {
                             ui.selectable_value(&mut mode, m, m.label());
                         }
                     });
                 if mode != prev {
-                    app.config.active_profile_mut().cooling_mode = mode;
-                    app.mark_dirty();
+                    app.set_cooling_mode(mode);
                 }
                 ui.label(RichText::new("Mode").size(11.0).color(TEXT_MUTED));
             });

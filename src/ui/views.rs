@@ -94,25 +94,56 @@ pub fn render_cooling_page(app: &mut TotalControlApp, ui: &mut Ui) {
         });
     ui.add_space(10.0);
 
-    // Mode presets
+    // Mode presets: Auto (Temp-Driven) + Steady (Constant Speed — Zero Revving)
     card_frame().show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Auto Cooling Preset:").size(14.0).strong());
-            let mut mode = app.config.active_profile().cooling_mode;
-            let prev = mode;
-            for m in CoolingMode::ALL {
+        let mut mode = app.config.active_profile().cooling_mode;
+        let prev = mode;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Auto (Temp-Driven):").size(13.0).strong().color(TEXT_PRIMARY));
+            for m in CoolingMode::AUTO_MODES {
                 let active = mode == m;
-                let btn = egui::Button::new(RichText::new(m.label()).strong())
-                    .fill(if active { Color32::from_rgb(56, 36, 108) } else { CARD_BG_ALT });
+                let btn = egui::Button::new(
+                    RichText::new(m.label())
+                        .size(12.5)
+                        .strong()
+                        .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                )
+                .fill(if active { Color32::from_rgb(56, 36, 108) } else { CARD_BG_ALT })
+                .stroke(Stroke::new(1.0_f32, if active { NEON_PURPLE } else { BORDER_SUBTLE }))
+                .corner_radius(CornerRadius::same(8));
                 if ui.add(btn).clicked() {
                     mode = m;
                 }
             }
-            if mode != prev {
-                app.config.active_profile_mut().cooling_mode = mode;
-                app.mark_dirty();
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Steady (No Revving):").size(13.0).strong().color(NEON_CYAN));
+            for m in CoolingMode::STEADY_MODES {
+                let active = mode == m;
+                let btn = egui::Button::new(
+                    RichText::new(m.label())
+                        .size(12.5)
+                        .strong()
+                        .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                )
+                .fill(if active { Color32::from_rgb(20, 58, 86) } else { CARD_BG_ALT })
+                .stroke(Stroke::new(1.0_f32, if active { NEON_CYAN } else { BORDER_SUBTLE }))
+                .corner_radius(CornerRadius::same(8));
+                if ui.add(btn).clicked() {
+                    mode = m;
+                }
             }
         });
+        ui.add_space(5.0);
+        ui.label(
+            RichText::new(mode.description())
+                .size(11.5)
+                .color(if mode.is_steady() { NEON_CYAN } else { TEXT_SECONDARY }),
+        );
+        if mode != prev {
+            app.set_cooling_mode(mode);
+        }
     });
 
     ui.add_space(10.0);
