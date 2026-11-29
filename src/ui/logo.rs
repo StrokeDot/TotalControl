@@ -14,6 +14,7 @@ use egui::{
 };
 
 const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../assets/logo.png");
+const MOTHERBOARD_MSI_PNG_BYTES: &[u8] = include_bytes!("../../assets/motherboard_msi.png");
 const FAN_RING_PNG_BYTES: &[u8] = include_bytes!("../../assets/fan_ring.png");
 const FAN_BLADES_PNG_BYTES: &[u8] = include_bytes!("../../assets/fan_blades.png");
 const RAM_BODY_PNG_BYTES: &[u8] = include_bytes!("../../assets/ram_stick_body.png");
@@ -24,6 +25,7 @@ const RAM_OUTLINE_PNG_BYTES: &[u8] = include_bytes!("../../assets/ram_stick_outl
 /// GPU-uploaded supersampled textures loaded once at startup.
 pub struct UiTextures {
     pub logo: TextureHandle,
+    pub motherboard_msi: TextureHandle,
     pub fan_ring: TextureHandle,
     pub fan_blades: TextureHandle,
     pub ram_body: TextureHandle,
@@ -47,6 +49,7 @@ impl UiTextures {
     pub fn load(ctx: &egui::Context) -> Self {
         Self {
             logo: load_png_texture(ctx, "tc_logo", LOGO_PNG_BYTES),
+            motherboard_msi: load_png_texture(ctx, "tc_mb_msi", MOTHERBOARD_MSI_PNG_BYTES),
             fan_ring: load_png_texture(ctx, "tc_fan_ring", FAN_RING_PNG_BYTES),
             fan_blades: load_png_texture(ctx, "tc_fan_blades", FAN_BLADES_PNG_BYTES),
             ram_body: load_png_texture(ctx, "tc_ram_body", RAM_BODY_PNG_BYTES),
@@ -384,143 +387,98 @@ fn scale_c32(c: Color32, f: f32) -> Color32 {
     )
 }
 
-/// Studio-lit dark-metallic MSI PRO B760M-A motherboard scene matching the owner's mockup.
+/// Photorealistic MSI PRO B760M-A WIFI motherboard studio preview with live 60 FPS RGB underglow
+/// and illuminated board header accents (MSI motherboard centered cleanly — zero TC logo overlay).
 pub fn paint_motherboard_preview(
     painter: &Painter,
     rect: Rect,
     cfg: &ZoneLightingConfig,
     time: f64,
-    logo_tex: &TextureHandle,
+    motherboard_tex: &TextureHandle,
 ) {
     let clipped = painter.with_clip_rect(rect);
 
+    // Deep obsidian studio backdrop
     paint_shaded_quad(
         &clipped,
         rect.left_top(),
         rect.right_top(),
         rect.right_bottom(),
         rect.left_bottom(),
-        Color32::from_rgb(9, 12, 24),
+        Color32::from_rgb(8, 11, 22),
         Color32::from_rgb(13, 17, 34),
-        Color32::from_rgb(8, 10, 20),
-        Color32::from_rgb(12, 15, 30),
-    );
-
-    let w = rect.width();
-    let h = rect.height();
-    let p = |fx: f32, fy: f32| pos2(rect.left() + w * fx, rect.top() + h * fy);
-
-    let c_vrm_top = live_zone_color(cfg, 0.12, time);
-    let c_vrm_bot = live_zone_color(cfg, 0.72, time);
-    let c_cpu = live_zone_color(cfg, 0.48, time);
-
-    let vrm_slab = Rect::from_min_max(p(0.06, 0.06), p(0.39, 0.94));
-    paint_shaded_quad(
-        &clipped,
-        vrm_slab.left_top(),
-        vrm_slab.right_top(),
-        vrm_slab.right_bottom(),
-        vrm_slab.left_bottom(),
-        Color32::from_rgb(24, 29, 48),
-        Color32::from_rgb(14, 18, 34),
+        Color32::from_rgb(7, 9, 20),
         Color32::from_rgb(11, 14, 28),
-        Color32::from_rgb(20, 24, 42),
-    );
-    clipped.rect_stroke(
-        vrm_slab,
-        CornerRadius::same(4),
-        Stroke::new(1.0_f32, Color32::from_rgb(38, 48, 78)),
-        egui::StrokeKind::Inside,
     );
 
-    let top_slab = Rect::from_min_max(p(0.42, 0.06), p(0.82, 0.22));
-    paint_shaded_quad(
-        &clipped,
-        top_slab.left_top(),
-        top_slab.right_top(),
-        top_slab.right_bottom(),
-        top_slab.left_bottom(),
-        Color32::from_rgb(24, 30, 50),
-        Color32::from_rgb(16, 20, 38),
-        Color32::from_rgb(12, 16, 30),
-        Color32::from_rgb(16, 20, 36),
-    );
+    // Center the square MSI PRO B760M-A WIFI board cleanly inside the preview box
+    let pad = (rect.height() * 0.04).clamp(3.0, 7.0);
+    let side = (rect.width() - pad * 2.0).min(rect.height() - pad * 2.0).max(24.0);
+    let board_rect = Rect::from_center_size(rect.center(), vec2(side, side));
 
-    for gx in [0.13, 0.43, 0.79, 0.85, 0.91] {
-        clipped.line_segment(
-            [p(gx, 0.08), p(gx, 0.92)],
-            Stroke::new(2.0_f32, Color32::from_rgb(18, 23, 40)),
-        );
+    // Live 60 FPS ambient RGB underglow radiating softly behind the real MSI board
+    if cfg.enabled && cfg.effect != RgbEffect::Off {
+        let c_tl = live_zone_color(cfg, 0.08, time);
+        let c_tr = live_zone_color(cfg, 0.36, time);
+        let c_br = live_zone_color(cfg, 0.66, time);
+        let c_bl = live_zone_color(cfg, 0.90, time);
+
+        let glow_r = side * 0.44;
+        for (center, col, alpha) in [
+            (pos2(board_rect.left() + side * 0.22, board_rect.top() + side * 0.28), c_tl, 52u8),
+            (pos2(board_rect.right() - side * 0.18, board_rect.top() + side * 0.26), c_tr, 54u8),
+            (pos2(board_rect.right() - side * 0.20, board_rect.bottom() - side * 0.22), c_br, 56u8),
+            (pos2(board_rect.left() + side * 0.24, board_rect.bottom() - side * 0.20), c_bl, 48u8),
+        ] {
+            clipped.circle_filled(
+                center,
+                glow_r,
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha / 2),
+            );
+            clipped.circle_filled(
+                center,
+                glow_r * 0.62,
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha),
+            );
+        }
+
+        // Crisp neon edge-underglow border hugging the back of the motherboard
+        let perimeter_pts = [
+            pos2(board_rect.left() + side * 0.08, board_rect.top() + side * 0.10),
+            pos2(board_rect.right() - side * 0.08, board_rect.top() + side * 0.10),
+            pos2(board_rect.right() - side * 0.08, board_rect.bottom() - side * 0.08),
+            pos2(board_rect.left() + side * 0.08, board_rect.bottom() - side * 0.08),
+            pos2(board_rect.left() + side * 0.08, board_rect.top() + side * 0.10),
+        ];
+        let hws = [side * 0.09; 5];
+        let cols = [
+            Color32::from_rgba_unmultiplied(c_tl.r(), c_tl.g(), c_tl.b(), 88),
+            Color32::from_rgba_unmultiplied(c_tr.r(), c_tr.g(), c_tr.b(), 88),
+            Color32::from_rgba_unmultiplied(c_br.r(), c_br.g(), c_br.b(), 88),
+            Color32::from_rgba_unmultiplied(c_bl.r(), c_bl.g(), c_bl.b(), 88),
+            Color32::from_rgba_unmultiplied(c_tl.r(), c_tl.g(), c_tl.b(), 88),
+        ];
+        paint_feathered_ribbon(&clipped, &perimeter_pts, &hws, &cols);
     }
 
-    let n_pts = 14usize;
-    let mut ribbon_pts = Vec::with_capacity(n_pts);
-    let mut bloom_hw = Vec::with_capacity(n_pts);
-    let mut core_hw = Vec::with_capacity(n_pts);
-    let mut bloom_cols = Vec::with_capacity(n_pts);
-    let mut core_cols = Vec::with_capacity(n_pts);
-    for i in 0..n_pts {
-        let u = i as f32 / (n_pts - 1) as f32;
-        let pt = if u < 0.60 {
-            let k = u / 0.60;
-            p(0.21, 0.13 + k * 0.48)
-        } else {
-            let k = (u - 0.60) / 0.40;
-            p(0.21 + k * 0.15, 0.61 + k * 0.27)
-        };
-        let col = live_zone_color(cfg, u * 0.85, time);
-        ribbon_pts.push(pt);
-        bloom_hw.push(14.0);
-        core_hw.push(3.6);
-        bloom_cols.push(Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 88));
-        core_cols.push(lerp_color(col, Color32::WHITE, 0.42));
-    }
-    paint_feathered_ribbon(&clipped, &ribbon_pts, &bloom_hw, &bloom_cols);
-    paint_feathered_ribbon(&clipped, &ribbon_pts, &core_hw, &core_cols);
-
-    clipped.line_segment(
-        [p(0.11, 0.14), p(0.11, 0.84)],
-        Stroke::new(
-            1.2_f32,
-            Color32::from_rgba_unmultiplied(c_vrm_top.r(), c_vrm_top.g(), c_vrm_top.b(), 95),
-        ),
+    // Photorealistic MSI PRO B760M-A WIFI motherboard image in the middle
+    clipped.image(
+        motherboard_tex.id(),
+        board_rect,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE,
     );
 
-    let block = Rect::from_min_max(p(0.45, 0.25), p(0.77, 0.82));
-    paint_shaded_quad(
-        &clipped,
-        block.left_top(),
-        block.right_top(),
-        block.right_bottom(),
-        block.left_bottom(),
-        Color32::from_rgb(16, 22, 42),
-        Color32::from_rgb(10, 14, 28),
-        Color32::from_rgb(9, 12, 24),
-        Color32::from_rgb(14, 19, 36),
-    );
-    clipped.rect_stroke(
-        block,
-        CornerRadius::same(6),
-        Stroke::new(
-            1.2_f32,
-            Color32::from_rgba_unmultiplied(c_cpu.r(), c_cpu.g(), c_cpu.b(), 150),
-        ),
-        egui::StrokeKind::Inside,
-    );
-    paint_logo_image(&clipped, block.shrink(6.0), logo_tex, true);
-
-    for (idx, fx) in [0.85_f32, 0.92].iter().enumerate() {
-        let rc = live_zone_color(cfg, 0.65 + idx as f32 * 0.22, time);
-        let pts = [p(*fx, 0.14), p(*fx, 0.86)];
-        paint_feathered_ribbon(
-            &clipped,
-            &pts,
-            &[5.5, 5.5],
-            &[
-                Color32::from_rgba_unmultiplied(rc.r(), rc.g(), rc.b(), 55),
-                Color32::from_rgba_unmultiplied(c_vrm_bot.r(), c_vrm_bot.g(), c_vrm_bot.b(), 40),
-            ],
-        );
+    // Subtle live RGB header indicator glow points at real MS-7D99 header locations
+    // (JARGB_V2_1 top-right, JARGB_V2_2 bottom-left, JRGB1 bottom-right)
+    if cfg.enabled && cfg.effect != RgbEffect::Off {
+        for (fx, fy, phase) in [(0.86_f32, 0.13_f32, 0.20_f32), (0.30, 0.91, 0.55), (0.79, 0.91, 0.85)] {
+            let hc = live_zone_color(cfg, phase, time);
+            let hp = pos2(board_rect.left() + side * fx, board_rect.top() + side * fy);
+            let r = (side * 0.035).clamp(2.2, 5.5);
+            clipped.circle_filled(hp, r * 2.2, Color32::from_rgba_unmultiplied(hc.r(), hc.g(), hc.b(), 72));
+            clipped.circle_filled(hp, r * 0.72, lerp_color(hc, Color32::WHITE, 0.45));
+        }
     }
 
     painter.rect_stroke(
@@ -580,19 +538,19 @@ pub fn interactive_ram_preview(
     let count = sticks.len().clamp(1, 4);
     let w = rect.width();
     let h = rect.height();
-    let aspect = 440.0_f32 / 180.0_f32;
+    let aspect = 440.0_f32 / 240.0_f32;
 
-    // Fit crisp SVG stick sprites cleanly inside the studio box for 1, 2, 3, or 4 detected sticks
-    let stick_w = (w * 0.94).min(h * 1.45);
+    // Fit photorealistic TeamGroup T-Force Delta RGB DDR5 sprites cleanly inside the studio box
+    let stick_w = (w * 0.96).min(h * 1.48);
     let stick_h = stick_w / aspect;
     let total_span_y = match count {
         1 => 0.0,
-        2 => (h - stick_h - 14.0).clamp(24.0, stick_h * 0.86),
-        3 => (h - stick_h - 10.0).clamp(32.0, stick_h * 1.15),
-        _ => (h - stick_h - 8.0).clamp(36.0, stick_h * 1.35),
+        2 => (h - stick_h - 6.0).clamp(24.0, stick_h * 0.72),
+        3 => (h - stick_h - 6.0).clamp(32.0, stick_h * 1.05),
+        _ => (h - stick_h - 6.0).clamp(36.0, stick_h * 1.25),
     };
     let start_y = rect.center().y - (stick_h + total_span_y) * 0.5;
-    let start_x = rect.center().x - stick_w * 0.5 - (count.saturating_sub(1) as f32) * 3.5;
+    let start_x = rect.center().x - stick_w * 0.5 - (count.saturating_sub(1) as f32) * 3.0;
 
     let mut stick_rects = Vec::with_capacity(count);
     let mut hit_polys = Vec::with_capacity(count);
@@ -604,17 +562,17 @@ pub fn interactive_ram_preview(
             idx as f32 / (count - 1) as f32
         };
         let lift = stick_lifts.get(idx).copied().unwrap_or(0.0);
-        let lift_px = lift * (h * 0.045).clamp(3.5, 6.5);
-        let x = start_x + frac * ((count - 1) as f32 * 7.0);
+        let lift_px = lift * (h * 0.048).clamp(3.5, 7.0);
+        let x = start_x + frac * ((count - 1) as f32 * 6.0);
         let y = start_y + frac * total_span_y - lift_px;
         let r = Rect::from_min_size(pos2(x, y), vec2(stick_w, stick_h));
 
-        // Accurate angled silhouette quad inside the 440x180 sprite (u: 0.10..0.88, tilted upward-right)
+        // Accurate angled silhouette quad matching the real T-Force Delta RGB DDR5 sprite (440x240)
         let poly = [
-            pos2(r.left() + r.width() * 0.09, r.top() + r.height() * 0.44),
-            pos2(r.left() + r.width() * 0.88, r.top() + r.height() * 0.14),
-            pos2(r.left() + r.width() * 0.88, r.top() + r.height() * 0.58),
-            pos2(r.left() + r.width() * 0.09, r.top() + r.height() * 0.88),
+            pos2(r.left() + r.width() * 0.13, r.top() + r.height() * 0.36),
+            pos2(r.left() + r.width() * 0.86, r.top() + r.height() * 0.09),
+            pos2(r.left() + r.width() * 0.86, r.top() + r.height() * 0.58),
+            pos2(r.left() + r.width() * 0.14, r.top() + r.height() * 0.90),
         ];
         stick_rects.push(r);
         hit_polys.push(poly);
@@ -1148,6 +1106,7 @@ mod tests {
 
     #[test]
     fn embedded_studio_textures_decode_cleanly_and_rpm_formats() {
+        assert!(image::load_from_memory(MOTHERBOARD_MSI_PNG_BYTES).is_ok());
         assert!(image::load_from_memory(FAN_RING_PNG_BYTES).is_ok());
         assert!(image::load_from_memory(FAN_BLADES_PNG_BYTES).is_ok());
         assert!(image::load_from_memory(RAM_BODY_PNG_BYTES).is_ok());

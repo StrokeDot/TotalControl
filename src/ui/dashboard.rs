@@ -522,8 +522,8 @@ fn render_motherboard_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64
 
         ui.horizontal(|ui| {
             let preview_cfg = app.config.active_profile().motherboard_rgb.clone();
-            let (rect, _) = ui.allocate_exact_size(vec2(148.0, 94.0), egui::Sense::hover());
-            paint_motherboard_preview(ui.painter(), rect, &preview_cfg, time, &app.textures.logo);
+            let (rect, _) = ui.allocate_exact_size(vec2(148.0, 106.0), egui::Sense::hover());
+            paint_motherboard_preview(ui.painter(), rect, &preview_cfg, time, &app.textures.motherboard_msi);
 
             ui.add_space(8.0);
             ui.vertical(|ui| {
@@ -601,6 +601,7 @@ fn render_ram_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
 
     let detected_sticks = app.snapshot.identity.ram_sticks.clone();
     let kit_summary = app.snapshot.identity.ram_kit_summary();
+    let brand_summary = app.snapshot.identity.ram_brand_summary();
 
     let mut apply_needed = false;
     let mut enable_live_clicked = false;
@@ -783,16 +784,16 @@ fn render_ram_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
             if app.config.enable_rgb_control {
                 let ene_n = app.rgb.status.ram_modules_detected.len();
                 let (txt, col) = if ene_n > 0 {
-                    (format!("{kit_summary} · Live RGB ({ene_n} SMBus linked)"), NEON_GREEN)
+                    (format!("{brand_summary} · {kit_summary} · Live RGB ({ene_n} linked)"), NEON_GREEN)
                 } else {
-                    (format!("{kit_summary} · Live RGB ON (click Full > Re-probe)"), NEON_AMBER)
+                    (format!("{brand_summary} · {kit_summary} · Live RGB ON"), NEON_AMBER)
                 };
                 paint_status_dot(ui, col);
-                ui.label(RichText::new(txt).size(10.5).color(col));
+                ui.label(RichText::new(txt).size(10.0).color(col));
             } else {
                 ui.label(
-                    RichText::new(format!("{kit_summary} · Preview only"))
-                        .size(10.5)
+                    RichText::new(format!("{brand_summary} · {kit_summary}"))
+                        .size(10.0)
                         .color(TEXT_MUTED),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
