@@ -202,32 +202,42 @@ impl TotalControlApp {
         }
     }
 
-    fn advance_60fps_animations(&mut self) {
+    fn advance_animations(&mut self, animate_fans: bool) -> bool {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.0, 0.05);
         self.last_frame = now;
 
-        // Smooth dt-integrated 60 FPS rotation for every detected fan (zero jumps when RPM changes!)
-        for f in &self.snapshot.fans {
-            let omega = logo::fan_angular_velocity_rad_s(f.rpm);
-            let entry = self.fan_angles.entry(f.id.clone()).or_insert(0.0);
-            *entry = (*entry + omega * dt).rem_euclid(std::f32::consts::TAU);
+        // Smooth dt-integrated rotation only when a fan-bearing page is actively focused
+        if animate_fans {
+            for f in &self.snapshot.fans {
+                let omega = logo::fan_angular_velocity_rad_s(f.rpm);
+                let entry = self.fan_angles.entry(f.id.clone()).or_insert(0.0);
+                *entry = (*entry + omega * dt).rem_euclid(std::f32::consts::TAU);
+            }
         }
 
-        // Smooth 60 FPS spring-like highlight lift/return animation for each RAM stick
+        // Smooth spring-like highlight lift/return animation for each RAM stick
         let sync_all = self.config.active_profile().ram_sync_all;
         let speed = (dt * 12.0).clamp(0.0, 1.0);
+        let mut ram_animating = false;
         for (i, lift) in self.ram_stick_lifts.iter_mut().enumerate() {
             let target = if !sync_all && self.selected_ram_stick == Some(i) {
                 1.0_f32
             } else {
                 0.0_f32
             };
-            *lift += (target - *lift) * speed;
-            if (*lift - target).abs() < 0.005 {
+            if (*lift - target).abs() >= 0.005 {
+                *lift += (target - *lift) * speed;
+                if (*lift - target).abs() < 0.005 {
+                    *lift = target;
+                } else {
+                    ram_animating = true;
+                }
+            } else {
                 *lift = target;
             }
         }
+        ram_animating
     }
 
     pub fn detected_ram_count(&self) -> usize {
@@ -436,10 +446,27 @@ impl TotalControlApp {
 
 impl eframe::App for TotalControlApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.advance_60fps_animations();
+        let (minimized, focused) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.minimized.unwrap_or(false), vp.focused.unwrap_or(true))
+        });
+        let animate_fans = !minimized
+            && focused
+            && matches!(self.page, NavPage::Dashboard | NavPage::Cooling);
+        let ram_animating = self.advance_animations(animate_fans);
         self.poll_background_tasks();
-        // Smooth 60 FPS (~16.6ms) repaint cadence for fluid turbine fans & RAM highlights!
-        ctx.request_repaint_after(Duration::from_millis(16));
+
+        let any_fan_spinning = self.snapshot.fans.iter().any(|f| f.rpm > 0);
+        let repaint_after = choose_repaint_interval(
+            minimized,
+            focused,
+            self.page,
+            any_fan_spinning,
+            ram_animating,
+            self.pending_ram_rgb_apply || self.pending_mb_rgb_apply,
+            self.checking_drivers || self.checking_app_update,
+        );
+        ctx.request_repaint_after(repaint_after);
 
         // Top navigation bar with owner's real logo + vector buttons
         egui::TopBottomPanel::top("tc_topbar")
@@ -752,5 +779,75 @@ impl TotalControlApp {
                     .color(theme::TEXT_MUTED),
             );
         });
+    }
+}
+
+/// Adaptive UI repaint cadence so idle/minimized/background states cost near-zero GPU & CPU
+/// while hardware polling, fan curves, and Phone Monitor keep ticking cleanly at 1 Hz.
+pub(crate) fn choose_repaint_interval(
+    minimized: bool,
+    focused: bool,
+    page: NavPage,
+    any_fan_spinning: bool,
+    ram_animating: bool,
+    pending_rgb: bool,
+    checking_background: bool,
+) -> Duration {
+    if pending_rgb {
+        return Duration::from_millis(140);
+    }
+    if minimized || !focused {
+        return Duration::from_secs(1);
+    }
+    if ram_animating {
+        return Duration::from_millis(16);
+    }
+    if matches!(page, NavPage::Dashboard | NavPage::Cooling) && any_fan_spinning {
+        return Duration::from_millis(33);
+    }
+    if checking_background {
+        return Duration::from_millis(150);
+    }
+    Duration::from_secs(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_repaint_drops_to_1hz_when_idle_or_minimized() {
+        assert_eq!(
+            choose_repaint_interval(true, false, NavPage::Dashboard, true, false, false, false),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            choose_repaint_interval(false, false, NavPage::Dashboard, true, false, false, false),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            choose_repaint_interval(false, true, NavPage::Settings, true, false, false, false),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn adaptive_repaint_stays_smooth_when_focused_on_animated_views() {
+        assert_eq!(
+            choose_repaint_interval(false, true, NavPage::Dashboard, true, false, false, false),
+            Duration::from_millis(33)
+        );
+        assert_eq!(
+            choose_repaint_interval(false, true, NavPage::Cooling, true, false, false, false),
+            Duration::from_millis(33)
+        );
+        assert_eq!(
+            choose_repaint_interval(false, true, NavPage::LightingRam, false, true, false, false),
+            Duration::from_millis(16)
+        );
+        assert_eq!(
+            choose_repaint_interval(false, false, NavPage::LightingRam, false, false, true, false),
+            Duration::from_millis(140)
+        );
     }
 }
