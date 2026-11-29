@@ -7,6 +7,7 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let mut start_minimized = false;
+    let mut wait_for_relaunch = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--version" | "-v" => {
@@ -15,6 +16,9 @@ fn main() -> ExitCode {
             }
             "--minimized" | "--tray" => {
                 start_minimized = true;
+            }
+            "--relaunch" => {
+                wait_for_relaunch = true;
             }
             "--install-autostart" => {
                 match std::env::current_exe()
@@ -125,7 +129,7 @@ fn main() -> ExitCode {
     }
 
     // Single-instance guard: if Total Control is already running in the tray, wake it and exit.
-    let _single_instance = match core::tray::SingleInstanceGuard::acquire_or_wake_existing() {
+    let _single_instance = match core::tray::SingleInstanceGuard::acquire_or_wake_existing(wait_for_relaunch) {
         Some(g) => g,
         None => return ExitCode::SUCCESS,
     };

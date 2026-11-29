@@ -2,7 +2,7 @@
 ; Written by: HENRY IV · Date: 2026-11-29
 
 #define AppName "Total Control"
-#define AppVersion "0.8.0"
+#define AppVersion "0.8.1"
 #define AppPublisher "StrokeDot"
 #define AppURL "https://github.com/StrokeDot/TotalControl"
 #define AppExeName "TotalControl.exe"
@@ -50,7 +50,7 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: deskto
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Parameters: "--install-autostart"; Flags: runhidden waituntilterminated; Tasks: autostart
-Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runascurrentuser
 
 [UninstallRun]
 Filename: "{app}\{#AppExeName}"; Parameters: "--uninstall-autostart"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveTotalControlAutoStart"

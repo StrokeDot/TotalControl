@@ -504,10 +504,12 @@ pub fn relaunch_as_admin() -> Result<(), String> {
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
         let verb: Vec<u16> = "runas\0".encode_utf16().collect();
         let file: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+        let params: Vec<u16> = "--relaunch\0".encode_utf16().collect();
         let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
         info.lpVerb = verb.as_ptr();
         info.lpFile = file.as_ptr();
+        info.lpParameters = params.as_ptr();
         info.nShow = 1; // SW_SHOWNORMAL
         let ok = unsafe { ShellExecuteExW(&mut info) };
         if ok != 0 {

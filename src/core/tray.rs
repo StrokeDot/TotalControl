@@ -57,9 +57,9 @@ pub struct SingleInstanceGuard {
 
 impl SingleInstanceGuard {
     /// Tries to acquire the single-instance lock.
-    /// Returns `Some(guard)` if this is the first instance, or `None` if an instance is already running
-    /// (after waking the existing instance's window).
-    pub fn acquire_or_wake_existing() -> Option<Self> {
+    /// When `wait_for_relaunch` is true (`--relaunch`), waits briefly for the previous process
+    /// to exit and release the mutex instead of treating it as a duplicate launch.
+    pub fn acquire_or_wake_existing(wait_for_relaunch: bool) -> Option<Self> {
         #[cfg(windows)]
         unsafe {
             use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
@@ -67,13 +67,20 @@ impl SingleInstanceGuard {
             use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
 
             let name_w = to_wide(MUTEX_NAME);
-            let handle = CreateMutexW(std::ptr::null(), 1, name_w.as_ptr());
-            if handle.is_null() {
-                // Fail open if mutex creation fails unexpectedly.
-                return Some(Self { handle });
-            }
-            if GetLastError() == ERROR_ALREADY_EXISTS {
+            let max_attempts = if wait_for_relaunch { 60 } else { 1 };
+            for attempt in 0..max_attempts {
+                let handle = CreateMutexW(std::ptr::null(), 1, name_w.as_ptr());
+                if handle.is_null() {
+                    return Some(Self { handle });
+                }
+                if GetLastError() != ERROR_ALREADY_EXISTS {
+                    return Some(Self { handle });
+                }
                 CloseHandle(handle);
+                if wait_for_relaunch && attempt + 1 < max_attempts {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
+                }
                 let class_w = to_wide(TRAY_CLASS_NAME);
                 let existing = FindWindowW(class_w.as_ptr(), std::ptr::null());
                 if !existing.is_null() {
@@ -81,10 +88,11 @@ impl SingleInstanceGuard {
                 }
                 return None;
             }
-            Some(Self { handle })
+            None
         }
         #[cfg(not(windows))]
         {
+            let _ = wait_for_relaunch;
             Some(Self {})
         }
     }

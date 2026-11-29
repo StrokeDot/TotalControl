@@ -1,6 +1,6 @@
 [package]
 name = "total-control"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 description = "Total Control — Unified PC Cooling, RGB Lighting, Live Monitoring, Phone Monitor & Safe Motherboard Driver Checker"
 license = "MIT"

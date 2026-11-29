@@ -46,7 +46,10 @@ pub fn render_dashboard(app: &mut TotalControlApp, ui: &mut Ui) {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Relaunch as Administrator").clicked() {
                             match crate::core::hardware::win_sys::relaunch_as_admin() {
-                                Ok(()) => std::process::exit(0),
+                                Ok(()) => {
+                                    app.tray.shutdown();
+                                    std::process::exit(0);
+                                }
                                 Err(e) => app.notify(e),
                             }
                         }
