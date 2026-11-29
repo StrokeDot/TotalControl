@@ -63,10 +63,29 @@ pub fn paint_performance_chart(ui: &mut egui::Ui, points: &[TelemetryPoint], hei
             let y = plot.bottom() - (v / 100.0) * plot.height();
             line.push(pos2(x, y));
         }
+        // Translucent neon gradient area fill under each series curve (matching mockup)
+        let mut mesh = egui::Mesh::default();
+        let top_col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 34);
+        let bot_col = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 2);
+        for i in 0..n.saturating_sub(1) {
+            let base = mesh.vertices.len() as u32;
+            let p0 = line[i];
+            let p1 = line[i + 1];
+            let b0 = pos2(p0.x, plot.bottom());
+            let b1 = pos2(p1.x, plot.bottom());
+            mesh.colored_vertex(p0, top_col);
+            mesh.colored_vertex(p1, top_col);
+            mesh.colored_vertex(b1, bot_col);
+            mesh.colored_vertex(b0, bot_col);
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base, base + 2, base + 3);
+        }
+        painter.add(Shape::mesh(mesh));
+
         // Soft neon glow stroke behind crisp main line
         painter.add(Shape::line(
             line.clone(),
-            Stroke::new(4.5_f32, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 36)),
+            Stroke::new(4.5_f32, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 40)),
         ));
         painter.add(Shape::line(line, Stroke::new(1.8_f32, color)));
     };

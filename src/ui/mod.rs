@@ -86,6 +86,7 @@ pub struct TotalControlApp {
     pub toast: Option<(String, Instant)>,
     pub new_profile_name: String,
     last_poll: Instant,
+    last_rgb_apply: Instant,
     config_dirty: bool,
 }
 
@@ -95,10 +96,6 @@ impl TotalControlApp {
         let logo_tex = logo::load_logo_texture(&cc.egui_ctx);
 
         let mut config = AppConfig::load_default();
-        for p in &mut config.profiles {
-            p.ensure_ram_sticks(2);
-        }
-
         let mut hw = HardwareManager::new();
         let rgb = RgbManager::new(hw.pawnio());
         let mut phone = PhoneServer::new(config.phone_port);
@@ -109,6 +106,10 @@ impl TotalControlApp {
         }
 
         let snapshot = hw.poll_and_apply(&config);
+        let detected_ram = snapshot.identity.ram_sticks.len().max(1);
+        for p in &mut config.profiles {
+            p.sync_ram_stick_count(detected_ram);
+        }
         let id = &snapshot.identity;
         let driver_report = DriverAuditReport {
             board_model: id.motherboard_model.clone(),
@@ -140,11 +141,41 @@ impl TotalControlApp {
             toast: None,
             new_profile_name: String::new(),
             last_poll: Instant::now(),
+            last_rgb_apply: Instant::now() - Duration::from_secs(1),
             config_dirty: false,
         };
 
         app.start_driver_scan(false);
         app
+    }
+
+    pub fn detected_ram_count(&self) -> usize {
+        self.snapshot.identity.ram_sticks.len().max(1)
+    }
+
+    pub fn enable_live_rgb_if_safe(&mut self) -> bool {
+        if self.snapshot.conflicts.has_rgb_conflict() {
+            self.notify("MSI Mystic Light / LightKeeperService is running. Stop it before enabling Live RGB control.");
+            return false;
+        }
+        self.config.enable_rgb_control = true;
+        self.mark_dirty();
+        self.rgb.probe(self.hw.pawnio());
+        true
+    }
+
+    pub fn apply_ram_rgb_throttled(&mut self) {
+        if self.last_rgb_apply.elapsed() >= Duration::from_millis(140) {
+            self.last_rgb_apply = Instant::now();
+            self.apply_ram_rgb(false);
+        }
+    }
+
+    pub fn apply_motherboard_rgb_throttled(&mut self) {
+        if self.last_rgb_apply.elapsed() >= Duration::from_millis(140) {
+            self.last_rgb_apply = Instant::now();
+            self.apply_motherboard_rgb(false);
+        }
     }
 
     pub fn notify(&mut self, msg: impl Into<String>) {
@@ -219,7 +250,13 @@ impl TotalControlApp {
             prof.ram_sync_all,
             save_to_dimm,
         ) {
-            Ok(()) => self.notify("G.Skill DDR5 RAM RGB updated!"),
+            Ok(()) => self.notify(
+                self.rgb
+                    .status
+                    .last_apply_message
+                    .clone()
+                    .unwrap_or_else(|| "RAM RGB updated!".into()),
+            ),
             Err(e) => self.notify(format!("RAM RGB: {e}")),
         }
     }
@@ -337,7 +374,7 @@ impl eframe::App for TotalControlApp {
                 });
             });
 
-        // Left sidebar with crisp vector icons (zero Unicode square boxes!)
+        // Left sidebar with crisp vector icons + signature bottom-left neon aurora wave!
         egui::SidePanel::left("tc_sidebar")
             .exact_width(192.0)
             .resizable(false)
@@ -348,6 +385,8 @@ impl eframe::App for TotalControlApp {
                     .inner_margin(Margin::symmetric(10, 14)),
             )
             .show(ctx, |ui| {
+                let time = ui.input(|i| i.time);
+                logo::paint_sidebar_aurora(ui.painter(), ui.max_rect(), time);
                 self.render_sidebar(ui);
             });
 

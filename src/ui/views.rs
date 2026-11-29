@@ -8,8 +8,8 @@ use crate::core::rgb::RgbEffect;
 use crate::core::updater::CURRENT_VERSION;
 use crate::ui::charts::{paint_fan_curve_graph, paint_performance_chart, paint_qr_code};
 use crate::ui::logo::{
-    interactive_ram_preview, neon_toggle, paint_gradient_bar, paint_mini_fan,
-    paint_motherboard_preview, status_pill,
+    interactive_ram_preview, neon_color_picker_row, neon_slider, neon_toggle, paint_gradient_bar,
+    paint_mini_fan, paint_motherboard_preview, status_pill,
 };
 use crate::ui::theme::{
     BORDER_SUBTLE, CARD_BG_ALT, NEON_AMBER, NEON_BLUE, NEON_CYAN, NEON_GREEN, NEON_PURPLE,
@@ -145,10 +145,14 @@ pub fn render_cooling_page(app: &mut TotalControlApp, ui: &mut Ui) {
 
 pub fn render_lighting_page(app: &mut TotalControlApp, ui: &mut Ui, is_motherboard: bool) {
     let time = ui.input(|i| i.time);
+    let detected_sticks = app.snapshot.identity.ram_sticks.clone();
+    let ram_kit = app.snapshot.identity.ram_kit_summary();
+    let ram_brand = app.snapshot.identity.ram_brand_summary();
+
     let title = if is_motherboard {
-        "Motherboard Lighting — MSI PRO B760M-A WIFI (MS-7D99)"
+        format!("Motherboard Lighting — {}", app.snapshot.identity.motherboard_model)
     } else {
-        "RAM Lighting — G.Skill Trident Z5 DDR5 (2x32 GB · Per-Stick Control)"
+        format!("RAM Lighting — {ram_brand} ({ram_kit})")
     };
     ui.label(RichText::new(title).size(22.0).strong());
     let hw_info = if is_motherboard {
@@ -162,15 +166,35 @@ pub fn render_lighting_page(app: &mut TotalControlApp, ui: &mut Ui, is_motherboa
     if app.snapshot.conflicts.has_rgb_conflict() {
         card_frame().show(ui, |ui| {
             ui.label(
-                RichText::new("Notice: MSI Mystic_Light_Service / LightKeeperService is currently running. Keep RGB Takeover OFF until you're ready to disable those services so both apps don't fight over the RAM SMBus.")
+                RichText::new("Notice: MSI Mystic_Light_Service / LightKeeperService is currently running. Stop those services before enabling Live RGB Control so both apps don't fight over the RAM SMBus.")
                     .color(NEON_AMBER),
             );
+        });
+        ui.add_space(10.0);
+    } else if !app.config.enable_rgb_control {
+        card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Preview Mode is ON — real hardware lights are not being written yet.")
+                        .color(NEON_CYAN),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Enable Live RGB Control Now").clicked() && app.enable_live_rgb_if_safe() {
+                        if is_motherboard {
+                            app.apply_motherboard_rgb(false);
+                        } else {
+                            app.apply_ram_rgb(false);
+                        }
+                    }
+                });
+            });
         });
         ui.add_space(10.0);
     }
 
     if !is_motherboard {
-        app.config.active_profile_mut().ensure_ram_sticks(2);
+        let detected_count = app.detected_ram_count();
+        app.config.active_profile_mut().sync_ram_stick_count(detected_count);
     }
 
     let mut changed = false;
@@ -178,7 +202,7 @@ pub fn render_lighting_page(app: &mut TotalControlApp, ui: &mut Ui, is_motherboa
         ui.horizontal_top(|ui| {
             if is_motherboard {
                 let preview_cfg = app.config.active_profile().motherboard_rgb.clone();
-                let (rect, _) = ui.allocate_exact_size(vec2(240.0, 165.0), egui::Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(vec2(260.0, 180.0), egui::Sense::hover());
                 paint_motherboard_preview(ui.painter(), rect, &preview_cfg, time, &app.logo_tex);
             } else {
                 let sticks_snapshot = app.config.active_profile().ram_sticks.clone();
@@ -186,7 +210,8 @@ pub fn render_lighting_page(app: &mut TotalControlApp, ui: &mut Ui, is_motherboa
                 let sync_all = app.config.active_profile().ram_sync_all;
                 if interactive_ram_preview(
                     ui,
-                    vec2(240.0, 170.0),
+                    vec2(260.0, 190.0),
+                    &detected_sticks,
                     &sticks_snapshot,
                     &synced_snapshot,
                     sync_all,
@@ -211,36 +236,29 @@ pub fn render_lighting_page(app: &mut TotalControlApp, ui: &mut Ui, is_motherboa
                     ui.horizontal(|ui| {
                         if ui
                             .checkbox(&mut prof.ram_sync_all, "Sync All Sticks")
-                            .on_hover_text("Uncheck to set a different color/effect per RAM stick")
+                            .on_hover_text("Uncheck to color each installed RAM stick individually")
                             .changed()
                         {
                             changed = true;
                         }
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("Installed:").size(12.0).color(TEXT_MUTED));
-                        if ui.selectable_label(stick_count == 2, "2x32 GB").clicked() && stick_count != 2 {
-                            prof.ram_sticks.truncate(2);
-                            prof.ensure_ram_sticks(2);
-                            app.selected_ram_stick = app.selected_ram_stick.min(1);
-                            changed = true;
-                        }
-                        if ui.selectable_label(stick_count == 4, "4 Sticks").clicked() && stick_count != 4 {
-                            prof.ensure_ram_sticks(4);
-                            changed = true;
-                        }
+                        ui.add_space(8.0);
+                        status_pill(
+                            ui,
+                            &format!("{stick_count} Stick(s) Detected by Motherboard"),
+                            NEON_CYAN,
+                        );
                     });
                     ui.add_space(6.0);
 
                     if !prof.ram_sync_all {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new("Selected Stick:").size(12.5).color(TEXT_SECONDARY));
                             for i in 0..prof.ram_sticks.len() {
                                 let active = app.selected_ram_stick == i;
-                                let label = match (prof.ram_sticks.len(), i) {
-                                    (2, 0) => "Stick 1 · Slot A2 (32 GB)".to_string(),
-                                    (2, 1) => "Stick 2 · Slot B2 (32 GB)".to_string(),
-                                    _ => format!("Stick {}", i + 1),
-                                };
+                                let label = detected_sticks
+                                    .get(i)
+                                    .map(|d| format!("Stick {} · {} ({} GB)", i + 1, d.slot_name, d.capacity_gb))
+                                    .unwrap_or_else(|| format!("Stick {}", i + 1));
                                 let btn = egui::Button::new(
                                     RichText::new(label)
                                         .size(12.0)
@@ -312,20 +330,29 @@ pub fn render_lighting_page(app: &mut TotalControlApp, ui: &mut Ui, is_motherboa
                     }
                 });
 
-                if ui.add(egui::Slider::new(&mut zone.speed, 0..=100).text("Speed %")).changed() {
-                    changed = true;
-                }
-                if ui.add(egui::Slider::new(&mut zone.brightness, 0..=100).text("Brightness %")).changed() {
-                    changed = true;
-                }
-
                 ui.horizontal(|ui| {
                     ui.label("Primary Color:");
-                    if ui.color_edit_button_srgb(&mut zone.color).changed() {
+                    if neon_color_picker_row(ui, zone) {
                         changed = true;
                     }
+                });
+
+                ui.horizontal(|ui| {
                     ui.label("Secondary:");
                     if ui.color_edit_button_srgb(&mut zone.color2).changed() {
+                        changed = true;
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Speed:");
+                    if neon_slider(ui, &mut zone.speed, NEON_PURPLE, crate::ui::theme::NEON_PINK).changed() {
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Brightness:");
+                    if neon_slider(ui, &mut zone.brightness, NEON_CYAN, NEON_PURPLE).changed() {
                         changed = true;
                     }
                 });
@@ -350,13 +377,24 @@ pub fn render_lighting_page(app: &mut TotalControlApp, ui: &mut Ui, is_motherboa
             }
             if ui.button("Re-probe RGB Hardware").clicked() {
                 app.rgb.probe(app.hw.pawnio());
-                app.notify("RGB hardware re-probed.");
+                app.notify(if is_motherboard {
+                    app.rgb.status.motherboard_detail.clone()
+                } else {
+                    app.rgb.status.ram_detail.clone()
+                });
             }
         });
     });
 
     if changed {
         app.mark_dirty();
+        if app.config.enable_rgb_control {
+            if is_motherboard {
+                app.apply_motherboard_rgb_throttled();
+            } else {
+                app.apply_ram_rgb_throttled();
+            }
+        }
     }
 }
 
@@ -758,7 +796,7 @@ pub fn render_settings_page(app: &mut TotalControlApp, ui: &mut Ui) {
             if neon_toggle(ui, &mut app.config.enable_rgb_control).changed() {
                 dirty = true;
             }
-            ui.label(RichText::new("Enable Live RGB Control (writes to MS-7D99 HID & G.Skill DDR5 SMBus)").strong());
+            ui.label(RichText::new("Enable Live RGB Control (writes to MS-7D99 HID & ENE SMBus RAM)").strong());
         });
         ui.add_space(6.0);
         if ui.checkbox(&mut app.config.restore_fans_on_exit, "Restore default BIOS/GPU fan control cleanly when Total Control exits").changed() {

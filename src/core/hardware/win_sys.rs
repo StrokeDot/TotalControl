@@ -1,4 +1,4 @@
-use crate::core::hardware::{ServiceConflicts, SystemIdentity};
+use crate::core::hardware::{DetectedRamStick, ServiceConflicts, SystemIdentity};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Default)]
@@ -233,8 +233,188 @@ pub fn read_system_identity() -> SystemIdentity {
                 id.cpu_name = v;
             }
         }
+        id.ram_sticks = detect_installed_ram_sticks();
     }
     id
+}
+
+/// Cleans SMBIOS device locator strings such as `"Controller0-DIMMA2"` -> `"DIMMA2"`.
+fn clean_slot_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(idx) = trimmed.rfind('-') {
+        let tail = trimmed[idx + 1..].trim();
+        if !tail.is_empty() {
+            return tail.to_string();
+        }
+    }
+    if trimmed.is_empty() {
+        "DIMM".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn smbios_memory_type_name(code: u8) -> &'static str {
+    match code {
+        0x18 => "DDR3",
+        0x1A => "DDR4",
+        0x22 => "DDR5",
+        0x1E => "LPDDR4",
+        0x23 => "LPDDR5",
+        _ => "DDR",
+    }
+}
+
+fn read_smbios_string(strings_block: &[u8], idx: u8) -> String {
+    if idx == 0 {
+        return String::new();
+    }
+    let mut cur = 1u8;
+    let mut start = 0usize;
+    while start < strings_block.len() {
+        let rel_end = strings_block[start..]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(strings_block.len() - start);
+        let slice = &strings_block[start..start + rel_end];
+        if cur == idx {
+            return String::from_utf8_lossy(slice).trim().to_string();
+        }
+        start += rel_end + 1;
+        if start < strings_block.len() && strings_block[start] == 0 {
+            break;
+        }
+        cur = cur.saturating_add(1);
+    }
+    String::new()
+}
+
+/// Parses SMBIOS Type 17 (Memory Device) entries directly from the raw `RSMB` table
+/// returned by Windows `GetSystemFirmwareTable`, returning ONLY physically populated RAM sticks.
+pub fn parse_smbios_ram_sticks(raw_rsmb: &[u8]) -> Vec<DetectedRamStick> {
+    if raw_rsmb.len() < 8 {
+        return Vec::new();
+    }
+    let table_len = u32::from_le_bytes([raw_rsmb[4], raw_rsmb[5], raw_rsmb[6], raw_rsmb[7]]) as usize;
+    let table_end = (8 + table_len).min(raw_rsmb.len());
+    let mut pos = 8usize;
+    let mut sticks = Vec::new();
+
+    while pos + 4 <= table_end {
+        let stype = raw_rsmb[pos];
+        let slen = raw_rsmb[pos + 1] as usize;
+        if slen < 4 || pos + slen > table_end {
+            break;
+        }
+        let formatted = &raw_rsmb[pos..pos + slen];
+        let str_start = pos + slen;
+
+        // Advance past the null-terminated string area (terminated by \0\0)
+        let mut next_pos = str_start;
+        while next_pos + 1 < table_end {
+            if raw_rsmb[next_pos] == 0 && raw_rsmb[next_pos + 1] == 0 {
+                next_pos += 2;
+                break;
+            }
+            next_pos += 1;
+        }
+        let strings_block = if next_pos <= table_end {
+            &raw_rsmb[str_start..next_pos]
+        } else {
+            &raw_rsmb[str_start..table_end]
+        };
+
+        // Type 17 = Memory Device
+        if stype == 17 && slen >= 0x15 {
+            let size_raw = u16::from_le_bytes([formatted[0x0C], formatted[0x0D]]);
+            let size_mb: u32 = if size_raw == 0 || size_raw == 0xFFFF {
+                0
+            } else if size_raw == 0x7FFF && slen >= 0x20 {
+                u32::from_le_bytes([
+                    formatted[0x1C],
+                    formatted[0x1D],
+                    formatted[0x1E],
+                    formatted[0x1F],
+                ]) & 0x7FFF_FFFF
+            } else if (size_raw & 0x8000) == 0 {
+                size_raw as u32
+            } else {
+                ((size_raw & 0x7FFF) as u32) / 1024
+            };
+
+            if size_mb > 0 {
+                let raw_locator = read_smbios_string(strings_block, formatted[0x10]);
+                let mem_type = smbios_memory_type_name(formatted[0x12]).to_string();
+                let speed = if slen >= 0x17 {
+                    u16::from_le_bytes([formatted[0x15], formatted[0x16]]) as u32
+                } else {
+                    0
+                };
+                let configured_speed = if slen >= 0x22 {
+                    u16::from_le_bytes([formatted[0x20], formatted[0x21]]) as u32
+                } else {
+                    0
+                };
+                let manufacturer = if slen > 0x17 {
+                    read_smbios_string(strings_block, formatted[0x17])
+                } else {
+                    String::new()
+                };
+                let part_number = if slen > 0x1A {
+                    read_smbios_string(strings_block, formatted[0x1A])
+                } else {
+                    String::new()
+                };
+                let speed_mts = if configured_speed > 0 && configured_speed != 0xFFFF {
+                    configured_speed
+                } else if speed != 0xFFFF {
+                    speed
+                } else {
+                    0
+                };
+                sticks.push(DetectedRamStick {
+                    slot_name: clean_slot_name(&raw_locator),
+                    raw_locator,
+                    manufacturer,
+                    part_number,
+                    memory_type: mem_type,
+                    capacity_gb: ((size_mb as f32) / 1024.0).round().max(1.0) as u32,
+                    speed_mts,
+                });
+            }
+        }
+
+        if stype == 127 || next_pos <= pos {
+            break;
+        }
+        pos = next_pos;
+    }
+
+    sticks
+}
+
+/// Reads physically installed RAM modules directly from the motherboard's SMBIOS table
+/// (pure Win32 `GetSystemFirmwareTable(RSMB)`, instant, no admin or subprocess needed).
+pub fn detect_installed_ram_sticks() -> Vec<DetectedRamStick> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::GetSystemFirmwareTable;
+        const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
+        let needed = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
+        if needed < 8 || needed > 4 * 1024 * 1024 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let written = unsafe { GetSystemFirmwareTable(RSMB, 0, buf.as_mut_ptr(), needed) };
+        if written < 8 {
+            return Vec::new();
+        }
+        parse_smbios_ram_sticks(&buf[..written as usize])
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
 }
 
 #[cfg(windows)]
@@ -356,5 +536,53 @@ mod tests {
         let s = sampler.sample();
         assert!(s.ram_total_gb > 0.0);
         assert!(s.ram_usage_pct >= 0.0 && s.ram_usage_pct <= 100.0);
+    }
+
+    #[test]
+    fn parses_smbios_type17_and_skips_empty_slots() {
+        // Synthetic RSMB table: 1 empty slot (size=0) + 1 populated 32 GB DDR5 stick (0x7FFF + ExtSize=32768)
+        let mut raw = vec![0u8; 8];
+        let mut table = Vec::new();
+
+        // Empty slot Type 17 (length 0x22)
+        let mut empty = vec![0u8; 0x22];
+        empty[0] = 17;
+        empty[1] = 0x22;
+        empty[0x0C] = 0;
+        empty[0x0D] = 0;
+        table.extend_from_slice(&empty);
+        table.extend_from_slice(&[0, 0]);
+
+        // Populated 32 GB DDR5 slot
+        let mut dimm = vec![0u8; 0x22];
+        dimm[0] = 17;
+        dimm[1] = 0x22;
+        dimm[0x0C..0x0E].copy_from_slice(&0x7FFFu16.to_le_bytes());
+        dimm[0x10] = 1; // locator
+        dimm[0x12] = 0x22; // DDR5
+        dimm[0x15..0x17].copy_from_slice(&4800u16.to_le_bytes());
+        dimm[0x17] = 2; // manufacturer
+        dimm[0x1A] = 3; // part number
+        dimm[0x1C..0x20].copy_from_slice(&32768u32.to_le_bytes());
+        dimm[0x20..0x22].copy_from_slice(&4800u16.to_le_bytes());
+        table.extend_from_slice(&dimm);
+        table.extend_from_slice(b"Controller0-DIMMA2\0Team Group Inc\0UD5-6000\0\0");
+
+        let len = table.len() as u32;
+        raw[4..8].copy_from_slice(&len.to_le_bytes());
+        raw.extend_from_slice(&table);
+
+        let sticks = parse_smbios_ram_sticks(&raw);
+        assert_eq!(sticks.len(), 1);
+        assert_eq!(sticks[0].slot_name, "DIMMA2");
+        assert_eq!(sticks[0].manufacturer, "Team Group Inc");
+        assert_eq!(sticks[0].part_number, "UD5-6000");
+        assert_eq!(sticks[0].memory_type, "DDR5");
+        assert_eq!(sticks[0].capacity_gb, 32);
+        assert_eq!(sticks[0].speed_mts, 4800);
+
+        // Also check live PC SMBIOS table returns populated sticks cleanly
+        let live = detect_installed_ram_sticks();
+        assert!(!live.is_empty(), "live PC must report at least 1 installed RAM stick");
     }
 }

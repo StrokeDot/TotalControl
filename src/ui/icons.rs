@@ -10,6 +10,8 @@ pub enum IconKind {
     Light,
     Motherboard,
     Ram,
+    Cpu,
+    Gpu,
     Chart,
     Phone,
     Shield,
@@ -77,6 +79,24 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
                 painter.rect_filled(sq, CornerRadius::same(1), color);
                 painter.line_segment([p(x, 0.20), p(x, 0.34)], stroke);
             }
+        }
+        IconKind::Cpu => {
+            let die = Rect::from_min_max(p(-0.26, -0.26), p(0.26, 0.26));
+            painter.rect_stroke(die, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+            painter.rect_stroke(die.shrink(s * 0.10), CornerRadius::same(1), Stroke::new(1.0_f32, color), egui::StrokeKind::Middle);
+            for d in [-0.14, 0.0, 0.14] {
+                painter.line_segment([p(d, -0.26), p(d, -0.40)], stroke);
+                painter.line_segment([p(d, 0.26), p(d, 0.40)], stroke);
+                painter.line_segment([p(-0.26, d), p(-0.40, d)], stroke);
+                painter.line_segment([p(0.26, d), p(0.40, d)], stroke);
+            }
+        }
+        IconKind::Gpu => {
+            let card = Rect::from_min_max(p(-0.40, -0.24), p(0.40, 0.22));
+            painter.rect_stroke(card, CornerRadius::same(3), stroke, egui::StrokeKind::Middle);
+            painter.circle_stroke(p(-0.14, -0.01), s * 0.14, Stroke::new(1.2_f32, color));
+            painter.circle_stroke(p(0.16, -0.01), s * 0.14, Stroke::new(1.2_f32, color));
+            painter.line_segment([p(-0.28, 0.22), p(0.10, 0.22)], Stroke::new(2.2_f32, color));
         }
         IconKind::Chart => {
             for (x, h) in [(-0.28, 0.24), (-0.09, 0.48), (0.10, 0.34), (0.29, 0.62)] {

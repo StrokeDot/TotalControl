@@ -100,13 +100,23 @@ pub struct Profile {
 }
 
 impl Profile {
-    pub fn ensure_ram_sticks(&mut self, count: usize) {
-        let target = count.max(2);
+    /// Sizes `ram_sticks` to match the exact number of RAM modules reported by the motherboard
+    /// (no extra phantom sticks and no missing sticks).
+    pub fn sync_ram_stick_count(&mut self, detected_count: usize) {
+        let target = detected_count.clamp(1, 8);
+        if self.ram_sticks.len() > target {
+            self.ram_sticks.truncate(target);
+        }
+        let palette: [[u8; 3]; 4] = [
+            [34, 211, 238],  // Cyan
+            [168, 85, 247],  // Purple
+            [236, 72, 153],  // Pink
+            [59, 130, 246],  // Blue
+        ];
         while self.ram_sticks.len() < target {
+            let idx = self.ram_sticks.len();
             let mut copy = self.ram_rgb.clone();
-            if self.ram_sticks.len() % 2 == 1 {
-                copy.color = [168, 85, 247];
-            }
+            copy.color = palette[idx % palette.len()];
             self.ram_sticks.push(copy);
         }
     }
@@ -295,7 +305,9 @@ impl AppConfig {
             cfg.profiles.push(Profile::rgb_performance());
         }
         for p in &mut cfg.profiles {
-            p.ensure_ram_sticks(2);
+            if p.ram_sticks.is_empty() {
+                p.sync_ram_stick_count(2);
+            }
         }
         if !cfg.profiles.iter().any(|p| p.name == cfg.active_profile) {
             cfg.active_profile = cfg.profiles[0].name.clone();
@@ -349,10 +361,13 @@ mod tests {
     }
 
     #[test]
-    fn per_stick_ram_config_independent_colors() {
+    fn per_stick_ram_config_independent_colors_and_exact_count() {
         let mut p = Profile::rgb_performance();
         p.ram_sync_all = false;
-        p.ensure_ram_sticks(2);
+        p.sync_ram_stick_count(4);
+        assert_eq!(p.ram_sticks.len(), 4);
+        p.sync_ram_stick_count(2);
+        assert_eq!(p.ram_sticks.len(), 2);
         p.ram_sticks[0].color = [0, 255, 255];
         p.ram_sticks[1].color = [255, 0, 128];
         assert_eq!(p.ram_sticks[0].color, [0, 255, 255]);

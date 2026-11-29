@@ -49,6 +49,30 @@ impl ServiceConflicts {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DetectedRamStick {
+    pub slot_name: String,
+    pub raw_locator: String,
+    pub manufacturer: String,
+    pub part_number: String,
+    pub memory_type: String,
+    pub capacity_gb: u32,
+    pub speed_mts: u32,
+}
+
+impl DetectedRamStick {
+    pub fn display_model(&self) -> String {
+        let mfr = self.manufacturer.trim();
+        let part = self.part_number.trim();
+        match (mfr.is_empty(), part.is_empty()) {
+            (false, false) => format!("{mfr} {part}"),
+            (false, true) => mfr.to_string(),
+            (true, false) => part.to_string(),
+            (true, true) => format!("{} Module", self.memory_type),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemIdentity {
     pub computer_name: String,
@@ -59,6 +83,42 @@ pub struct SystemIdentity {
     pub bios_date: String,
     pub cpu_name: String,
     pub gpu_name: String,
+    #[serde(default)]
+    pub ram_sticks: Vec<DetectedRamStick>,
+}
+
+impl SystemIdentity {
+    /// Short summary string built directly from the motherboard's SMBIOS memory table.
+    pub fn ram_kit_summary(&self) -> String {
+        if self.ram_sticks.is_empty() {
+            return "DDR5 Memory".into();
+        }
+        let n = self.ram_sticks.len();
+        let first = &self.ram_sticks[0];
+        let uniform_cap = self.ram_sticks.iter().all(|s| s.capacity_gb == first.capacity_gb);
+        let cap_part = if uniform_cap && first.capacity_gb > 0 {
+            format!("{n}x{} GB {}", first.capacity_gb, first.memory_type)
+        } else {
+            let total: u32 = self.ram_sticks.iter().map(|s| s.capacity_gb).sum();
+            format!("{n} Sticks ({total} GB {})", first.memory_type)
+        };
+        let speed_part = if first.speed_mts > 0 {
+            format!("-{}", first.speed_mts)
+        } else {
+            String::new()
+        };
+        format!("{cap_part}{speed_part}")
+    }
+
+    pub fn ram_brand_summary(&self) -> String {
+        if let Some(first) = self.ram_sticks.first() {
+            let model = first.display_model();
+            if !model.is_empty() {
+                return model;
+            }
+        }
+        "DDR5 RAM".into()
+    }
 }
 
 impl Default for SystemIdentity {
@@ -72,6 +132,7 @@ impl Default for SystemIdentity {
             bios_date: "08/02/2025".into(),
             cpu_name: "Intel Core i7-14700KF".into(),
             gpu_name: "NVIDIA GeForce RTX 4070 Ti SUPER".into(),
+            ram_sticks: Vec::new(),
         }
     }
 }

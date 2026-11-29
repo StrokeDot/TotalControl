@@ -81,7 +81,7 @@ impl Default for ZoneLightingConfig {
 pub struct RgbHardwareStatus {
     pub motherboard_detected: bool,
     pub motherboard_detail: String,
-    pub ram_slots_detected: Vec<u8>,
+    pub ram_modules_detected: Vec<ene_ram::EneRamModule>,
     pub ram_detail: String,
     pub last_apply_message: Option<String>,
 }
@@ -111,24 +111,26 @@ impl RgbManager {
         }
 
         if let Some(p) = pawn {
-            let slots = ene_ram::probe_ene_dimms(p);
-            if !slots.is_empty() {
+            let modules = ene_ram::probe_ene_dimms(p);
+            if !modules.is_empty() {
                 self.status.ram_detail = format!(
-                    "G.Skill / ENE DDR5 RGB ({} module(s) on Intel I801 SMBus: {})",
-                    slots.len(),
-                    slots
+                    "ENE SMBus RAM RGB ({} module(s) on Intel I801: {})",
+                    modules.len(),
+                    modules
                         .iter()
-                        .map(|a| format!("0x{a:02X}"))
+                        .map(|m| format!("0x{:02X} [{} · {} LEDs]", m.addr, m.device_name, m.led_count))
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
-                self.status.ram_slots_detected = slots;
+                self.status.ram_modules_detected = modules;
             } else {
+                self.status.ram_modules_detected.clear();
                 self.status.ram_detail =
-                    "ENE DDR5 RAM ready (probe skipped or held by Mystic_Light_Service)".into();
+                    "ENE SMBus RAM not yet detected (run as Administrator & click Re-probe if needed)".into();
             }
         } else {
-            self.status.ram_detail = "PawnIO unavailable for Intel SMBus RAM RGB".into();
+            self.status.ram_modules_detected.clear();
+            self.status.ram_detail = "Run as Administrator so PawnIO can access Intel I801 SMBus".into();
         }
     }
 
@@ -156,17 +158,17 @@ impl RgbManager {
         sync_all: bool,
         save_to_dimm: bool,
     ) -> Result<(), String> {
-        let p = pawn.ok_or_else(|| "PawnIO is required for Intel SMBus RAM RGB".to_string())?;
+        let p = pawn.ok_or_else(|| "Administrator + PawnIO required for Intel I801 SMBus RAM RGB".to_string())?;
         let count = ene_ram::apply_ene_ram_sticks(
             p,
-            &self.status.ram_slots_detected,
+            &self.status.ram_modules_detected,
             synced_cfg,
             per_stick,
             sync_all,
             save_to_dimm,
         )?;
         self.status.last_apply_message = Some(format!(
-            "Applied RAM lighting to {count} DIMM(s) ({})",
+            "Applied RAM lighting to {count} stick(s) ({})",
             if sync_all { "Synced" } else { "Per-Stick" }
         ));
         Ok(())

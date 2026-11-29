@@ -35,7 +35,13 @@ fn main() -> ExitCode {
                     "  GPU: {:?} ({:?}% | temp: {:?}°C | power: {:?}W)",
                     snap.gpu_name, snap.gpu_usage_pct, snap.gpu_temp_c, snap.gpu_power_w
                 );
-                println!("  RAM: {:.2} / {:.2} GB ({:.1}%)", snap.ram_used_gb, snap.ram_total_gb, snap.ram_usage_pct);
+                println!("  RAM: {:.2} / {:.2} GB ({:.1}%) — {} ({})", snap.ram_used_gb, snap.ram_total_gb, snap.ram_usage_pct, snap.identity.ram_kit_summary(), snap.identity.ram_brand_summary());
+                for (i, stick) in snap.identity.ram_sticks.iter().enumerate() {
+                    println!(
+                        "    - Stick {}: {} | {} GB {} @ {} MT/s | {}",
+                        i + 1, stick.slot_name, stick.capacity_gb, stick.memory_type, stick.speed_mts, stick.display_model()
+                    );
+                }
                 println!(
                     "  Backends: Elevated={} | PawnIO={} (v0x{:X}) | NCT6687D={} | NVML={} | MSI 7D99 HID={}",
                     snap.is_elevated, snap.pawnio_available, snap.pawnio_version, snap.nct6687d_available, snap.nvml_available, rgb.status.motherboard_detected
