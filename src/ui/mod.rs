@@ -229,6 +229,22 @@ impl TotalControlApp {
         self.snapshot.identity.ram_sticks.len().max(1)
     }
 
+    pub fn enable_live_fan_control_if_safe(&mut self) -> bool {
+        if self.snapshot.conflicts.fancontrol_running {
+            self.notify("FanControl.Service is still running. Stop it first before enabling Live Auto Cooling.");
+            return false;
+        }
+        if !self.snapshot.is_elevated {
+            self.notify("Run Total Control as Administrator so PawnIO can drive NCT6687D motherboard fans.");
+            return false;
+        }
+        self.config.enable_fan_control = true;
+        self.mark_dirty();
+        self.snapshot = self.hw.poll_and_apply(&self.config);
+        self.notify("Live Auto Cooling ENABLED — AIO Pump (safe >=65%), Radiator Fans & GPU Fans now track temperatures automatically!");
+        true
+    }
+
     pub fn enable_live_rgb_if_safe(&mut self) -> bool {
         if self.snapshot.conflicts.has_rgb_conflict() {
             self.notify("MSI Mystic Light / LightKeeperService is running. Stop it before enabling Live RGB control.");

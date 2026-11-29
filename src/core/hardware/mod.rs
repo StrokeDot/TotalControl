@@ -178,6 +178,8 @@ pub struct HardwareSnapshot {
     pub is_elevated: bool,
     pub emergency_cooling: bool,
     pub active_alerts: Vec<String>,
+    #[serde(default)]
+    pub last_fan_error: Option<String>,
 }
 
 impl Default for HardwareSnapshot {
@@ -211,6 +213,7 @@ impl Default for HardwareSnapshot {
             is_elevated: false,
             emergency_cooling: false,
             active_alerts: Vec::new(),
+            last_fan_error: None,
         }
     }
 }
@@ -363,6 +366,7 @@ impl HardwareManager {
         self.cooling.clear_emergency_flag();
 
         let mut fans = Vec::new();
+        let mut last_fan_error: Option<String> = None;
 
         // Motherboard fans (NCT6687D): detect ONLY actually connected/spinning headers automatically
         if !nct_fans.is_empty() {
@@ -372,11 +376,13 @@ impl HardwareManager {
                     continue;
                 }
                 let id = format!("nct6687d/{}", f.index);
+                // Header 0 (`CPU_FAN1`) drives the AIO liquid cooler pump (stalls <36%, max 4,000 RPM)
+                let is_pump = f.index == 0;
                 let chan_cfg = cfg.fan_channels.iter().find(|c| c.id == id);
                 let label = chan_cfg
                     .map(|c| c.label.clone())
                     .unwrap_or_else(|| f.default_name.to_string());
-                let (manual, manual_pct, min_p, max_p, su, sd, start_p, stop_p) = chan_cfg
+                let (manual, manual_pct, mut min_p, max_p, su, sd, start_p, stop_p) = chan_cfg
                     .map(|c| {
                         (
                             c.manual_override,
@@ -389,11 +395,20 @@ impl HardwareManager {
                             c.stop_percent,
                         )
                     })
-                    .unwrap_or((false, 45.0, 20.0, 100.0, 8.0, 6.0, 25.0, 15.0));
+                    .unwrap_or(if is_pump {
+                        (false, 75.0, 65.0, 100.0, 8.0, 6.0, 70.0, 0.0)
+                    } else {
+                        (false, 45.0, 25.0, 100.0, 8.0, 6.0, 30.0, 0.0)
+                    });
+                if is_pump {
+                    // Hard safety floor so the AIO liquid pump can NEVER stall below 65%
+                    min_p = min_p.max(65.0);
+                }
 
                 let target = self.cooling.compute_channel(
                     &id,
                     false,
+                    is_pump,
                     profile.cooling_mode,
                     &profile.custom_curve.cpu_points,
                     &profile.custom_curve.gpu_points,
@@ -414,7 +429,9 @@ impl HardwareManager {
                 // Write to hardware ONLY if user explicitly enabled fan control AND FanControl.Service is not conflicting
                 if f.controllable && cfg.enable_fan_control && !self.cached_conflicts.fancontrol_running {
                     if let (Some(p), Some(nct)) = (&self.pawn, &mut self.nct) {
-                        let _ = nct.set_fan_duty(p, f.index, target);
+                        if let Err(e) = nct.set_fan_duty(p, f.index, target) {
+                            last_fan_error = Some(format!("{label}: {e}"));
+                        }
                     }
                 }
 
@@ -457,6 +474,7 @@ impl HardwareManager {
                 let target = self.cooling.compute_channel(
                     &id,
                     true,
+                    false,
                     profile.cooling_mode,
                     &profile.custom_curve.cpu_points,
                     &profile.custom_curve.gpu_points,
@@ -476,7 +494,9 @@ impl HardwareManager {
 
                 if cfg.enable_fan_control && !self.cached_conflicts.fancontrol_running {
                     if let Some(nv) = &self.nvml {
-                        let _ = nv.set_fan_duty(idx as u32, target.round() as u32);
+                        if let Err(e) = nv.set_fan_duty(idx as u32, target.round() as u32) {
+                            last_fan_error = Some(format!("{label}: {e}"));
+                        }
                     }
                 }
 
@@ -542,6 +562,7 @@ impl HardwareManager {
             is_elevated: win_sys::is_elevated(),
             emergency_cooling: self.cooling.emergency_active,
             active_alerts,
+            last_fan_error,
         };
 
         self.history.push(TelemetryPoint {

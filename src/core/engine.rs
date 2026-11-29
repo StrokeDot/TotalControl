@@ -219,6 +219,28 @@ pub fn preset_cpu_curve(mode: CoolingMode) -> Vec<CurvePoint> {
     }
 }
 
+pub fn preset_pump_curve(mode: CoolingMode) -> Vec<CurvePoint> {
+    // Dedicated AIO liquid cooler pump curve: stays safely above the 36% stall threshold at all times
+    // while ramping coolant flow to 100% smoothly under CPU load.
+    match mode {
+        CoolingMode::Quiet => vec![
+            CurvePoint { temp_c: 40.0, percent: 65.0 },
+            CurvePoint { temp_c: 62.0, percent: 78.0 },
+            CurvePoint { temp_c: 78.0, percent: 100.0 },
+        ],
+        CoolingMode::Balanced | CoolingMode::Custom => vec![
+            CurvePoint { temp_c: 40.0, percent: 72.0 },
+            CurvePoint { temp_c: 58.0, percent: 86.0 },
+            CurvePoint { temp_c: 75.0, percent: 100.0 },
+        ],
+        CoolingMode::Performance => vec![
+            CurvePoint { temp_c: 35.0, percent: 82.0 },
+            CurvePoint { temp_c: 55.0, percent: 95.0 },
+            CurvePoint { temp_c: 70.0, percent: 100.0 },
+        ],
+    }
+}
+
 pub fn preset_gpu_curve(mode: CoolingMode) -> Vec<CurvePoint> {
     match mode {
         CoolingMode::Quiet => vec![
@@ -313,13 +335,21 @@ impl ChannelControllerState {
         let clamped_target = raw_target.clamp(min_pct.min(max_pct), max_pct.clamp(0.0, 100.0));
         self.target_percent = clamped_target;
 
-        let effective_stop = if start_pct > 0.0 && (stop_pct <= 0.0 || stop_pct >= start_pct) {
-            (start_pct - 1.0).max(0.0)
+        // Zero-RPM stop is ONLY allowed when `min_pct == 0.0` and `stop_pct > 0.0`.
+        // Channels with a non-zero `min_pct` (like an AIO pump >= 65% or case fans >= 25%) MUST NEVER be shut off!
+        let allow_zero_stop = min_pct <= 0.0 && stop_pct > 0.0;
+        let effective_stop = if allow_zero_stop {
+            if start_pct > 0.0 && stop_pct >= start_pct {
+                (start_pct - 1.0).max(0.0)
+            } else {
+                stop_pct.max(0.0)
+            }
         } else {
-            stop_pct.max(0.0)
+            0.0
         };
 
-        let fan_stopped = paired_rpm.is_some_and(|rpm| rpm == 0) || self.current_percent <= effective_stop;
+        let fan_stopped = paired_rpm.is_some_and(|rpm| rpm == 0)
+            || (allow_zero_stop && self.current_percent <= effective_stop);
         if fan_stopped && clamped_target > effective_stop && start_pct > 0.0 {
             if self.spin_up_ticks < START_SPIN_UP_TIMEOUT {
                 self.spin_up_ticks += 1;
@@ -335,9 +365,9 @@ impl ChannelControllerState {
 
         let delta = (clamped_target - self.current_percent)
             .clamp(-step_down.abs().max(1.0), step_up.abs().max(1.0));
-        let mut next = (self.current_percent + delta).clamp(0.0, 100.0);
+        let mut next = (self.current_percent + delta).clamp(min_pct.max(0.0), max_pct.clamp(0.0, 100.0));
 
-        if clamped_target <= effective_stop && next <= effective_stop && min_pct <= effective_stop {
+        if allow_zero_stop && clamped_target <= effective_stop && next <= effective_stop {
             next = 0.0;
         }
 
@@ -358,10 +388,12 @@ impl SmartCoolingEngine {
         Self::default()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn compute_channel(
         &mut self,
         channel_id: &str,
         is_gpu_channel: bool,
+        is_pump_channel: bool,
         mode: CoolingMode,
         custom_cpu: &[CurvePoint],
         custom_gpu: &[CurvePoint],
@@ -395,39 +427,42 @@ impl SmartCoolingEngine {
             preset_hysteresis(mode)
         };
 
+        let initial_pct = if is_pump_channel { 72.0 } else { 40.0 };
         let state = self
             .states
             .entry(channel_id.to_string())
-            .or_insert_with(|| ChannelControllerState::new(40.0, hyst_cfg.clone()));
+            .or_insert_with(|| ChannelControllerState::new(initial_pct, hyst_cfg.clone()));
         state.hysteresis.set_config(hyst_cfg);
 
         let desired = if manual_override {
-            manual_percent.clamp(0.0, 100.0)
+            manual_percent.clamp(min_pct, max_pct)
         } else {
             // Automatic smart source selection:
-            // GPU fans track GPU core temp; CPU/Pump/Case fans track CPU temp (or max(CPU, GPU) for case cooling)
+            // GPU fans track GPU core temp; AIO pump tracks CPU temp; Radiator/Case fans track CPU & GPU
             let source_temp = if is_gpu_channel {
                 gpu_temp_c.unwrap_or(50.0)
+            } else if is_pump_channel {
+                cpu_temp_c.unwrap_or(55.0)
             } else {
                 match (cpu_temp_c, gpu_temp_c) {
-                    (Some(c), Some(g)) if channel_id.contains("sys") || channel_id.contains("pump") => {
-                        c.max(g - 5.0)
-                    }
-                    (Some(c), _) => c,
+                    (Some(c), Some(g)) => c.max(g - 5.0),
+                    (Some(c), None) => c,
                     (None, Some(g)) => g,
                     (None, None) => 50.0,
                 }
             };
 
-            let curve = if mode == CoolingMode::Custom {
-                if is_gpu_channel { custom_gpu } else { custom_cpu }
+            let curve = if is_pump_channel {
+                preset_pump_curve(mode)
+            } else if mode == CoolingMode::Custom {
+                if is_gpu_channel { custom_gpu.to_vec() } else { custom_cpu.to_vec() }
             } else if is_gpu_channel {
-                &preset_gpu_curve(mode)
+                preset_gpu_curve(mode)
             } else {
-                &preset_cpu_curve(mode)
+                preset_cpu_curve(mode)
             };
 
-            let (raw_duty, outside) = evaluate_curve(curve, source_temp);
+            let (raw_duty, outside) = evaluate_curve(&curve, source_temp);
             if state.hysteresis.trigger(source_temp, outside) {
                 state.latched_output = raw_duty;
             }
@@ -476,7 +511,8 @@ mod tests {
         let mut duty = 0.0;
         for _ in 0..8 {
             duty = eng.compute_channel(
-                "nct6687d/0",
+                "nct6687d/1",
+                false,
                 false,
                 CoolingMode::Balanced,
                 &[],
@@ -500,7 +536,8 @@ mod tests {
         // Under load: 76C -> Balanced curve 85%
         for _ in 0..10 {
             duty = eng.compute_channel(
-                "nct6687d/0",
+                "nct6687d/1",
+                false,
                 false,
                 CoolingMode::Balanced,
                 &[],
@@ -524,7 +561,8 @@ mod tests {
         // Cool back down to 40C -> spins back down smoothly after response delay
         for _ in 0..15 {
             duty = eng.compute_channel(
-                "nct6687d/0",
+                "nct6687d/1",
+                false,
                 false,
                 CoolingMode::Balanced,
                 &[],
@@ -547,11 +585,42 @@ mod tests {
     }
 
     #[test]
+    fn aio_pump_never_drops_below_safe_floor() {
+        let mut eng = SmartCoolingEngine::new();
+        let hyst = HysteresisConfig::default();
+        let mut pump_duty = 0.0;
+        for _ in 0..10 {
+            pump_duty = eng.compute_channel(
+                "nct6687d/0",
+                false,
+                true,
+                CoolingMode::Quiet,
+                &[],
+                &[],
+                &hyst,
+                false,
+                20.0,
+                Some(28.0), // cold idle
+                Some(30.0),
+                Some(3000),
+                65.0, // safe pump floor well above 36% stall point
+                100.0,
+                8.0,
+                6.0,
+                70.0,
+                0.0,
+            );
+        }
+        assert!(pump_duty >= 65.0, "AIO pump must never drop below 65%, got {pump_duty}");
+    }
+
+    #[test]
     fn thermal_emergency_overrides_manual_low_setting() {
         let mut eng = SmartCoolingEngine::new();
         let hyst = HysteresisConfig::default();
         let duty = eng.compute_channel(
-            "nct6687d/0",
+            "nct6687d/1",
+            false,
             false,
             CoolingMode::Quiet,
             &[],

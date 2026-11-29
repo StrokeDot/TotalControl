@@ -35,8 +35,8 @@ const TEMP_MOS_VRM_REG: u16 = 0x104;
 const TEMP_PCH_REG: u16 = 0x106;
 
 pub const FAN_NAMES: [&str; 16] = [
-    "CPU Fan",
-    "Pump Fan",
+    "AIO Pump",
+    "Radiator Fans",
     "System Fan #1",
     "System Fan #2",
     "System Fan #3",
@@ -75,6 +75,7 @@ pub struct Nct6687d {
     pub base_port: u16,
     saved_mode_bits: [Option<u8>; 8],
     saved_pwm_cmd: [Option<u8>; 8],
+    last_written_pwm: [Option<u8>; 8],
 }
 
 impl Nct6687d {
@@ -113,6 +114,7 @@ impl Nct6687d {
                         base_port,
                         saved_mode_bits: [None; 8],
                         saved_pwm_cmd: [None; 8],
+                        last_written_pwm: [None; 8],
                     });
                 }
             }
@@ -215,9 +217,14 @@ impl Nct6687d {
     }
 
     /// Sets manual PWM duty (0–100%) on fan channel `0..8`, saving original BIOS mode on first write.
+    /// Skips redundant 100ms EC config handshakes when the target PWM byte has not changed.
     pub fn set_fan_duty(&mut self, pawn: &PawnIo, index: usize, percent: f32) -> Result<(), String> {
         if index >= 8 {
             return Err("Fan index out of controllable range (0..8)".into());
+        }
+        let pwm = percent_to_pwm_byte(percent);
+        if self.last_written_pwm[index] == Some(pwm) {
+            return Ok(());
         }
         let _lock = NamedBusMutex::acquire_isa(100)
             .ok_or_else(|| "Timed out acquiring ISA bus mutex".to_string())?;
@@ -230,7 +237,6 @@ impl Nct6687d {
             self.saved_pwm_cmd[index] = Some(orig_cmd);
         }
 
-        let pwm = percent_to_pwm_byte(percent);
         self.write_ec_byte(pawn, FAN_PWM_REQUEST_REG, FAN_CFG_REQUEST)?;
         thread::sleep(Duration::from_millis(50));
 
@@ -240,6 +246,7 @@ impl Nct6687d {
 
         self.write_ec_byte(pawn, FAN_PWM_REQUEST_REG, FAN_CFG_COMPLETE)?;
         thread::sleep(Duration::from_millis(50));
+        self.last_written_pwm[index] = Some(pwm);
         Ok(())
     }
 
@@ -262,6 +269,7 @@ impl Nct6687d {
                 self.saved_mode_bits[i] = None;
                 self.saved_pwm_cmd[i] = None;
             }
+            self.last_written_pwm[i] = None;
         }
     }
 }

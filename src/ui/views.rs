@@ -833,6 +833,10 @@ pub fn render_settings_page(app: &mut TotalControlApp, ui: &mut Ui) {
         let mut dirty = false;
         ui.horizontal(|ui| {
             if neon_toggle(ui, &mut app.config.enable_fan_control).changed() {
+                if !app.config.enable_fan_control && app.config.restore_fans_on_exit {
+                    app.hw.restore_fans_to_default();
+                    app.notify("Live Fan Control turned OFF — restored default BIOS/GPU fan control.");
+                }
                 dirty = true;
             }
             ui.label(RichText::new("Enable Live Fan Control (writes PWM to NCT6687D & RTX 4070 Ti SUPER)").strong());

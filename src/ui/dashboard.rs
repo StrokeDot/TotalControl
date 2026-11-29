@@ -342,10 +342,30 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
         if app.snapshot.conflicts.fancontrol_running {
             ui.add_space(4.0);
             ui.label(
-                RichText::new("FanControl.Service active — reading real live fan RPM & PWM speed safely.")
+                RichText::new("FanControl.Service active — stop it to let Total Control drive fans automatically.")
                     .size(10.5)
                     .color(NEON_AMBER),
             );
+        } else if !app.config.enable_fan_control {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("FanControl is stopped — ready for automatic temperature-driven cooling.")
+                        .size(10.5)
+                        .color(NEON_GREEN),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button(RichText::new("Enable Auto Cooling").color(NEON_CYAN).strong())
+                        .clicked()
+                    {
+                        app.enable_live_fan_control_if_safe();
+                    }
+                });
+            });
+        } else if let Some(ref err) = app.snapshot.last_fan_error {
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("Fan write warning: {err}")).size(10.5).color(NEON_AMBER));
         }
 
         ui.add_space(8.0);
