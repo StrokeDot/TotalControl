@@ -10,7 +10,7 @@ use crate::core::config::AppConfig;
 use crate::core::driver_checker::{self, DriverAuditReport, DriverInstallResult, DriverItem, UpdateKind};
 use crate::core::hardware::{HardwareManager, HardwareSnapshot};
 use crate::core::phone_server::PhoneServer;
-use crate::core::rgb::RgbManager;
+use crate::core::rgb::{RgbManager, SleepRgbController, SleepRgbSnapshot};
 use crate::core::tray::{SystemTray, TrayCommand};
 use crate::core::updater::{self, UpdateInfo};
 use crate::ui::icons::{IconKind, paint_icon};
@@ -100,6 +100,7 @@ pub struct TotalControlApp {
     pub new_profile_name: String,
     pub hidden_to_tray: bool,
     pub allow_exit: Arc<AtomicBool>,
+    pub sleep_rgb: Arc<SleepRgbController>,
     pub tray: SystemTray,
     last_frame: Instant,
     last_poll: Instant,
@@ -132,12 +133,18 @@ impl TotalControlApp {
         }
         let initial_mode = config.active_profile().cooling_mode;
         let allow_exit = Arc::new(AtomicBool::new(false));
+        let initial_sleep_rgb = build_sleep_rgb_snapshot(&config, &rgb, &snapshot);
+        let sleep_rgb = Arc::new(SleepRgbController::new(hw.pawnio_arc(), initial_sleep_rgb));
         let tray = SystemTray::start(
             cc.egui_ctx.clone(),
             initial_mode,
             start_minimized,
             Arc::clone(&allow_exit),
+            Arc::clone(&sleep_rgb),
         );
+        if config.apply_rgb_on_startup {
+            sleep_rgb.apply_startup_async();
+        }
         if start_minimized {
             cc.egui_ctx
                 .send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -188,6 +195,7 @@ impl TotalControlApp {
             new_profile_name: String::new(),
             hidden_to_tray: start_minimized,
             allow_exit,
+            sleep_rgb,
             tray,
             last_frame: Instant::now(),
             last_poll: Instant::now(),
@@ -225,6 +233,11 @@ impl TotalControlApp {
         self.tray.update_status(mode, tip);
     }
 
+    pub fn sync_sleep_rgb(&self) {
+        self.sleep_rgb
+            .update_snapshot(build_sleep_rgb_snapshot(&self.config, &self.rgb, &self.snapshot));
+    }
+
     fn handle_tray_commands(&mut self, ctx: &egui::Context) {
         while let Some(cmd) = self.tray.try_recv() {
             match cmd {
@@ -238,6 +251,13 @@ impl TotalControlApp {
                 }
                 TrayCommand::SetCoolingMode(mode) => {
                     self.set_cooling_mode(mode);
+                    self.sync_tray_tooltip();
+                }
+                TrayCommand::SystemResumed => {
+                    // Refresh hardware fans & sensors right after Windows wakes from Sleep
+                    self.hw.notify_cooling_mode_changed();
+                    self.snapshot = self.hw.poll_and_apply(&self.config);
+                    self.sync_sleep_rgb();
                     self.sync_tray_tooltip();
                 }
                 TrayCommand::QuitApp => {
@@ -398,6 +418,7 @@ impl TotalControlApp {
 
     pub fn mark_dirty(&mut self) {
         self.config_dirty = true;
+        self.sync_sleep_rgb();
     }
 
     pub fn start_driver_scan(&mut self, check_online: bool) {
@@ -549,6 +570,7 @@ impl TotalControlApp {
                 prof.motherboard_rgb.clone(),
                 prof.ram_rgb.clone(),
             );
+            self.sync_sleep_rgb();
             self.sync_tray_tooltip();
             if self.config_dirty {
                 let _ = self.config.save_default();
@@ -738,6 +760,25 @@ impl eframe::App for TotalControlApp {
         self.phone.stop();
         self.tray.shutdown();
         let _ = self.config.save_default();
+    }
+}
+
+fn build_sleep_rgb_snapshot(
+    config: &AppConfig,
+    rgb: &RgbManager,
+    snapshot: &HardwareSnapshot,
+) -> SleepRgbSnapshot {
+    let prof = config.active_profile();
+    SleepRgbSnapshot {
+        enable_rgb_control: config.enable_rgb_control,
+        turn_off_rgb_on_sleep: config.turn_off_rgb_on_sleep,
+        has_rgb_conflict: snapshot.conflicts.has_rgb_conflict(),
+        motherboard_detected: rgb.status.motherboard_detected,
+        motherboard_rgb: prof.motherboard_rgb.clone(),
+        ram_modules: rgb.status.ram_modules_detected.clone(),
+        ram_rgb: prof.ram_rgb.clone(),
+        ram_sticks: prof.ram_sticks.clone(),
+        ram_sync_all: prof.ram_sync_all,
     }
 }
 

@@ -227,6 +227,10 @@ impl Default for AlertSettings {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AppConfig {
     pub version: u32,
@@ -240,6 +244,10 @@ pub struct AppConfig {
     /// (prevents fighting Mystic_Light_Service / LightKeeperService before cutover).
     pub enable_rgb_control: bool,
     pub apply_rgb_on_startup: bool,
+    /// Turn off DDR5 RAM & Motherboard RGB right before Windows enters Sleep (S3/S0ix)
+    /// and automatically restore the active profile on Wake.
+    #[serde(default = "default_true")]
+    pub turn_off_rgb_on_sleep: bool,
     pub restore_fans_on_exit: bool,
     pub phone_server_enabled: bool,
     pub phone_port: u16,
@@ -262,6 +270,7 @@ impl Default for AppConfig {
             enable_fan_control: false,
             enable_rgb_control: false,
             apply_rgb_on_startup: true,
+            turn_off_rgb_on_sleep: true,
             restore_fans_on_exit: true,
             phone_server_enabled: true,
             phone_port: crate::core::phone_server::DEFAULT_PORT,
@@ -346,6 +355,7 @@ mod tests {
         assert!(!cfg.enable_rgb_control, "rgb writes must default to safe read-only");
         assert_eq!(cfg.phone_port, 8574);
         assert_eq!(cfg.active_profile().name, "RGB Performance");
+        assert!(cfg.turn_off_rgb_on_sleep, "sleep RGB blackout should default to ON");
 
         let dir = std::env::temp_dir().join(format!("tc_cfg_test_{}", std::process::id()));
         let path = dir.join("config.json");
@@ -357,6 +367,17 @@ mod tests {
             loaded.active_profile().ram_sticks[0].color,
             loaded.active_profile().ram_sticks[1].color
         );
+
+        // Older config.json without `turn_off_rgb_on_sleep` must default to true cleanly
+        let legacy_json = fs::read_to_string(&path)
+            .expect("read json")
+            .lines()
+            .filter(|l| !l.contains("turn_off_rgb_on_sleep"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&path, legacy_json).expect("write legacy json");
+        let migrated = AppConfig::load_from(&path);
+        assert!(migrated.turn_off_rgb_on_sleep);
         let _ = fs::remove_dir_all(&dir);
     }
 

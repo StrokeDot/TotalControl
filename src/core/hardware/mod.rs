@@ -8,6 +8,7 @@ use crate::core::engine::SmartCoolingEngine;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FanReading {
@@ -482,7 +483,7 @@ impl TelemetryHistory {
 
 pub struct HardwareManager {
     win_sampler: win_sys::WindowsSystemSampler,
-    pawn: Option<pawnio::PawnIo>,
+    pawn: Option<Arc<pawnio::PawnIo>>,
     nct: Option<nct6687d::Nct6687d>,
     nvml: Option<nvidia::NvidiaMonitor>,
     identity: SystemIdentity,
@@ -496,9 +497,9 @@ pub struct HardwareManager {
 impl HardwareManager {
     pub fn new() -> Self {
         let identity = win_sys::read_system_identity();
-        let pawn = pawnio::PawnIo::open().ok();
+        let pawn = pawnio::PawnIo::open().ok().map(Arc::new);
         let nct = pawn
-            .as_ref()
+            .as_deref()
             .and_then(|p| nct6687d::Nct6687d::probe(p).ok());
         let nvml = nvidia::NvidiaMonitor::open().ok();
         let conflicts = win_sys::check_service_conflicts();
@@ -524,7 +525,11 @@ impl HardwareManager {
     }
 
     pub fn pawnio(&self) -> Option<&pawnio::PawnIo> {
-        self.pawn.as_ref()
+        self.pawn.as_deref()
+    }
+
+    pub fn pawnio_arc(&self) -> Option<Arc<pawnio::PawnIo>> {
+        self.pawn.clone()
     }
 
     pub fn poll_and_apply(&mut self, cfg: &AppConfig) -> HardwareSnapshot {

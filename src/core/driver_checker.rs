@@ -112,6 +112,7 @@ pub struct DriverItem {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct DriverInstallResult {
     pub kind: UpdateKind,
     pub version: String,

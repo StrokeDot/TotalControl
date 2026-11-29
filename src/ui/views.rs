@@ -1486,6 +1486,15 @@ pub fn render_settings_page(app: &mut TotalControlApp, ui: &mut Ui) {
         if ui.checkbox(&mut app.config.apply_rgb_on_startup, "Re-apply saved RGB profile automatically on startup").changed() {
             dirty = true;
         }
+        if ui
+            .checkbox(
+                &mut app.config.turn_off_rgb_on_sleep,
+                "Turn off DDR5 RAM & Motherboard RGB when PC goes to Sleep (auto-restores on Wake)",
+            )
+            .changed()
+        {
+            dirty = true;
+        }
         if dirty {
             app.mark_dirty();
         }

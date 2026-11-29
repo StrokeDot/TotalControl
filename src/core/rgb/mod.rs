@@ -3,6 +3,8 @@ pub mod msi_hid;
 
 use crate::core::hardware::pawnio::PawnIo;
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RgbEffect {
@@ -172,5 +174,247 @@ impl RgbManager {
             if sync_all { "Synced" } else { "Per-Stick" }
         ));
         Ok(())
+    }
+}
+
+/// Returns a blackout `ZoneLightingConfig` (`Off`, zero brightness, `[0, 0, 0]`) used during Windows Sleep.
+pub fn blackout_zone_config() -> ZoneLightingConfig {
+    ZoneLightingConfig {
+        enabled: false,
+        effect: RgbEffect::Off,
+        speed: 0,
+        brightness: 0,
+        color: [0, 0, 0],
+        color2: [0, 0, 0],
+    }
+}
+
+/// Live snapshot of the active RGB profile & detected hardware shared with the Win32 power-event thread.
+#[derive(Debug, Clone, Default)]
+pub struct SleepRgbSnapshot {
+    pub enable_rgb_control: bool,
+    pub turn_off_rgb_on_sleep: bool,
+    pub has_rgb_conflict: bool,
+    pub motherboard_detected: bool,
+    pub motherboard_rgb: ZoneLightingConfig,
+    pub ram_modules: Vec<ene_ram::EneRamModule>,
+    pub ram_rgb: ZoneLightingConfig,
+    pub ram_sticks: Vec<ZoneLightingConfig>,
+    pub ram_sync_all: bool,
+}
+
+impl SleepRgbSnapshot {
+    pub fn can_write_hardware(&self) -> bool {
+        self.enable_rgb_control && !self.has_rgb_conflict
+    }
+
+    pub fn should_blackout_on_sleep(&self) -> bool {
+        self.can_write_hardware() && self.turn_off_rgb_on_sleep
+    }
+}
+
+/// Thread-safe Sleep/Wake RGB controller invoked directly from the Win32 `WM_POWERBROADCAST` handler.
+///
+/// - On `PBT_APMSUSPEND`: runs **synchronously** (~30–60 ms) before Windows enters S3/S0ix sleep
+///   so DDR5 RAM & Motherboard LEDs turn off reliably before power cuts, without wearing DIMM flash.
+/// - On `PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`: deduplicates rapid duplicate wake messages,
+///   waits ~1.2 s for Intel I801 SMBus & USB HID to wake up, and restores the exact active profile.
+pub struct SleepRgbController {
+    pawn: Option<Arc<PawnIo>>,
+    state: Mutex<SleepRgbSnapshot>,
+    last_resume_at: Mutex<Option<Instant>>,
+}
+
+impl SleepRgbController {
+    pub fn new(pawn: Option<Arc<PawnIo>>, initial: SleepRgbSnapshot) -> Self {
+        Self {
+            pawn,
+            state: Mutex::new(initial),
+            last_resume_at: Mutex::new(None),
+        }
+    }
+
+    pub fn update_snapshot(&self, snapshot: SleepRgbSnapshot) {
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = snapshot;
+        }
+    }
+
+    fn current_snapshot(&self) -> Option<SleepRgbSnapshot> {
+        self.state.lock().ok().map(|g| g.clone())
+    }
+
+    /// Synchronously turns off DDR5 RAM & Motherboard RGB right before sleep (volatile writes only, no flash wear).
+    pub fn on_suspend_sync(&self) -> bool {
+        let Some(snap) = self.current_snapshot() else {
+            return false;
+        };
+        if !snap.should_blackout_on_sleep() {
+            return false;
+        }
+
+        // Clear any prior wake debounce so the upcoming wake always triggers a fresh restore.
+        if let Ok(mut last) = self.last_resume_at.lock() {
+            *last = None;
+        }
+
+        let off = blackout_zone_config();
+        let mut did_any = false;
+
+        if let Some(pawn) = self.pawn.as_deref() {
+            if !snap.ram_modules.is_empty() {
+                if ene_ram::apply_ene_ram_sticks(pawn, &snap.ram_modules, &off, &[], true, false).is_ok() {
+                    did_any = true;
+                }
+            }
+        }
+        if snap.motherboard_detected {
+            if msi_hid::apply_ms7d99_lighting(&off, msi_hid::MsiHeaderTarget::AllHeaders, false).is_ok() {
+                did_any = true;
+            }
+        }
+        did_any
+    }
+
+    /// Returns `true` if this wake event should trigger a restore (deduplicates `PBT_APMRESUMEAUTOMATIC`
+    /// + `PBT_APMRESUMESUSPEND` firing within 3 seconds of each other).
+    fn claim_resume_window(&self, now: Instant) -> bool {
+        if let Ok(mut last) = self.last_resume_at.lock() {
+            if let Some(prev) = *last {
+                if now.duration_since(prev) < Duration::from_secs(3) {
+                    return false;
+                }
+            }
+            *last = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Restores the active profile's RGB lighting immediately (volatile writes only).
+    /// Returns `true` if every enabled target succeeded (used to decide whether to retry after S3 wake).
+    pub fn apply_active_now(&self) -> bool {
+        let Some(snap) = self.current_snapshot() else {
+            return true;
+        };
+        if !snap.can_write_hardware() {
+            return true;
+        }
+        let mut all_ok = true;
+        if snap.motherboard_detected {
+            if msi_hid::apply_ms7d99_lighting(
+                &snap.motherboard_rgb,
+                msi_hid::MsiHeaderTarget::AllHeaders,
+                false,
+            )
+            .is_err()
+            {
+                all_ok = false;
+            }
+        }
+        if let Some(pawn) = self.pawn.as_deref() {
+            if !snap.ram_modules.is_empty() {
+                if ene_ram::apply_ene_ram_sticks(
+                    pawn,
+                    &snap.ram_modules,
+                    &snap.ram_rgb,
+                    &snap.ram_sticks,
+                    snap.ram_sync_all,
+                    false,
+                )
+                .is_err()
+                {
+                    all_ok = false;
+                }
+            }
+        }
+        all_ok
+    }
+
+    /// Spawns a tiny one-shot background thread to restore RGB lighting ~1.2 s after Windows wakes
+    /// (with one automatic retry if Intel I801 SMBus / USB HID is still waking up).
+    pub fn on_resume_async(self: &Arc<Self>) {
+        let should_run = self
+            .current_snapshot()
+            .map(|s| s.should_blackout_on_sleep())
+            .unwrap_or(false);
+        if !should_run {
+            return;
+        }
+        if !self.claim_resume_window(Instant::now()) {
+            return;
+        }
+        let ctrl = Arc::clone(self);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1200));
+            if !ctrl.apply_active_now() {
+                // Bus still settling after S3 wake — retry once cleanly.
+                std::thread::sleep(Duration::from_millis(1400));
+                let _ = ctrl.apply_active_now();
+            }
+        });
+    }
+
+    /// Applies the saved RGB profile asynchronously on startup so the UI window opens with zero delay.
+    pub fn apply_startup_async(self: &Arc<Self>) {
+        let can_run = self
+            .current_snapshot()
+            .map(|s| s.can_write_hardware())
+            .unwrap_or(false);
+        if !can_run {
+            return;
+        }
+        let ctrl = Arc::clone(self);
+        std::thread::spawn(move || {
+            let _ = ctrl.apply_active_now();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blackout_config_turns_off_both_ene_and_msi_without_flash_write() {
+        let off = blackout_zone_config();
+        assert!(!off.enabled);
+        assert_eq!(off.effect, RgbEffect::Off);
+        assert_eq!(off.brightness, 0);
+        assert_eq!(off.color, [0, 0, 0]);
+        assert_eq!(ene_ram::effect_to_ene_mode(off.effect), 0);
+        let msi_zone = msi_hid::encode_zone_data(&off);
+        assert_eq!(msi_zone[0], 0); // MSI_MODE_DISABLE
+        assert_eq!(msi_zone[4] >> 2, 0); // brightness 0
+    }
+
+    #[test]
+    fn sleep_rgb_controller_respects_safety_guards_and_deduplicates_wake() {
+        let mut snap = SleepRgbSnapshot::default();
+        assert!(!snap.should_blackout_on_sleep());
+
+        snap.enable_rgb_control = true;
+        snap.turn_off_rgb_on_sleep = true;
+        assert!(snap.should_blackout_on_sleep());
+
+        snap.has_rgb_conflict = true;
+        assert!(!snap.should_blackout_on_sleep(), "must never write RGB when Mystic Light conflicts");
+
+        snap.has_rgb_conflict = false;
+        snap.turn_off_rgb_on_sleep = false;
+        assert!(!snap.should_blackout_on_sleep(), "must respect user disabling sleep blackout");
+
+        let ctrl = SleepRgbController::new(None, snap);
+        let t0 = Instant::now();
+        assert!(ctrl.claim_resume_window(t0), "first wake event claims restore");
+        assert!(
+            !ctrl.claim_resume_window(t0 + Duration::from_millis(250)),
+            "duplicate PBT_APMRESUMESUSPEND right after PBT_APMRESUMEAUTOMATIC must be ignored"
+        );
+        assert!(
+            ctrl.claim_resume_window(t0 + Duration::from_secs(4)),
+            "a later independent wake cycle must claim restore again"
+        );
     }
 }

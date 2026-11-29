@@ -9,6 +9,7 @@
 //! - Launching a second instance wakes the already-running tray instance instead of opening a duplicate.
 
 use crate::core::engine::CoolingMode;
+use crate::core::rgb::SleepRgbController;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,6 +19,7 @@ use std::thread::JoinHandle;
 pub enum TrayCommand {
     ShowWindow,
     SetCoolingMode(CoolingMode),
+    SystemResumed,
     QuitApp,
 }
 
@@ -141,11 +143,13 @@ struct TrayShared {
     tx: Mutex<Sender<TrayCommand>>,
     hidden_flag: Arc<AtomicBool>,
     allow_exit_flag: Arc<AtomicBool>,
+    sleep_rgb: Arc<SleepRgbController>,
     tooltip_slot: Mutex<String>,
     current_mode: AtomicU8,
     taskbar_created_msg: std::sync::atomic::AtomicU32,
     hicon_raw: AtomicIsize,
     tray_hwnd_raw: AtomicIsize,
+    power_notify_raw: AtomicIsize,
 }
 
 #[cfg(windows)]
@@ -175,6 +179,7 @@ impl SystemTray {
         initial_mode: CoolingMode,
         initially_hidden: bool,
         allow_exit_flag: Arc<AtomicBool>,
+        sleep_rgb: Arc<SleepRgbController>,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<TrayCommand>();
         let hidden_flag = Arc::new(AtomicBool::new(initially_hidden));
@@ -185,11 +190,13 @@ impl SystemTray {
             tx: Mutex::new(tx),
             hidden_flag: Arc::clone(&hidden_flag),
             allow_exit_flag: Arc::clone(&allow_exit_flag),
+            sleep_rgb,
             tooltip_slot: Mutex::new(format!("Total Control · {}", initial_mode.label())),
             current_mode: AtomicU8::new(mode_to_u8(initial_mode)),
             taskbar_created_msg: std::sync::atomic::AtomicU32::new(0),
             hicon_raw: AtomicIsize::new(0),
             tray_hwnd_raw: AtomicIsize::new(0),
+            power_notify_raw: AtomicIsize::new(0),
         });
 
         #[cfg(windows)]
@@ -201,7 +208,7 @@ impl SystemTray {
         };
         #[cfg(not(windows))]
         let thread = {
-            let _ = (egui_ctx, tx);
+            let _ = (egui_ctx, tx, sleep_rgb);
             None
         };
 
@@ -518,7 +525,7 @@ fn dispatch_tray_command(
                 .send_viewport_cmd(egui::ViewportCommand::Focus);
             shared.egui_ctx.request_repaint();
         }
-        TrayCommand::SetCoolingMode(_) => {
+        TrayCommand::SetCoolingMode(_) | TrayCommand::SystemResumed => {
             shared.egui_ctx.request_repaint();
         }
         TrayCommand::QuitApp => {
@@ -551,10 +558,12 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: windows_sys::Win32::Foundation::WPARAM,
     lparam: windows_sys::Win32::Foundation::LPARAM,
 ) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::System::Power::UnregisterSuspendResumeNotification;
     use windows_sys::Win32::UI::Shell::{NIM_ADD, NIM_MODIFY};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, DestroyWindow, KillTimer, PostQuitMessage, WM_CLOSE, WM_DESTROY,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
+        DefWindowProcW, DestroyWindow, KillTimer, PostQuitMessage, PBT_APMRESUMEAUTOMATIC,
+        PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
     };
 
     // Clone the Arc and IMMEDIATELY drop the outer lock — NEVER hold a Mutex across Win32 calls!
@@ -608,6 +617,20 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 return 0;
             }
+            WM_POWERBROADCAST => {
+                let event = wparam as u32;
+                if event == PBT_APMSUSPEND {
+                    // Runs synchronously (~30-60 ms) BEFORE Windows cuts power to S3/S0ix
+                    // so DDR5 RAM & Motherboard LEDs turn off reliably.
+                    let _ = shared.sleep_rgb.on_suspend_sync();
+                    return 1;
+                }
+                if event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND {
+                    shared.sleep_rgb.on_resume_async();
+                    dispatch_tray_command(&shared, hwnd, TrayCommand::SystemResumed);
+                    return 1;
+                }
+            }
             _ => {}
         }
     }
@@ -615,6 +638,12 @@ unsafe extern "system" fn tray_wnd_proc(
     match msg {
         WM_CLOSE => {
             unsafe {
+                if let Some(shared) = get_shared() {
+                    let pn = shared.power_notify_raw.swap(0, Ordering::SeqCst);
+                    if pn != 0 {
+                        UnregisterSuspendResumeNotification(pn);
+                    }
+                }
                 KillTimer(hwnd, TIMER_HIDDEN_HEARTBEAT);
                 remove_tray_icon(hwnd);
                 DestroyWindow(hwnd);
@@ -700,6 +729,15 @@ fn run_win32_tray_loop(shared: Arc<TrayShared>) {
             .unwrap_or_else(|_| "Total Control".into());
         add_or_modify_tray_icon(hwnd, NIM_ADD, hicon, &initial_tip);
         SetTimer(hwnd, TIMER_HIDDEN_HEARTBEAT, 1000, None);
+
+        // Register for both S3 Standby and Modern Standby (S0ix) suspend/resume broadcasts
+        let pn = windows_sys::Win32::System::Power::RegisterSuspendResumeNotification(
+            hwnd as windows_sys::Win32::Foundation::HANDLE,
+            windows_sys::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_WINDOW_HANDLE,
+        );
+        if pn != 0 {
+            shared.power_notify_raw.store(pn, Ordering::SeqCst);
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
