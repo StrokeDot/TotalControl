@@ -126,11 +126,12 @@ pub fn render_cooling_page(app: &mut TotalControlApp, ui: &mut Ui) {
                                 dirty = true;
                             }
                         } else {
+                            let live_pct = f.current_percent.clamp(0.0, 100.0);
                             ui.label(
-                                RichText::new(format!("Auto target {:.0}%", f.target_percent))
+                                RichText::new(format!("Live {live_pct:.0}% (Target {:.0}%)", f.target_percent))
                                     .color(accent),
                             );
-                            paint_fan_duty_bar(ui, f.target_percent / 100.0, 6.5, accent, NEON_PURPLE);
+                            paint_fan_duty_bar(ui, live_pct / 100.0, 6.5, accent, NEON_PURPLE);
                         }
                     });
                     ui.add_space(5.0);

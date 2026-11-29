@@ -96,14 +96,21 @@ pub fn paint_logo_image(painter: &Painter, rect: Rect, tex: &TextureHandle, with
     );
 }
 
-/// Computes smooth visual angular velocity (radians/sec) from real RPM for silky 60 FPS fan spinning
-/// without temporal wagon-wheel strobing.
+/// Computes smooth visual angular velocity (radians/sec) directly proportional to real RPM
+/// so calm ~1,100 RPM fans visibly spin much slower than hard-working ~2,400 RPM fans at 60 FPS,
+/// and 0 RPM fans come to a complete stop.
 pub fn fan_angular_velocity_rad_s(rpm: u32) -> f32 {
     if rpm == 0 {
         0.0
     } else {
-        // Maps ~600..3000 RPM smoothly into ~2.8..9.2 rad/s so faster fans visibly spin faster at 60 FPS!
-        (1.6 + (rpm as f32 / 340.0)).clamp(2.2, 9.6)
+        // Clear, readable speed contrast across real PC fan speeds:
+        //  600 RPM -> ~1.0 rad/s (slow breeze)
+        // 1100 RPM -> ~2.1 rad/s (calm)
+        // 1600 RPM -> ~3.4 rad/s (medium)
+        // 2400 RPM -> ~5.7 rad/s (brisk / high effort)
+        // 3000 RPM -> ~7.5 rad/s (max effort)
+        let k = (rpm as f32) / 1000.0;
+        (k.powf(1.25) * 1.9).clamp(0.65, 8.0)
     }
 }
 
@@ -1149,7 +1156,10 @@ mod tests {
         assert!(image::load_from_memory(RAM_OUTLINE_PNG_BYTES).is_ok());
 
         assert_eq!(fan_angular_velocity_rad_s(0), 0.0);
-        assert!(fan_angular_velocity_rad_s(2400) > fan_angular_velocity_rad_s(1100));
+        assert!(
+            fan_angular_velocity_rad_s(2400) > fan_angular_velocity_rad_s(1100) * 2.0,
+            "2400 RPM fan must spin noticeably (>2x) faster than 1100 RPM fan"
+        );
         assert_eq!(format_rpm(2404), "2,404 RPM");
         assert_eq!(format_rpm(850), "850 RPM");
     }

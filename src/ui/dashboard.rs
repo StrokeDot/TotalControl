@@ -298,10 +298,12 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
         ui.add_space(5.0);
 
         let fan_count = app.snapshot.fans.len();
+        let live_control_active =
+            app.config.enable_fan_control && !app.snapshot.conflicts.fancontrol_running;
         ui.horizontal(|ui| {
-            let (state_text, state_col) = if app.snapshot.emergency_cooling {
+            let (state_text, state_col) = if live_control_active && app.snapshot.emergency_cooling {
                 ("Thermal Boost 100%", theme::NEON_RED)
-            } else if app.config.enable_fan_control && !app.snapshot.conflicts.fancontrol_running {
+            } else if live_control_active {
                 ("Auto In Control", NEON_GREEN)
             } else {
                 ("Monitor Only (Safe)", NEON_CYAN)
@@ -330,7 +332,7 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
         if app.snapshot.conflicts.fancontrol_running {
             ui.add_space(4.0);
             ui.label(
-                RichText::new("FanControl.Service active — showing live targets safely without conflicting.")
+                RichText::new("FanControl.Service active — reading real live fan RPM & PWM speed safely.")
                     .size(10.5)
                     .color(NEON_AMBER),
             );
@@ -346,6 +348,7 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
             );
         } else {
             // Perfectly aligned 2-column rows of LARGE 60 FPS GPU-rotated studio mockup fans!
+            // Always displays each fan's REAL live hardware PWM % (`current_percent`) and RPM!
             let fans = app.snapshot.fans.clone();
             for row in fans.chunks(2) {
                 ui.columns(2, |cols| {
@@ -353,6 +356,8 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
                         let accent = if fan.is_gpu { NEON_BLUE } else { NEON_CYAN };
                         let border_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 75);
                         let angle = app.fan_angle(&fan.id);
+                        // Real hardware PWM duty % (moves live with actual fan effort, never frozen at unapplied target!)
+                        let live_pct = fan.current_percent.clamp(0.0, 100.0);
 
                         egui::Frame::NONE
                             .fill(Color32::from_rgb(16, 20, 40))
@@ -362,12 +367,12 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
                             .show(&mut cols[col_idx], |ui| {
                                 ui.set_min_height(74.0);
                                 ui.horizontal(|ui| {
-                                    // Studio-grade 60 FPS mockup fan (emerald-cyan-blue-purple halo + 7 swept blades!)
+                                    // Studio-grade 60 FPS mockup fan rotating proportionally to real RPM
                                     let (wheel_rect, _) =
                                         ui.allocate_exact_size(vec2(62.0, 62.0), egui::Sense::hover());
                                     paint_studio_fan(ui.painter(), wheel_rect, &app.textures, angle);
 
-                                    ui.add_space(4.0);
+                                    ui.add_space(5.0);
                                     ui.vertical(|ui| {
                                         ui.add_space(3.0);
                                         ui.label(
@@ -379,15 +384,16 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 RichText::new(format_rpm(fan.rpm))
-                                                    .size(11.0)
+                                                    .size(10.8)
                                                     .color(TEXT_SECONDARY),
                                             );
+                                            ui.add_space(4.0);
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
                                                     ui.label(
-                                                        RichText::new(format!("{:.0}%", fan.target_percent))
-                                                            .size(12.0)
+                                                        RichText::new(format!("{live_pct:.0}%"))
+                                                            .size(11.5)
                                                             .strong()
                                                             .color(accent),
                                                     );
@@ -397,7 +403,7 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
                                         ui.add_space(4.0);
                                         paint_fan_duty_bar(
                                             ui,
-                                            fan.target_percent / 100.0,
+                                            live_pct / 100.0,
                                             5.5,
                                             accent,
                                             NEON_PURPLE,
@@ -415,7 +421,7 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
                 let cpu_t = app
                     .snapshot
                     .cpu_temp_c
-                    .map(|t| format!("CPU {t:.0}°C"))
+                    .map(|t| format!("CPU {t:.0}°C ({})", app.snapshot.cpu_temp_source))
                     .unwrap_or_else(|| "CPU --".into());
                 let gpu_t = app
                     .snapshot
@@ -423,8 +429,8 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
                     .map(|t| format!("GPU {t:.0}°C"))
                     .unwrap_or_else(|| "GPU --".into());
                 ui.label(
-                    RichText::new(format!("60 FPS live fan sync · Auto targets follow {cpu_t} · {gpu_t}"))
-                        .size(10.5)
+                    RichText::new(format!("Live hardware speed · {cpu_t} · {gpu_t}"))
+                        .size(10.0)
                         .color(TEXT_MUTED),
                 );
             });
