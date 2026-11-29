@@ -251,7 +251,7 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
                 paint_gradient_bar(ui, s.ram_usage_pct / 100.0, 5.5, NEON_PURPLE, NEON_PINK);
             });
 
-            // 5. MB & BIOS
+            // 5. MB & BIOS (extra left padding so the column hairline divider never touches icon/text)
             let updates_n = app.driver_report.updates_available_count();
             let bios_latest = app
                 .driver_report
@@ -262,57 +262,60 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
             let fw_blocked = app.driver_report.firewall_blocked;
             let checking_now = app.checking_drivers;
 
-            cols[4].vertical(|ui| {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), egui::Sense::hover());
-                    paint_icon(
-                        ui.painter(),
-                        r,
-                        IconKind::Shield,
-                        if updates_n > 0 { NEON_AMBER } else { NEON_PINK },
-                    );
-                    ui.label(RichText::new("MB & BIOS").size(11.5).color(TEXT_SECONDARY).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn_lbl = if updates_n > 0 { "Updates" } else { "Check" };
-                        if ui.small_button(btn_lbl).clicked() {
-                            check_drivers = true;
-                        }
+            cols[4].horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), egui::Sense::hover());
+                        paint_icon(
+                            ui.painter(),
+                            r,
+                            IconKind::Shield,
+                            if updates_n > 0 { NEON_AMBER } else { NEON_PINK },
+                        );
+                        ui.label(RichText::new("MB & BIOS").size(11.5).color(TEXT_SECONDARY).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let btn_lbl = if updates_n > 0 { "Updates" } else { "Check" };
+                            if ui.small_button(btn_lbl).clicked() {
+                                check_drivers = true;
+                            }
+                        });
                     });
+                    let bios_headline = if let Some(ref latest) = bios_latest {
+                        format!("BIOS {} -> {latest}", s.identity.bios_version)
+                    } else {
+                        format!("BIOS {}", s.identity.bios_version)
+                    };
+                    ui.label(
+                        RichText::new(bios_headline)
+                            .size(16.0)
+                            .strong()
+                            .color(if bios_latest.is_some() { NEON_AMBER } else { TEXT_PRIMARY }),
+                    );
+                    let (sub_txt, sub_col) = if checking_now {
+                        ("Checking MSI, NVIDIA & MS...".to_string(), NEON_CYAN)
+                    } else if fw_blocked {
+                        ("Allow in firewall to check".to_string(), NEON_AMBER)
+                    } else if updates_n > 0 {
+                        (
+                            format!("{updates_n} update{} available · Click to view", if updates_n == 1 { "" } else { "s" }),
+                            NEON_AMBER,
+                        )
+                    } else if checked_online {
+                        (format!("All up to date · {ram_kit}"), NEON_GREEN)
+                    } else {
+                        (format!("PRO B760M-A · {ram_kit}"), NEON_CYAN)
+                    };
+                    ui.label(RichText::new(sub_txt).size(10.0).color(sub_col));
                 });
-                let bios_headline = if let Some(ref latest) = bios_latest {
-                    format!("BIOS {} -> {latest}", s.identity.bios_version)
-                } else {
-                    format!("BIOS {}", s.identity.bios_version)
-                };
-                ui.label(
-                    RichText::new(bios_headline)
-                        .size(16.5)
-                        .strong()
-                        .color(if bios_latest.is_some() { NEON_AMBER } else { TEXT_PRIMARY }),
-                );
-                let (sub_txt, sub_col) = if checking_now {
-                    ("Checking MSI, NVIDIA & MS...".to_string(), NEON_CYAN)
-                } else if fw_blocked {
-                    ("Allow in firewall to check".to_string(), NEON_AMBER)
-                } else if updates_n > 0 {
-                    (
-                        format!("{updates_n} update{} available · Click to view", if updates_n == 1 { "" } else { "s" }),
-                        NEON_AMBER,
-                    )
-                } else if checked_online {
-                    (format!("All up to date · {ram_kit}"), NEON_GREEN)
-                } else {
-                    (format!("PRO B760M-A · {ram_kit}"), NEON_CYAN)
-                };
-                ui.label(RichText::new(sub_txt).size(10.0).color(sub_col));
             });
         });
     });
 
-    // Subtle vertical hairline dividers between columns (matching mockup)
+    // Subtle vertical hairline dividers centered neatly in the gaps between columns
     let r = frame_resp.response.rect;
     for i in 1..5 {
-        let x = r.left() + r.width() * (i as f32 / 5.0);
+        let x = r.left() + 8.0 + (r.width() - 16.0) * (i as f32 / 5.0) - 4.0;
         ui.painter().line_segment(
             [pos2(x, r.top() + 12.0), pos2(x, r.bottom() - 12.0)],
             Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(72, 86, 138, 85)),
@@ -433,14 +436,14 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     // Studio-grade 60 FPS mockup fan rotating proportionally to real RPM
                                     let (wheel_rect, _) =
-                                        ui.allocate_exact_size(vec2(56.0, 56.0), egui::Sense::hover());
+                                        ui.allocate_exact_size(vec2(50.0, 50.0), egui::Sense::hover());
                                     paint_studio_fan(ui.painter(), wheel_rect, &app.textures, angle);
 
                                     ui.vertical(|ui| {
-                                        ui.add_space(2.0);
+                                        ui.add_space(1.0);
                                         ui.label(
                                             RichText::new(&fan.label)
-                                                .size(12.5)
+                                                .size(12.0)
                                                 .strong()
                                                 .color(TEXT_PRIMARY),
                                         );
@@ -448,15 +451,16 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
                                             ui.spacing_mut().item_spacing.x = 4.0;
                                             ui.label(
                                                 RichText::new(format_rpm(fan.rpm))
-                                                    .size(10.5)
+                                                    .size(10.0)
                                                     .color(TEXT_SECONDARY),
                                             );
+                                            ui.add_space(4.0);
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
                                                     ui.label(
                                                         RichText::new(format!("{live_pct:.0}%"))
-                                                            .size(11.5)
+                                                            .size(11.0)
                                                             .strong()
                                                             .color(accent),
                                                     );

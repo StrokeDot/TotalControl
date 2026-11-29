@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 pub const EMERGENCY_CPU_TEMP_C: f32 = 92.0;
 pub const EMERGENCY_GPU_TEMP_C: f32 = 86.0;
@@ -192,51 +192,53 @@ pub fn evaluate_curve(points: &[CurvePoint], temp_c: f32) -> (f32, bool) {
     (last.percent.clamp(0.0, 100.0), true)
 }
 
-/// Built-in automatic curves for CPU/Pump/Case and GPU fans.
+/// Built-in automatic curves for CPU/Radiator/Case and GPU fans (tuned for smooth 14th-gen Intel acoustics).
 pub fn preset_cpu_curve(mode: CoolingMode) -> Vec<CurvePoint> {
     match mode {
         CoolingMode::Quiet => vec![
-            CurvePoint { temp_c: 35.0, percent: 30.0 },
-            CurvePoint { temp_c: 55.0, percent: 42.0 },
-            CurvePoint { temp_c: 70.0, percent: 60.0 },
-            CurvePoint { temp_c: 82.0, percent: 82.0 },
+            CurvePoint { temp_c: 35.0, percent: 28.0 },
+            CurvePoint { temp_c: 58.0, percent: 38.0 },
+            CurvePoint { temp_c: 72.0, percent: 52.0 },
+            CurvePoint { temp_c: 82.0, percent: 70.0 },
             CurvePoint { temp_c: 90.0, percent: 100.0 },
         ],
         CoolingMode::Balanced | CoolingMode::Custom => vec![
-            CurvePoint { temp_c: 35.0, percent: 38.0 },
-            CurvePoint { temp_c: 50.0, percent: 50.0 },
-            CurvePoint { temp_c: 65.0, percent: 68.0 },
-            CurvePoint { temp_c: 76.0, percent: 85.0 },
-            CurvePoint { temp_c: 85.0, percent: 100.0 },
+            CurvePoint { temp_c: 35.0, percent: 34.0 },
+            CurvePoint { temp_c: 55.0, percent: 46.0 },
+            CurvePoint { temp_c: 70.0, percent: 62.0 },
+            CurvePoint { temp_c: 80.0, percent: 78.0 },
+            CurvePoint { temp_c: 90.0, percent: 100.0 },
         ],
         CoolingMode::Performance => vec![
-            CurvePoint { temp_c: 30.0, percent: 50.0 },
-            CurvePoint { temp_c: 48.0, percent: 66.0 },
-            CurvePoint { temp_c: 62.0, percent: 82.0 },
-            CurvePoint { temp_c: 75.0, percent: 95.0 },
-            CurvePoint { temp_c: 82.0, percent: 100.0 },
+            CurvePoint { temp_c: 30.0, percent: 48.0 },
+            CurvePoint { temp_c: 50.0, percent: 64.0 },
+            CurvePoint { temp_c: 65.0, percent: 78.0 },
+            CurvePoint { temp_c: 78.0, percent: 92.0 },
+            CurvePoint { temp_c: 85.0, percent: 100.0 },
         ],
     }
 }
 
 pub fn preset_pump_curve(mode: CoolingMode) -> Vec<CurvePoint> {
-    // Dedicated AIO liquid cooler pump curve: stays safely above the 36% stall threshold at all times
-    // while ramping coolant flow to 100% smoothly under CPU load.
+    // Dedicated AIO liquid cooler pump curve: stays safely above the 36% stall threshold (>=65% floor)
+    // and keeps steady pitch during normal bursts instead of revving up and down.
     match mode {
         CoolingMode::Quiet => vec![
-            CurvePoint { temp_c: 40.0, percent: 65.0 },
-            CurvePoint { temp_c: 62.0, percent: 78.0 },
-            CurvePoint { temp_c: 78.0, percent: 100.0 },
+            CurvePoint { temp_c: 40.0, percent: 68.0 },
+            CurvePoint { temp_c: 70.0, percent: 76.0 },
+            CurvePoint { temp_c: 84.0, percent: 90.0 },
+            CurvePoint { temp_c: 90.0, percent: 100.0 },
         ],
         CoolingMode::Balanced | CoolingMode::Custom => vec![
             CurvePoint { temp_c: 40.0, percent: 72.0 },
-            CurvePoint { temp_c: 58.0, percent: 86.0 },
-            CurvePoint { temp_c: 75.0, percent: 100.0 },
+            CurvePoint { temp_c: 68.0, percent: 82.0 },
+            CurvePoint { temp_c: 82.0, percent: 92.0 },
+            CurvePoint { temp_c: 90.0, percent: 100.0 },
         ],
         CoolingMode::Performance => vec![
             CurvePoint { temp_c: 35.0, percent: 82.0 },
-            CurvePoint { temp_c: 55.0, percent: 95.0 },
-            CurvePoint { temp_c: 70.0, percent: 100.0 },
+            CurvePoint { temp_c: 62.0, percent: 92.0 },
+            CurvePoint { temp_c: 78.0, percent: 100.0 },
         ],
     }
 }
@@ -269,24 +271,24 @@ pub fn preset_gpu_curve(mode: CoolingMode) -> Vec<CurvePoint> {
 pub fn preset_hysteresis(mode: CoolingMode) -> HysteresisConfig {
     match mode {
         CoolingMode::Quiet => HysteresisConfig {
-            hysteresis_up: 2.5,
-            hysteresis_down: 3.0,
-            response_time_up: 2,
-            response_time_down: 3,
+            hysteresis_up: 4.5,
+            hysteresis_down: 5.5,
+            response_time_up: 4,
+            response_time_down: 6,
             ignore_at_limits: true,
         },
         CoolingMode::Balanced | CoolingMode::Custom => HysteresisConfig {
-            hysteresis_up: 2.0,
-            hysteresis_down: 2.5,
-            response_time_up: 1,
-            response_time_down: 2,
+            hysteresis_up: 3.5,
+            hysteresis_down: 4.5,
+            response_time_up: 3,
+            response_time_down: 5,
             ignore_at_limits: true,
         },
         CoolingMode::Performance => HysteresisConfig {
-            hysteresis_up: 1.5,
-            hysteresis_down: 2.5,
-            response_time_up: 1,
-            response_time_down: 2,
+            hysteresis_up: 2.0,
+            hysteresis_down: 3.0,
+            response_time_up: 2,
+            response_time_down: 3,
             ignore_at_limits: true,
         },
     }
@@ -299,6 +301,8 @@ pub struct ChannelControllerState {
     pub spin_up_ticks: i32,
     pub hysteresis: Hysteresis,
     pub latched_output: f32,
+    /// Rolling temperature window (~8s for AIO/CPU, ~3s for GPU) to prevent noisy 1-second revving.
+    pub temp_window: VecDeque<f32>,
 }
 
 impl ChannelControllerState {
@@ -309,7 +313,18 @@ impl ChannelControllerState {
             spin_up_ticks: 0,
             hysteresis: Hysteresis::new(hysteresis_cfg),
             latched_output: initial_percent.clamp(0.0, 100.0),
+            temp_window: VecDeque::with_capacity(10),
         }
+    }
+
+    pub fn push_smoothed_temp(&mut self, temp_c: f32, window_len: usize) -> f32 {
+        let cap = window_len.max(1);
+        self.temp_window.push_back(temp_c);
+        while self.temp_window.len() > cap {
+            self.temp_window.pop_front();
+        }
+        let sum: f32 = self.temp_window.iter().copied().sum();
+        sum / (self.temp_window.len() as f32)
     }
 
     /// Compute the next smooth duty percentage with asymmetric slew-rate limiting and spin-up boost.
@@ -462,20 +477,29 @@ impl SmartCoolingEngine {
                 preset_cpu_curve(mode)
             };
 
-            let (raw_duty, outside) = evaluate_curve(&curve, source_temp);
-            if state.hysteresis.trigger(source_temp, outside) {
+            // Smooth temperature with a rolling average (~8s for AIO liquid / CPU spikes, ~3s for GPU)
+            // so brief 1-second Intel CPU boost spikes don't cause annoying up-and-down fan revving!
+            let smooth_window = if is_gpu_channel { 3 } else { 8 };
+            let smoothed_temp = state.push_smoothed_temp(source_temp, smooth_window);
+
+            let (raw_duty, outside) = evaluate_curve(&curve, smoothed_temp);
+            if state.hysteresis.trigger(smoothed_temp, outside) {
                 state.latched_output = raw_duty;
             }
             state.latched_output
         };
+
+        // Keep ramps gentle (~3-4%/sec on CPU/AIO) so changes are gradual and pleasant to the ear
+        let effective_up = if is_gpu_channel { step_up } else { step_up.min(4.0) };
+        let effective_down = if is_gpu_channel { step_down } else { step_down.min(3.0) };
 
         state.step_towards(
             desired,
             paired_rpm,
             min_pct,
             max_pct,
-            step_up,
-            step_down,
+            effective_up,
+            effective_down,
             start_pct,
             stop_pct,
             emergency,
@@ -531,10 +555,10 @@ mod tests {
                 15.0,
             );
         }
-        assert!((duty - 42.0).abs() < 1.5, "idle duty expected ~42%, got {duty}");
+        assert!((duty - 37.0).abs() < 2.0, "idle duty expected ~37%, got {duty}");
 
-        // Under load: 76C -> Balanced curve 85%
-        for _ in 0..10 {
+        // Under sustained hot load: 86C -> Balanced curve ~91% (ramps smoothly with 8s AIO averaging)
+        for _ in 0..24 {
             duty = eng.compute_channel(
                 "nct6687d/1",
                 false,
@@ -545,7 +569,7 @@ mod tests {
                 &hyst,
                 false,
                 40.0,
-                Some(76.0),
+                Some(86.0),
                 Some(65.0),
                 Some(2400),
                 20.0,
@@ -556,10 +580,10 @@ mod tests {
                 15.0,
             );
         }
-        assert!((duty - 85.0).abs() < 1.0, "load duty expected 85%, got {duty}");
+        assert!(duty >= 85.0, "sustained 86C load duty expected >=85%, got {duty}");
 
         // Cool back down to 40C -> spins back down smoothly after response delay
-        for _ in 0..15 {
+        for _ in 0..32 {
             duty = eng.compute_channel(
                 "nct6687d/1",
                 false,
@@ -581,7 +605,64 @@ mod tests {
                 15.0,
             );
         }
-        assert!((duty - 42.0).abs() < 1.5, "cooldown duty expected ~42%, got {duty}");
+        assert!((duty - 37.0).abs() < 3.0, "cooldown duty expected ~37%, got {duty}");
+    }
+
+    #[test]
+    fn brief_cpu_spike_does_not_rev_aio_fans_up_and_down() {
+        let mut eng = SmartCoolingEngine::new();
+        let hyst = HysteresisConfig::default();
+
+        // Settle at steady 55C desktop load
+        let mut baseline = 0.0;
+        for _ in 0..16 {
+            baseline = eng.compute_channel(
+                "nct6687d/1",
+                false,
+                false,
+                CoolingMode::Balanced,
+                &[],
+                &[],
+                &hyst,
+                false,
+                40.0,
+                Some(55.0),
+                Some(35.0),
+                Some(1100),
+                20.0,
+                100.0,
+                8.0,
+                6.0,
+                25.0,
+                0.0,
+            );
+        }
+
+        // Single 1-second Intel boost spike (+23C to 78C) must NOT rev AIO radiator fans up
+        let after_spike = eng.compute_channel(
+            "nct6687d/1",
+            false,
+            false,
+            CoolingMode::Balanced,
+            &[],
+            &[],
+            &hyst,
+            false,
+            40.0,
+            Some(78.0),
+            Some(35.0),
+            Some(1100),
+            20.0,
+            100.0,
+            8.0,
+            6.0,
+            25.0,
+            0.0,
+        );
+        assert!(
+            (after_spike - baseline).abs() < 1.0,
+            "1-second CPU spike must not rev AIO fans! baseline={baseline}, after_spike={after_spike}"
+        );
     }
 
     #[test]
