@@ -27,7 +27,10 @@ fn main() -> ExitCode {
                     "  PC: {} | Board: {} (BIOS {})",
                     snap.identity.computer_name, snap.identity.motherboard_model, snap.identity.bios_version
                 );
-                println!("  CPU: {} ({:.1}% | temp: {:?})", snap.identity.cpu_name, snap.cpu_usage_pct, snap.cpu_temp_c);
+                println!(
+                    "  CPU: {} ({:.1}% | temp: {:?} via {})",
+                    snap.identity.cpu_name, snap.cpu_usage_pct, snap.cpu_temp_c, snap.cpu_temp_source
+                );
                 println!(
                     "  GPU: {:?} ({:?}% | temp: {:?}°C | power: {:?}W)",
                     snap.gpu_name, snap.gpu_usage_pct, snap.gpu_temp_c, snap.gpu_power_w
@@ -65,8 +68,8 @@ fn main() -> ExitCode {
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("Total Control")
-        .with_inner_size([1280.0, 780.0])
-        .with_min_inner_size([1024.0, 680.0])
+        .with_inner_size([1320.0, 840.0])
+        .with_min_inner_size([1080.0, 700.0])
         .with_icon(ui::logo::build_window_icon());
 
     let options = eframe::NativeOptions {

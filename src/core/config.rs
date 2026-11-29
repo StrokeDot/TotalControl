@@ -65,6 +65,27 @@ impl Default for CustomCurveConfig {
     }
 }
 
+fn default_ram_sticks() -> Vec<ZoneLightingConfig> {
+    vec![
+        ZoneLightingConfig {
+            enabled: true,
+            effect: RgbEffect::SpectrumCycle,
+            speed: 60,
+            brightness: 90,
+            color: [34, 211, 238], // Stick 1: Cyan
+            color2: [168, 85, 247],
+        },
+        ZoneLightingConfig {
+            enabled: true,
+            effect: RgbEffect::SpectrumCycle,
+            speed: 60,
+            brightness: 90,
+            color: [168, 85, 247], // Stick 2: Purple
+            color2: [236, 72, 153],
+        },
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Profile {
     pub name: String,
@@ -72,9 +93,24 @@ pub struct Profile {
     pub custom_curve: CustomCurveConfig,
     pub motherboard_rgb: ZoneLightingConfig,
     pub ram_rgb: ZoneLightingConfig,
+    #[serde(default)]
+    pub ram_sync_all: bool,
+    #[serde(default = "default_ram_sticks")]
+    pub ram_sticks: Vec<ZoneLightingConfig>,
 }
 
 impl Profile {
+    pub fn ensure_ram_sticks(&mut self, count: usize) {
+        let target = count.max(2);
+        while self.ram_sticks.len() < target {
+            let mut copy = self.ram_rgb.clone();
+            if self.ram_sticks.len() % 2 == 1 {
+                copy.color = [168, 85, 247];
+            }
+            self.ram_sticks.push(copy);
+        }
+    }
+
     pub fn rgb_performance() -> Self {
         Self {
             name: "RGB Performance".to_string(),
@@ -96,10 +132,20 @@ impl Profile {
                 color: [168, 85, 247],
                 color2: [236, 72, 153],
             },
+            ram_sync_all: false,
+            ram_sticks: default_ram_sticks(),
         }
     }
 
     pub fn quiet_night() -> Self {
+        let stick = ZoneLightingConfig {
+            enabled: true,
+            effect: RgbEffect::Static,
+            speed: 30,
+            brightness: 40,
+            color: [99, 102, 241],
+            color2: [59, 130, 246],
+        };
         Self {
             name: "Quiet".to_string(),
             cooling_mode: CoolingMode::Quiet,
@@ -112,18 +158,29 @@ impl Profile {
                 color: [59, 130, 246],
                 color2: [34, 211, 238],
             },
-            ram_rgb: ZoneLightingConfig {
-                enabled: true,
-                effect: RgbEffect::Static,
-                speed: 30,
-                brightness: 40,
-                color: [99, 102, 241],
-                color2: [59, 130, 246],
-            },
+            ram_rgb: stick.clone(),
+            ram_sync_all: true,
+            ram_sticks: vec![stick.clone(), stick],
         }
     }
 
     pub fn gaming_boost() -> Self {
+        let s1 = ZoneLightingConfig {
+            enabled: true,
+            effect: RgbEffect::RainbowWave,
+            speed: 80,
+            brightness: 100,
+            color: [34, 211, 238],
+            color2: [59, 130, 246],
+        };
+        let s2 = ZoneLightingConfig {
+            enabled: true,
+            effect: RgbEffect::RainbowWave,
+            speed: 80,
+            brightness: 100,
+            color: [236, 72, 153],
+            color2: [168, 85, 247],
+        };
         Self {
             name: "Gaming Boost".to_string(),
             cooling_mode: CoolingMode::Performance,
@@ -136,14 +193,9 @@ impl Profile {
                 color: [236, 72, 153],
                 color2: [34, 211, 238],
             },
-            ram_rgb: ZoneLightingConfig {
-                enabled: true,
-                effect: RgbEffect::RainbowWave,
-                speed: 80,
-                brightness: 100,
-                color: [236, 72, 153],
-                color2: [168, 85, 247],
-            },
+            ram_rgb: s2.clone(),
+            ram_sync_all: false,
+            ram_sticks: vec![s1, s2],
         }
     }
 }
@@ -242,6 +294,9 @@ impl AppConfig {
         if cfg.profiles.is_empty() {
             cfg.profiles.push(Profile::rgb_performance());
         }
+        for p in &mut cfg.profiles {
+            p.ensure_ram_sticks(2);
+        }
         if !cfg.profiles.iter().any(|p| p.name == cfg.active_profile) {
             cfg.active_profile = cfg.profiles[0].name.clone();
         }
@@ -285,6 +340,22 @@ mod tests {
         cfg.save_to(&path).expect("save config");
         let loaded = AppConfig::load_from(&path);
         assert_eq!(cfg, loaded);
+        assert_eq!(loaded.active_profile().ram_sticks.len(), 2);
+        assert_ne!(
+            loaded.active_profile().ram_sticks[0].color,
+            loaded.active_profile().ram_sticks[1].color
+        );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_stick_ram_config_independent_colors() {
+        let mut p = Profile::rgb_performance();
+        p.ram_sync_all = false;
+        p.ensure_ram_sticks(2);
+        p.ram_sticks[0].color = [0, 255, 255];
+        p.ram_sticks[1].color = [255, 0, 128];
+        assert_eq!(p.ram_sticks[0].color, [0, 255, 255]);
+        assert_eq!(p.ram_sticks[1].color, [255, 0, 128]);
     }
 }

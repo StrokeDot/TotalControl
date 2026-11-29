@@ -11,6 +11,7 @@ pub const LPC_IO_BLOB: &[u8] = include_bytes!("../../../assets/pawnio/LpcIO.bin"
 pub const SMBUS_I801_BLOB: &[u8] = include_bytes!("../../../assets/pawnio/SmbusI801.bin");
 
 // Intel thermal MSR addresses (allowed by IntelMSR.p)
+const MSR_IA32_THERM_STATUS: u64 = 0x0000_019C;
 const MSR_IA32_TEMPERATURE_TARGET: u64 = 0x0000_01A2;
 const MSR_IA32_PACKAGE_THERM_STATUS: u64 = 0x0000_01B1;
 
@@ -151,8 +152,10 @@ impl PawnIo {
         Ok(out[0])
     }
 
-    /// Reads Intel CPU Package temperature (°C) using `IA32_TEMPERATURE_TARGET` and `IA32_PACKAGE_THERM_STATUS`.
-    pub fn read_intel_package_temp_c(&self) -> Result<f32, String> {
+    /// Reads Intel CPU temperature (°C) using `IA32_TEMPERATURE_TARGET` (`0x1A2`), preferring
+    /// `IA32_PACKAGE_THERM_STATUS` (`0x1B1`, where bit 31 is reserved/0 per Intel SDM Vol. 4)
+    /// and falling back to `IA32_THERM_STATUS` (`0x19C`, where bit 31 is `Reading Valid`).
+    pub fn read_intel_package_temp_c(&self) -> Result<(f32, &'static str), String> {
         let tj_max = {
             let mut cache = self.tj_max_cache.lock().map_err(|_| "mutex poisoned")?;
             if let Some(t) = *cache {
@@ -166,13 +169,15 @@ impl PawnIo {
             }
         };
 
-        let status = self.read_msr(MSR_IA32_PACKAGE_THERM_STATUS)?;
-        let valid = ((status >> 31) & 1) == 1;
-        if !valid {
-            return Err("Intel package thermal reading invalid".into());
+        if let Ok(pkg) = self.read_msr(MSR_IA32_PACKAGE_THERM_STATUS) {
+            if let Some(temp) = decode_intel_pkg_therm_status(pkg, tj_max) {
+                return Ok((temp, "Intel Package MSR (0x1B1)"));
+            }
         }
-        let digital_readout = ((status >> 16) & 0x7F) as f32;
-        Ok((tj_max - digital_readout).clamp(0.0, 125.0))
+        let core = self.read_msr(MSR_IA32_THERM_STATUS)?;
+        decode_intel_core_therm_status(core, tj_max)
+            .map(|t| (t, "Intel Core MSR (0x19C)"))
+            .ok_or_else(|| "Intel thermal MSR reading invalid".into())
     }
 
     pub fn exec_lpc(&self, name: &str, input: &[u64], output: &mut [u64]) -> Result<usize, String> {
@@ -255,6 +260,36 @@ impl Drop for NamedBusMutex {
     }
 }
 
+/// Decodes `MSR_IA32_PACKAGE_THERM_STATUS` (`0x1B1`) per Intel SDM Vol. 4:
+/// bits 22:16 hold the digital readout delta below TjMax; bit 31 is reserved (0).
+pub fn decode_intel_pkg_therm_status(status: u64, tj_max: f32) -> Option<f32> {
+    let eax = (status & 0xFFFF_FFFF) as u32;
+    let delta = ((eax & 0x007F_0000) >> 16) as f32;
+    // All-zero MSR or out-of-range delta means unsupported/invalid reading
+    if eax != 0 && delta <= tj_max {
+        let temp = tj_max - delta;
+        if (10.0..=115.0).contains(&temp) {
+            return Some(temp);
+        }
+    }
+    None
+}
+
+/// Decodes `MSR_IA32_THERM_STATUS` (`0x19C`) per Intel SDM Vol. 4:
+/// bit 31 is `Reading Valid`; bits 22:16 hold the digital readout delta below TjMax.
+pub fn decode_intel_core_therm_status(status: u64, tj_max: f32) -> Option<f32> {
+    let eax = (status & 0xFFFF_FFFF) as u32;
+    let valid = (eax & 0x8000_0000) != 0;
+    let delta = ((eax & 0x007F_0000) >> 16) as f32;
+    if valid && delta <= tj_max {
+        let temp = tj_max - delta;
+        if (10.0..=115.0).contains(&temp) {
+            return Some(temp);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +300,22 @@ mod tests {
         assert!(INTEL_MSR_BLOB.len() > 1000);
         assert!(LPC_IO_BLOB.len() > 1000);
         assert!(SMBUS_I801_BLOB.len() > 1000);
+    }
+
+    #[test]
+    fn intel_pkg_therm_decodes_without_bit31() {
+        // Real Intel 14th-gen 0x1B1 value: bit 31 = 0, delta = 58 (0x3A) below TjMax 100 -> 42°C
+        let raw_1b1: u64 = 0x003A_0000;
+        assert_eq!(decode_intel_pkg_therm_status(raw_1b1, 100.0), Some(42.0));
+        assert_eq!(decode_intel_pkg_therm_status(0, 100.0), None);
+    }
+
+    #[test]
+    fn intel_core_therm_requires_bit31_valid() {
+        // 0x19C requires bit 31 = 1
+        let invalid: u64 = 0x003A_0000;
+        let valid: u64 = 0x883A_0000;
+        assert_eq!(decode_intel_core_therm_status(invalid, 100.0), None);
+        assert_eq!(decode_intel_core_therm_status(valid, 100.0), Some(42.0));
     }
 }

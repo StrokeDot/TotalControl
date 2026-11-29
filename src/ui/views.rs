@@ -1,5 +1,5 @@
-//! Dedicated pages for Cooling (Fans), Lighting (Motherboard & RAM), Performance,
-//! Phone Monitor (PC Pulse), Safe Motherboard Drivers & BIOS, Profiles, and Settings/Updater.
+//! Dedicated pages for Cooling (Fans), Lighting (Motherboard & Per-Stick DDR5 RAM),
+//! Performance, Phone Monitor (PC Pulse), Safe Motherboard Drivers & BIOS, Profiles, and Settings/Updater.
 
 use crate::core::config::{FanChannelConfig, Profile};
 use crate::core::driver_checker::{self, MSI_SUPPORT_URL, UpdateKind, UpdateStatus};
@@ -8,16 +8,18 @@ use crate::core::rgb::RgbEffect;
 use crate::core::updater::CURRENT_VERSION;
 use crate::ui::charts::{paint_fan_curve_graph, paint_performance_chart, paint_qr_code};
 use crate::ui::logo::{
-    neon_toggle, paint_gradient_bar, paint_motherboard_preview, paint_ram_preview, status_pill,
+    interactive_ram_preview, neon_toggle, paint_gradient_bar, paint_mini_fan,
+    paint_motherboard_preview, status_pill,
 };
 use crate::ui::theme::{
-    CARD_BG_ALT, NEON_AMBER, NEON_BLUE, NEON_CYAN, NEON_GREEN,
-    NEON_PURPLE, NEON_RED, TEXT_MUTED, TEXT_SECONDARY, card_frame,
+    BORDER_SUBTLE, CARD_BG_ALT, NEON_AMBER, NEON_BLUE, NEON_CYAN, NEON_GREEN, NEON_PURPLE,
+    NEON_RED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, card_frame,
 };
 use crate::ui::{ChartWindow, TotalControlApp};
-use egui::{Color32, RichText, Ui, vec2};
+use egui::{Color32, CornerRadius, RichText, Stroke, Ui, vec2};
 
 pub fn render_cooling_page(app: &mut TotalControlApp, ui: &mut Ui) {
+    let time = ui.input(|i| i.time);
     ui.label(RichText::new("Cooling & Smart Auto Fans").size(22.0).strong());
     ui.label(
         RichText::new("Fans automatically ramp up as temperatures rise and spin down quietly as temperatures fall — zero manual setup required.")
@@ -89,7 +91,7 @@ pub fn render_cooling_page(app: &mut TotalControlApp, ui: &mut Ui) {
 
     ui.add_space(10.0);
 
-    // Per-fan channels with optional manual override
+    // Per-fan channels with animated mini wheels + optional manual override
     card_frame().show(ui, |ui| {
         ui.label(RichText::new("Detected Fan Channels").size(15.0).strong());
         ui.add_space(6.0);
@@ -104,7 +106,10 @@ pub fn render_cooling_page(app: &mut TotalControlApp, ui: &mut Ui) {
                 }
                 if let Some(ch) = app.config.fan_channels.iter_mut().find(|c| c.id == f.id) {
                     ui.horizontal(|ui| {
-                        ui.allocate_ui(vec2(125.0, 20.0), |ui| {
+                        let accent = if f.is_gpu { NEON_BLUE } else { NEON_CYAN };
+                        let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), egui::Sense::hover());
+                        paint_mini_fan(ui.painter(), r, time, f.rpm, f.target_percent, accent);
+                        ui.allocate_ui(vec2(110.0, 20.0), |ui| {
                             ui.label(RichText::new(&ch.label).strong());
                         });
                         ui.allocate_ui(vec2(82.0, 20.0), |ui| {
@@ -123,12 +128,12 @@ pub fn render_cooling_page(app: &mut TotalControlApp, ui: &mut Ui) {
                         } else {
                             ui.label(
                                 RichText::new(format!("Auto target {:.0}%", f.target_percent))
-                                    .color(NEON_CYAN),
+                                    .color(accent),
                             );
-                            paint_gradient_bar(ui, f.target_percent / 100.0, 7.0, NEON_CYAN, NEON_PURPLE);
+                            paint_gradient_bar(ui, f.target_percent / 100.0, 7.0, accent, NEON_PURPLE);
                         }
                     });
-                    ui.add_space(4.0);
+                    ui.add_space(5.0);
                 }
                 if dirty {
                     app.mark_dirty();
@@ -143,7 +148,7 @@ pub fn render_lighting_page(app: &mut TotalControlApp, ui: &mut Ui, is_motherboa
     let title = if is_motherboard {
         "Motherboard Lighting — MSI PRO B760M-A WIFI (MS-7D99)"
     } else {
-        "RAM Lighting — G.Skill Trident Z5 DDR5 (ENE SMBus)"
+        "RAM Lighting — G.Skill Trident Z5 DDR5 (2x32 GB · Per-Stick Control)"
     };
     ui.label(RichText::new(title).size(22.0).strong());
     let hw_info = if is_motherboard {
@@ -157,34 +162,115 @@ pub fn render_lighting_page(app: &mut TotalControlApp, ui: &mut Ui, is_motherboa
     if app.snapshot.conflicts.has_rgb_conflict() {
         card_frame().show(ui, |ui| {
             ui.label(
-                RichText::new("⚠ MSI Mystic_Light_Service / LightKeeperService is currently running. Keep RGB Takeover OFF until you're ready to disable those services so both apps don't fight over the RAM SMBus.")
+                RichText::new("Notice: MSI Mystic_Light_Service / LightKeeperService is currently running. Keep RGB Takeover OFF until you're ready to disable those services so both apps don't fight over the RAM SMBus.")
                     .color(NEON_AMBER),
             );
         });
         ui.add_space(10.0);
     }
 
+    if !is_motherboard {
+        app.config.active_profile_mut().ensure_ram_sticks(2);
+    }
+
     let mut changed = false;
     card_frame().show(ui, |ui| {
         ui.horizontal_top(|ui| {
-            let preview_cfg = if is_motherboard {
-                app.config.active_profile().motherboard_rgb.clone()
-            } else {
-                app.config.active_profile().ram_rgb.clone()
-            };
-            let (rect, _) = ui.allocate_exact_size(vec2(220.0, 150.0), egui::Sense::hover());
             if is_motherboard {
-                paint_motherboard_preview(ui.painter(), rect, &preview_cfg, time);
+                let preview_cfg = app.config.active_profile().motherboard_rgb.clone();
+                let (rect, _) = ui.allocate_exact_size(vec2(240.0, 165.0), egui::Sense::hover());
+                paint_motherboard_preview(ui.painter(), rect, &preview_cfg, time, &app.logo_tex);
             } else {
-                paint_ram_preview(ui.painter(), rect, &preview_cfg, time);
+                let sticks_snapshot = app.config.active_profile().ram_sticks.clone();
+                let synced_snapshot = app.config.active_profile().ram_rgb.clone();
+                let sync_all = app.config.active_profile().ram_sync_all;
+                if interactive_ram_preview(
+                    ui,
+                    vec2(240.0, 170.0),
+                    &sticks_snapshot,
+                    &synced_snapshot,
+                    sync_all,
+                    &mut app.selected_ram_stick,
+                    time,
+                ) && app.config.active_profile().ram_sync_all
+                {
+                    app.config.active_profile_mut().ram_sync_all = false;
+                    changed = true;
+                }
             }
 
             ui.add_space(16.0);
             ui.vertical(|ui| {
+                if !is_motherboard {
+                    let prof = app.config.active_profile_mut();
+                    let stick_count = prof.ram_sticks.len().max(1);
+                    if app.selected_ram_stick >= stick_count {
+                        app.selected_ram_stick = 0;
+                    }
+
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut prof.ram_sync_all, "Sync All Sticks")
+                            .on_hover_text("Uncheck to set a different color/effect per RAM stick")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Installed:").size(12.0).color(TEXT_MUTED));
+                        if ui.selectable_label(stick_count == 2, "2x32 GB").clicked() && stick_count != 2 {
+                            prof.ram_sticks.truncate(2);
+                            prof.ensure_ram_sticks(2);
+                            app.selected_ram_stick = app.selected_ram_stick.min(1);
+                            changed = true;
+                        }
+                        if ui.selectable_label(stick_count == 4, "4 Sticks").clicked() && stick_count != 4 {
+                            prof.ensure_ram_sticks(4);
+                            changed = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    if !prof.ram_sync_all {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Selected Stick:").size(12.5).color(TEXT_SECONDARY));
+                            for i in 0..prof.ram_sticks.len() {
+                                let active = app.selected_ram_stick == i;
+                                let label = match (prof.ram_sticks.len(), i) {
+                                    (2, 0) => "Stick 1 · Slot A2 (32 GB)".to_string(),
+                                    (2, 1) => "Stick 2 · Slot B2 (32 GB)".to_string(),
+                                    _ => format!("Stick {}", i + 1),
+                                };
+                                let btn = egui::Button::new(
+                                    RichText::new(label)
+                                        .size(12.0)
+                                        .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                                )
+                                .fill(if active { Color32::from_rgb(38, 30, 82) } else { CARD_BG_ALT })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if active { NEON_CYAN } else { BORDER_SUBTLE },
+                                ))
+                                .corner_radius(CornerRadius::same(8));
+                                if ui.add(btn).clicked() {
+                                    app.selected_ram_stick = i;
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+                }
+
                 let zone = if is_motherboard {
                     &mut app.config.active_profile_mut().motherboard_rgb
                 } else {
-                    &mut app.config.active_profile_mut().ram_rgb
+                    let prof = app.config.active_profile_mut();
+                    if prof.ram_sync_all {
+                        &mut prof.ram_rgb
+                    } else {
+                        let idx = app.selected_ram_stick.min(prof.ram_sticks.len().saturating_sub(1));
+                        &mut prof.ram_sticks[idx]
+                    }
                 };
 
                 ui.horizontal(|ui| {
@@ -301,25 +387,44 @@ pub fn render_performance_page(app: &mut TotalControlApp, ui: &mut Ui) {
             ui.label(RichText::new("Processor & Memory").size(15.0).strong().color(NEON_CYAN));
             ui.label(format!("CPU: {}", s.identity.cpu_name));
             ui.label(format!("CPU Usage: {:.1}%", s.cpu_usage_pct));
-            ui.label(format!("CPU Package Temp: {}", s.cpu_temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "—".into())));
-            ui.label(format!("Motherboard Temp: {}", s.motherboard_temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "—".into())));
-            ui.label(format!("VRM / MOS Temp: {}", s.vrm_temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "—".into())));
-            ui.label(format!("Chipset (PCH) Temp: {}", s.pch_temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "—".into())));
+            ui.label(format!(
+                "CPU Package Temp: {} ({})",
+                s.cpu_temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "--".into()),
+                s.cpu_temp_source
+            ));
+            ui.label(format!(
+                "Motherboard Temp: {}",
+                s.motherboard_temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "--".into())
+            ));
+            ui.label(format!(
+                "VRM / MOS Temp: {}",
+                s.vrm_temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "--".into())
+            ));
+            ui.label(format!(
+                "Chipset (PCH) Temp: {}",
+                s.pch_temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "--".into())
+            ));
             ui.label(format!("RAM: {:.2} / {:.2} GB ({:.1}%)", s.ram_used_gb, s.ram_total_gb, s.ram_usage_pct));
         });
         card_frame().show(&mut cols[1], |ui| {
             ui.label(RichText::new("Graphics & Network").size(15.0).strong().color(NEON_PURPLE));
             ui.label(format!("GPU: {}", s.gpu_name.as_deref().unwrap_or(&s.identity.gpu_name)));
             ui.label(format!("GPU Usage: {:.1}%", s.gpu_usage_pct.unwrap_or(0.0)));
-            ui.label(format!("GPU Temp: {}", s.gpu_temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "—".into())));
-            ui.label(format!("GPU Power: {}", s.gpu_power_w.map(|w| format!("{w:.1} W")).unwrap_or_else(|| "—".into())));
+            ui.label(format!(
+                "GPU Temp: {}",
+                s.gpu_temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "--".into())
+            ));
+            ui.label(format!(
+                "GPU Power: {}",
+                s.gpu_power_w.map(|w| format!("{w:.1} W")).unwrap_or_else(|| "--".into())
+            ));
             ui.label(format!(
                 "VRAM: {:.0} / {:.0} MB ({:.1}%)",
                 s.vram_used_mb.unwrap_or(0.0),
                 s.vram_total_mb.unwrap_or(0.0),
                 s.vram_usage_pct()
             ));
-            ui.label(format!("Network: ↓ {:.2} MB/s  ↑ {:.2} MB/s", s.net_down_mbs, s.net_up_mbs));
+            ui.label(format!("Network: Down {:.2} MB/s · Up {:.2} MB/s", s.net_down_mbs, s.net_up_mbs));
         });
     });
 }
@@ -416,7 +521,7 @@ pub fn render_drivers_page(app: &mut TotalControlApp, ui: &mut Ui) {
 
     card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
-            let btn_lbl = if app.checking_drivers { "Checking…" } else { "Check MSI Updates" };
+            let btn_lbl = if app.checking_drivers { "Checking..." } else { "Check MSI Updates" };
             if ui.add_enabled(!app.checking_drivers, egui::Button::new(btn_lbl)).clicked() {
                 app.start_driver_scan(true);
             }
@@ -446,7 +551,7 @@ pub fn render_drivers_page(app: &mut TotalControlApp, ui: &mut Ui) {
 
         let items = app.driver_report.items.clone();
         if items.is_empty() {
-            ui.label(RichText::new("Scanning installed Windows drivers…").color(TEXT_MUTED));
+            ui.label(RichText::new("Scanning installed Windows drivers...").color(TEXT_MUTED));
         } else {
             egui::Grid::new("drivers_grid")
                 .striped(true)
@@ -481,7 +586,7 @@ pub fn render_drivers_page(app: &mut TotalControlApp, ui: &mut Ui) {
                         ui.horizontal(|ui| {
                             if item.kind == UpdateKind::Bios {
                                 if ui.small_button("M-Flash Guide").clicked() {
-                                    app.notify("BIOS Safety: Format a USB drive as FAT32, extract the official MSI BIOS file, reboot into BIOS → M-Flash. Never flash BIOS from Windows.");
+                                    app.notify("BIOS Safety: Format a USB drive as FAT32, extract the official MSI BIOS file, reboot into BIOS -> M-Flash. Never flash BIOS from Windows.");
                                 }
                             } else if let Some(inf) = &item.inf_name {
                                 if ui.small_button("Backup INF").clicked() {
@@ -546,14 +651,22 @@ pub fn render_profiles_page(app: &mut TotalControlApp, ui: &mut Ui) {
                             status_pill(ui, "Active", NEON_GREEN);
                         }
                     });
+                    let ram_desc = if p.ram_sync_all {
+                        format!(
+                            "Synced {} ({}%)",
+                            if p.ram_rgb.enabled { p.ram_rgb.effect.label() } else { "Off" },
+                            p.ram_rgb.brightness
+                        )
+                    } else {
+                        format!("Per-Stick ({} sticks)", p.ram_sticks.len())
+                    };
                     ui.label(
                         RichText::new(format!(
-                            "Cooling: {} · MB RGB: {} ({}%) · RAM RGB: {} ({}%)",
+                            "Cooling: {} · MB RGB: {} ({}%) · RAM RGB: {}",
                             p.cooling_mode.label(),
                             if p.motherboard_rgb.enabled { p.motherboard_rgb.effect.label() } else { "Off" },
                             p.motherboard_rgb.brightness,
-                            if p.ram_rgb.enabled { p.ram_rgb.effect.label() } else { "Off" },
-                            p.ram_rgb.brightness,
+                            ram_desc,
                         ))
                         .size(12.0)
                         .color(TEXT_SECONDARY),
@@ -626,11 +739,11 @@ pub fn render_settings_page(app: &mut TotalControlApp, ui: &mut Ui) {
         if !conflicts.is_empty() {
             ui.add_space(8.0);
             for c in conflicts {
-                ui.label(RichText::new(format!("⚠ {c}")).color(NEON_AMBER).size(12.5));
+                ui.label(RichText::new(format!("Warning: {c}")).color(NEON_AMBER).size(12.5));
             }
         } else {
             ui.add_space(6.0);
-            ui.label(RichText::new("✓ No conflicting fan or RGB background services detected.").color(NEON_GREEN));
+            ui.label(RichText::new("OK: No conflicting fan or RGB background services detected.").color(NEON_GREEN));
         }
 
         ui.add_space(10.0);
@@ -712,7 +825,7 @@ pub fn render_settings_page(app: &mut TotalControlApp, ui: &mut Ui) {
                     });
                 }
                 Ok(_) => {
-                    ui.label(RichText::new("✓ Total Control is up to date.").color(NEON_GREEN));
+                    ui.label(RichText::new("OK: Total Control is up to date.").color(NEON_GREEN));
                 }
                 Err(e) => {
                     ui.label(RichText::new(format!("Updater note: {e}")).color(NEON_RED).size(12.0));

@@ -92,6 +92,8 @@ pub struct HardwareSnapshot {
     pub identity: SystemIdentity,
     pub cpu_usage_pct: f32,
     pub cpu_temp_c: Option<f32>,
+    #[serde(default)]
+    pub cpu_temp_source: String,
     pub motherboard_temp_c: Option<f32>,
     pub vrm_temp_c: Option<f32>,
     pub pch_temp_c: Option<f32>,
@@ -124,6 +126,7 @@ impl Default for HardwareSnapshot {
             identity: SystemIdentity::default(),
             cpu_usage_pct: 0.0,
             cpu_temp_c: None,
+            cpu_temp_source: "Unavailable".into(),
             motherboard_temp_c: None,
             vrm_temp_c: None,
             pch_temp_c: None,
@@ -262,7 +265,7 @@ impl HardwareManager {
         }
 
         let sys = self.win_sampler.sample();
-        let msr_cpu_temp = self
+        let msr_cpu = self
             .pawn
             .as_ref()
             .and_then(|p| p.read_intel_package_temp_c().ok());
@@ -280,7 +283,13 @@ impl HardwareManager {
             }
             _ => (None, None, None, None, Vec::new()),
         };
-        let cpu_temp = msr_cpu_temp.or(ec_cpu_temp);
+        let (cpu_temp, cpu_temp_source) = if let Some((t, src)) = msr_cpu {
+            (Some(t), src.to_string())
+        } else if let Some(t) = ec_cpu_temp {
+            (Some(t), "NCT6687D EC Fallback".to_string())
+        } else {
+            (None, "Unavailable (run as Administrator)".to_string())
+        };
 
         let gpu = self.nvml.as_ref().and_then(|n| n.sample().ok());
         if let Some(ref g) = gpu {
@@ -448,6 +457,7 @@ impl HardwareManager {
             identity: self.identity.clone(),
             cpu_usage_pct: sys.cpu_usage_pct,
             cpu_temp_c: cpu_temp,
+            cpu_temp_source,
             motherboard_temp_c: mb_temp,
             vrm_temp_c: vrm_temp,
             pch_temp_c: pch_temp,

@@ -121,10 +121,13 @@ pub fn probe_ene_dimms(pawn: &PawnIo) -> Vec<u8> {
 }
 
 /// Applies RGB mode, speed, and color to all detected ENE DDR5 RAM modules over Intel I801 SMBus.
-pub fn apply_ene_ram_lighting(
+/// Supports either synced lighting (`sync_all = true`) or independent per-stick colors/effects!
+pub fn apply_ene_ram_sticks(
     pawn: &PawnIo,
     cached_slots: &[u8],
-    cfg: &ZoneLightingConfig,
+    synced_cfg: &ZoneLightingConfig,
+    per_stick: &[ZoneLightingConfig],
+    sync_all: bool,
     save_to_dimm: bool,
 ) -> Result<usize, String> {
     let _lock = NamedBusMutex::acquire_smbus(250)
@@ -146,16 +149,21 @@ pub fn apply_ene_ram_lighting(
         return Err("No ENE DDR5 RAM RGB modules found on Intel I801 SMBus (0x70..0x77)".into());
     }
 
-    let mode = if cfg.enabled { effect_to_ene_mode(cfg.effect) } else { 0 };
-    let speed = ui_speed_to_ene(cfg.speed);
-    let rgb = if cfg.enabled {
-        scale_rgb(cfg.color, cfg.brightness)
-    } else {
-        [0, 0, 0]
-    };
-
     let mut applied = 0usize;
-    for addr in slots {
+    for (idx, addr) in slots.into_iter().enumerate() {
+        let cfg = if sync_all {
+            synced_cfg
+        } else {
+            per_stick.get(idx).unwrap_or(synced_cfg)
+        };
+        let mode = if cfg.enabled { effect_to_ene_mode(cfg.effect) } else { 0 };
+        let speed = ui_speed_to_ene(cfg.speed);
+        let rgb = if cfg.enabled {
+            scale_rgb(cfg.color, cfg.brightness)
+        } else {
+            [0, 0, 0]
+        };
+
         let dev_name = read_ene_device_name(pawn, addr).unwrap_or_default();
         let is_v2 = dev_name.starts_with("AUDA") || dev_name.starts_with("AUMA");
         let color_base = if is_v2 { ENE_REG_COLORS_EFFECT_V2 } else { ENE_REG_COLORS_EFFECT_V1 };

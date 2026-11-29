@@ -1,6 +1,6 @@
 [package]
 name = "total-control"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Total Control — Unified PC Cooling, RGB Lighting, Live Monitoring, Phone Monitor & Safe Motherboard Driver Checker"
 license = "MIT"
@@ -23,6 +23,10 @@ open = "5"
 libloading = "0.8"
 qrcode = "0.14"
 getrandom = "0.2"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

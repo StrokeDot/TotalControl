@@ -151,14 +151,23 @@ impl RgbManager {
     pub fn apply_ram(
         &mut self,
         pawn: Option<&PawnIo>,
-        cfg: &ZoneLightingConfig,
+        synced_cfg: &ZoneLightingConfig,
+        per_stick: &[ZoneLightingConfig],
+        sync_all: bool,
         save_to_dimm: bool,
     ) -> Result<(), String> {
         let p = pawn.ok_or_else(|| "PawnIO is required for Intel SMBus RAM RGB".to_string())?;
-        let count = ene_ram::apply_ene_ram_lighting(p, &self.status.ram_slots_detected, cfg, save_to_dimm)?;
+        let count = ene_ram::apply_ene_ram_sticks(
+            p,
+            &self.status.ram_slots_detected,
+            synced_cfg,
+            per_stick,
+            sync_all,
+            save_to_dimm,
+        )?;
         self.status.last_apply_message = Some(format!(
-            "Applied RAM lighting to {count} DIMM(s): {}",
-            if cfg.enabled { cfg.effect.label() } else { "Off" }
+            "Applied RAM lighting to {count} DIMM(s) ({})",
+            if sync_all { "Synced" } else { "Per-Stick" }
         ));
         Ok(())
     }

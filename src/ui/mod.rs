@@ -1,5 +1,6 @@
 pub mod charts;
 pub mod dashboard;
+pub mod icons;
 pub mod logo;
 pub mod theme;
 pub mod views;
@@ -10,6 +11,8 @@ use crate::core::hardware::{HardwareManager, HardwareSnapshot};
 use crate::core::phone_server::PhoneServer;
 use crate::core::rgb::RgbManager;
 use crate::core::updater::{self, UpdateInfo};
+use crate::ui::icons::{IconKind, paint_icon};
+use egui::{Color32, CornerRadius, Margin, RichText, Stroke, TextureHandle, vec2};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -68,9 +71,11 @@ pub struct TotalControlApp {
     pub rgb: RgbManager,
     pub phone: PhoneServer,
     pub snapshot: HardwareSnapshot,
+    pub logo_tex: TextureHandle,
     pub page: NavPage,
     pub lighting_expanded: bool,
     pub selected_mb_header: crate::core::rgb::msi_hid::MsiHeaderTarget,
+    pub selected_ram_stick: usize,
     pub chart_window: ChartWindow,
     pub driver_report: DriverAuditReport,
     pub driver_check_rx: Option<Receiver<DriverAuditReport>>,
@@ -87,8 +92,13 @@ pub struct TotalControlApp {
 impl TotalControlApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply_theme(&cc.egui_ctx);
+        let logo_tex = logo::load_logo_texture(&cc.egui_ctx);
 
-        let config = AppConfig::load_default();
+        let mut config = AppConfig::load_default();
+        for p in &mut config.profiles {
+            p.ensure_ram_sticks(2);
+        }
+
         let mut hw = HardwareManager::new();
         let rgb = RgbManager::new(hw.pawnio());
         let mut phone = PhoneServer::new(config.phone_port);
@@ -105,7 +115,7 @@ impl TotalControlApp {
             bios_version: id.bios_version.clone(),
             bios_date: id.bios_date.clone(),
             items: Vec::new(),
-            online_check_note: "Scanning installed motherboard & GPU drivers in background…".into(),
+            online_check_note: "Scanning installed motherboard & GPU drivers in background...".into(),
             last_backup_dir: None,
         };
 
@@ -115,9 +125,11 @@ impl TotalControlApp {
             rgb,
             phone,
             snapshot,
+            logo_tex,
             page: NavPage::Dashboard,
             lighting_expanded: true,
             selected_mb_header: crate::core::rgb::msi_hid::MsiHeaderTarget::AllHeaders,
+            selected_ram_stick: 0,
             chart_window: ChartWindow::OneMin,
             driver_report,
             driver_check_rx: None,
@@ -131,7 +143,6 @@ impl TotalControlApp {
             config_dirty: false,
         };
 
-        // Kick off non-blocking local driver inventory scan right away
         app.start_driver_scan(false);
         app
     }
@@ -177,11 +188,11 @@ impl TotalControlApp {
 
     pub fn apply_motherboard_rgb(&mut self, save_to_flash: bool) {
         if !self.config.enable_rgb_control {
-            self.notify("RGB takeover is OFF (safe mode). Enable RGB Control in Settings to write to hardware.");
+            self.notify("RGB takeover is OFF (Safe Monitor Mode). Enable RGB Control in Settings to write to hardware.");
             return;
         }
         if self.snapshot.conflicts.has_rgb_conflict() {
-            self.notify("Warning: MSI Mystic Light / LightKeeperService is running. Stop it before writing RGB.");
+            self.notify("MSI Mystic Light / LightKeeperService is running. Stop it before writing RGB.");
             return;
         }
         let cfg = self.config.active_profile().motherboard_rgb.clone();
@@ -193,15 +204,21 @@ impl TotalControlApp {
 
     pub fn apply_ram_rgb(&mut self, save_to_dimm: bool) {
         if !self.config.enable_rgb_control {
-            self.notify("RGB takeover is OFF (safe mode). Enable RGB Control in Settings to write to hardware.");
+            self.notify("RGB takeover is OFF (Safe Monitor Mode). Enable RGB Control in Settings to write to hardware.");
             return;
         }
         if self.snapshot.conflicts.has_rgb_conflict() {
-            self.notify("Warning: MSI Mystic Light / LightKeeperService is running. Stop it before writing RAM RGB.");
+            self.notify("MSI Mystic Light / LightKeeperService is running. Stop it before writing RAM RGB.");
             return;
         }
-        let cfg = self.config.active_profile().ram_rgb.clone();
-        match self.rgb.apply_ram(self.hw.pawnio(), &cfg, save_to_dimm) {
+        let prof = self.config.active_profile().clone();
+        match self.rgb.apply_ram(
+            self.hw.pawnio(),
+            &prof.ram_rgb,
+            &prof.ram_sticks,
+            prof.ram_sync_all,
+            save_to_dimm,
+        ) {
             Ok(()) => self.notify("G.Skill DDR5 RAM RGB updated!"),
             Err(e) => self.notify(format!("RAM RGB: {e}")),
         }
@@ -244,67 +261,73 @@ impl TotalControlApp {
 impl eframe::App for TotalControlApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background_tasks();
-        ctx.request_repaint_after(Duration::from_millis(120));
+        ctx.request_repaint_after(Duration::from_millis(60));
 
-        // Top navigation bar matching the mockup
+        // Top navigation bar with owner's real logo + vector buttons
         egui::TopBottomPanel::top("tc_topbar")
             .exact_height(46.0)
             .frame(
                 egui::Frame::NONE
                     .fill(theme::BG_TOPBAR)
-                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(16, 6)),
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .inner_margin(Margin::symmetric(16, 6)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
-                    logo::paint_tc_logo(ui.painter(), logo_rect);
+                    let (logo_rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::hover());
+                    logo::paint_logo_image(ui.painter(), logo_rect, &self.logo_tex, false);
+                    ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new("Total Control")
+                        RichText::new("Total Control")
                             .size(17.0)
                             .strong()
                             .color(theme::TEXT_PRIMARY),
                     );
                     ui.add_space(16.0);
 
-                    for (label, target) in [
+                    let top_links = [
                         ("PC Control", NavPage::Dashboard),
                         ("Lighting", NavPage::LightingMotherboard),
                         ("Cooling", NavPage::Cooling),
                         ("Monitoring", NavPage::Performance),
                         ("Mobile", NavPage::PhoneMonitor),
                         ("Drivers & BIOS", NavPage::DriversAndBios),
-                    ] {
-                        let active = self.page == target;
+                    ];
+                    for (idx, (label, target)) in top_links.iter().enumerate() {
+                        let active = self.page == *target;
                         let col = if active { theme::NEON_CYAN } else { theme::TEXT_SECONDARY };
                         if ui
-                            .add(egui::Button::new(egui::RichText::new(label).size(12.5).color(col)).frame(false))
+                            .add(egui::Button::new(RichText::new(*label).size(12.5).color(col)).frame(false))
                             .clicked()
                         {
-                            self.page = target;
+                            self.page = *target;
                         }
-                        ui.label(egui::RichText::new("·").color(theme::TEXT_MUTED));
+                        if idx + 1 < top_links.len() {
+                            ui.label(RichText::new("/").size(11.0).color(theme::BORDER_SUBTLE));
+                        }
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("⚙ Settings").clicked() {
+                        // Settings button with vector gear icon
+                        if top_icon_button(ui, IconKind::Settings, Some("Settings"), theme::TEXT_PRIMARY) {
                             self.page = NavPage::Settings;
                         }
+                        ui.add_space(4.0);
+
+                        // Alert bell with count badge
                         let conflict_count = self.snapshot.conflicts.summary().len();
                         let alert_count = self.snapshot.active_alerts.len() + conflict_count;
-                        let bell_text = if alert_count > 0 {
-                            format!("🔔 {alert_count}")
-                        } else {
-                            "🔔".into()
-                        };
                         let bell_col = if alert_count > 0 { theme::NEON_AMBER } else { theme::TEXT_SECONDARY };
-                        if ui
-                            .button(egui::RichText::new(bell_text).color(bell_col))
-                            .on_hover_text("View alerts & service status")
-                            .clicked()
-                        {
+                        let count_lbl = if alert_count > 0 {
+                            Some(alert_count.to_string())
+                        } else {
+                            None
+                        };
+                        if top_icon_button(ui, IconKind::Bell, count_lbl.as_deref(), bell_col) {
                             self.page = NavPage::Settings;
                         }
+                        ui.add_space(6.0);
+
                         if self.config.enable_fan_control {
                             logo::status_pill(ui, "Auto Cooling Active", theme::NEON_GREEN);
                         } else {
@@ -314,15 +337,15 @@ impl eframe::App for TotalControlApp {
                 });
             });
 
-        // Left sidebar matching the mockup
+        // Left sidebar with crisp vector icons (zero Unicode square boxes!)
         egui::SidePanel::left("tc_sidebar")
-            .exact_width(188.0)
+            .exact_width(192.0)
             .resizable(false)
             .frame(
                 egui::Frame::NONE
                     .fill(theme::BG_SIDEBAR)
-                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(10, 14)),
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .inner_margin(Margin::symmetric(10, 14)),
             )
             .show(ctx, |ui| {
                 self.render_sidebar(ui);
@@ -333,19 +356,18 @@ impl eframe::App for TotalControlApp {
             .frame(
                 egui::Frame::NONE
                     .fill(theme::BG_DEEP)
-                    .inner_margin(egui::Margin::same(16)),
+                    .inner_margin(Margin::same(14)),
             )
             .show(ctx, |ui| {
-                // Toast notification if recent
                 if let Some((ref msg, when)) = self.toast {
                     if when.elapsed() < Duration::from_secs(6) {
                         egui::Frame::NONE
                             .fill(Color32::from_rgb(28, 22, 58))
-                            .stroke(egui::Stroke::new(1.0_f32, theme::NEON_PURPLE))
-                            .corner_radius(egui::CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .stroke(Stroke::new(1.0_f32, theme::NEON_PURPLE))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 7))
                             .show(ui, |ui| {
-                                ui.label(egui::RichText::new(msg).color(theme::TEXT_PRIMARY).size(12.5));
+                                ui.label(RichText::new(msg).color(theme::TEXT_PRIMARY).size(12.5));
                             });
                         ui.add_space(8.0);
                     }
@@ -374,32 +396,77 @@ impl eframe::App for TotalControlApp {
     }
 }
 
+fn top_icon_button(ui: &mut egui::Ui, icon: IconKind, label: Option<&str>, color: Color32) -> bool {
+    let w = if let Some(t) = label {
+        34.0 + (t.len() as f32) * 7.2
+    } else {
+        32.0
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), egui::Sense::click());
+    let painter = ui.painter();
+    let bg = if resp.hovered() {
+        Color32::from_rgb(36, 42, 74)
+    } else {
+        theme::CARD_BG_ALT
+    };
+    painter.rect_filled(rect, CornerRadius::same(8), bg);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, if resp.hovered() { theme::NEON_PURPLE } else { theme::BORDER_SUBTLE }),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 15.0, rect.center().y),
+        vec2(15.0, 15.0),
+    );
+    paint_icon(painter, icon_rect, icon, color);
+    if let Some(t) = label {
+        painter.text(
+            egui::pos2(rect.left() + 27.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            t,
+            egui::FontId::proportional(12.0),
+            color,
+        );
+    }
+    resp.clicked()
+}
+
 impl TotalControlApp {
-    fn nav_item(&mut self, ui: &mut egui::Ui, label: &str, page: NavPage, indent: f32) {
+    fn nav_item(&mut self, ui: &mut egui::Ui, icon: IconKind, label: &str, page: NavPage, indent: f32) {
         let active = self.page == page;
-        let desired = egui::vec2(ui.available_width(), 34.0);
+        let desired = vec2(ui.available_width(), 34.0);
         let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
         if resp.clicked() {
             self.page = page;
         }
         let painter = ui.painter();
         if active {
-            painter.rect_filled(rect, egui::CornerRadius::same(10), theme::NAV_ACTIVE_BG);
+            painter.rect_filled(rect, CornerRadius::same(10), theme::NAV_ACTIVE_BG);
             painter.rect_stroke(
                 rect,
-                egui::CornerRadius::same(10),
-                egui::Stroke::new(1.0_f32, theme::NEON_PURPLE),
+                CornerRadius::same(10),
+                Stroke::new(1.0_f32, theme::NEON_PURPLE),
                 egui::StrokeKind::Inside,
             );
         } else if resp.hovered() {
             painter.rect_filled(
                 rect,
-                egui::CornerRadius::same(10),
+                CornerRadius::same(10),
                 Color32::from_rgba_unmultiplied(168, 85, 247, 25),
             );
         }
+
+        let icon_col = if active { theme::NEON_CYAN } else { theme::TEXT_SECONDARY };
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 18.0 + indent, rect.center().y),
+            vec2(16.0, 16.0),
+        );
+        paint_icon(painter, icon_rect, icon, icon_col);
+
         painter.text(
-            egui::pos2(rect.left() + 12.0 + indent, rect.center().y),
+            egui::pos2(rect.left() + 34.0 + indent, rect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
             egui::FontId::proportional(13.0),
@@ -408,54 +475,72 @@ impl TotalControlApp {
     }
 
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {
-        self.nav_item(ui, "⌂  Dashboard", NavPage::Dashboard, 0.0);
+        self.nav_item(ui, IconKind::Home, "Dashboard", NavPage::Dashboard, 0.0);
         ui.add_space(4.0);
-        self.nav_item(ui, "❋  Cooling (Fans)", NavPage::Cooling, 0.0);
+        self.nav_item(ui, IconKind::Fan, "Cooling (Fans)", NavPage::Cooling, 0.0);
         ui.add_space(4.0);
 
+        // Lighting collapsible header with painted bulb + chevron icons
         let lighting_active = matches!(self.page, NavPage::LightingMotherboard | NavPage::LightingRam);
-        let arrow = if self.lighting_expanded { "▾" } else { "▸" };
-        if ui
-            .add(
-                egui::Button::new(
-                    egui::RichText::new(format!("☀  Lighting   {arrow}"))
-                        .size(13.0)
-                        .color(if lighting_active { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY }),
-                )
-                .frame(false),
-            )
-            .clicked()
-        {
+        let (hdr_rect, hdr_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), egui::Sense::click());
+        if hdr_resp.clicked() {
             self.lighting_expanded = !self.lighting_expanded;
         }
+        let painter = ui.painter();
+        if hdr_resp.hovered() {
+            painter.rect_filled(
+                hdr_rect,
+                CornerRadius::same(10),
+                Color32::from_rgba_unmultiplied(168, 85, 247, 22),
+            );
+        }
+        let hdr_col = if lighting_active { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY };
+        paint_icon(
+            painter,
+            egui::Rect::from_center_size(egui::pos2(hdr_rect.left() + 18.0, hdr_rect.center().y), vec2(16.0, 16.0)),
+            IconKind::Light,
+            if lighting_active { theme::NEON_PURPLE } else { theme::TEXT_SECONDARY },
+        );
+        painter.text(
+            egui::pos2(hdr_rect.left() + 34.0, hdr_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "Lighting",
+            egui::FontId::proportional(13.0),
+            hdr_col,
+        );
+        paint_icon(
+            painter,
+            egui::Rect::from_center_size(egui::pos2(hdr_rect.right() - 16.0, hdr_rect.center().y), vec2(13.0, 13.0)),
+            if self.lighting_expanded { IconKind::ChevronDown } else { IconKind::ChevronRight },
+            theme::TEXT_MUTED,
+        );
+
         if self.lighting_expanded {
-            self.nav_item(ui, "▣  Motherboard", NavPage::LightingMotherboard, 14.0);
-            self.nav_item(ui, "▤  RAM (DDR5)", NavPage::LightingRam, 14.0);
+            self.nav_item(ui, IconKind::Motherboard, "Motherboard", NavPage::LightingMotherboard, 14.0);
+            self.nav_item(ui, IconKind::Ram, "RAM (DDR5)", NavPage::LightingRam, 14.0);
         }
         ui.add_space(4.0);
-        self.nav_item(ui, "▤  Performance", NavPage::Performance, 0.0);
+        self.nav_item(ui, IconKind::Chart, "Performance", NavPage::Performance, 0.0);
         ui.add_space(4.0);
-        self.nav_item(ui, "📱  Phone Monitor", NavPage::PhoneMonitor, 0.0);
+        self.nav_item(ui, IconKind::Phone, "Phone Monitor", NavPage::PhoneMonitor, 0.0);
         ui.add_space(4.0);
-        self.nav_item(ui, "🛡  Drivers & BIOS", NavPage::DriversAndBios, 0.0);
+        self.nav_item(ui, IconKind::Shield, "Drivers & BIOS", NavPage::DriversAndBios, 0.0);
         ui.add_space(4.0);
-        self.nav_item(ui, "◈  Profiles", NavPage::Profiles, 0.0);
+        self.nav_item(ui, IconKind::Profiles, "Profiles", NavPage::Profiles, 0.0);
         ui.add_space(4.0);
-        self.nav_item(ui, "⚙  Settings", NavPage::Settings, 0.0);
+        self.nav_item(ui, IconKind::Settings, "Settings", NavPage::Settings, 0.0);
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             ui.label(
-                egui::RichText::new(format!("v{} · Pure Rust", crate::core::updater::CURRENT_VERSION))
+                RichText::new(format!("v{} · Pure Rust", crate::core::updater::CURRENT_VERSION))
                     .size(11.0)
                     .color(theme::TEXT_MUTED),
             );
             ui.label(
-                egui::RichText::new("MS-7D99 · PawnIO")
+                RichText::new("MS-7D99 · PawnIO")
                     .size(11.0)
                     .color(theme::TEXT_MUTED),
             );
         });
     }
 }
-
-use egui::Color32;
