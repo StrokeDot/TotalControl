@@ -113,6 +113,11 @@ pub struct DriverItem {
 pub struct DriverAuditReport {
     pub board_model: String,
     pub bios_version: String,
+    pub vendor_brand: String,
+    pub system_model: String,
+    pub is_laptop: bool,
+    pub support_label: String,
+    pub support_url: String,
     pub items: Vec<DriverItem>,
     pub online_checked: bool,
     pub firewall_blocked: bool,
@@ -275,8 +280,8 @@ pub fn next_msi_bios_code(code: &str) -> Option<String> {
     }
 }
 
-/// Extracts MSI board model code (`"7D99"`) from board name (`"PRO B760M-A WIFI (MS-7D99)"`).
-pub fn extract_msi_board_code(board_model: &str) -> String {
+/// Extracts MSI board model code (`Some("7D99")`) ONLY when the board actually is an MSI `MS-XXXX` board.
+pub fn extract_msi_board_code(board_model: &str) -> Option<String> {
     let upper = board_model.to_ascii_uppercase();
     if let Some(pos) = upper.find("MS-") {
         let tail: String = upper[pos + 3..]
@@ -284,10 +289,10 @@ pub fn extract_msi_board_code(board_model: &str) -> String {
             .take_while(|c| c.is_ascii_alphanumeric())
             .collect();
         if tail.len() == 4 {
-            return tail;
+            return Some(tail);
         }
     }
-    "7D99".into()
+    None
 }
 
 /// Compares dotted numeric or MSI BIOS versions (`"10.1.19600.8418"` vs `"10.1.19913.8607"`,
@@ -343,8 +348,46 @@ struct RegDriverMatch {
     inf: Option<String>,
 }
 
+/// Scans currently installed motherboard/laptop BIOS and key hardware drivers using full detected identity.
+pub fn scan_installed_drivers_for_identity(id: &crate::core::hardware::SystemIdentity) -> DriverAuditReport {
+    let mut rep = scan_installed_drivers(&id.motherboard_model, &id.bios_version, &id.bios_date);
+    let brand = id.vendor_brand();
+    let (sup_label, sup_url) = id.support_page_info();
+    let is_laptop = id.chassis == crate::core::hardware::ChassisKind::Laptop;
+    rep.vendor_brand = brand.to_string();
+    rep.system_model = id.system_model.clone();
+    rep.is_laptop = is_laptop;
+    rep.support_label = sup_label.to_string();
+    rep.support_url = sup_url.clone();
+
+    if let Some(bios) = rep.items.iter_mut().find(|i| i.kind == UpdateKind::Bios) {
+        if is_laptop && !id.system_model.trim().is_empty() {
+            bios.device_name = format!("{} ({})", id.system_model.trim(), id.motherboard_model.trim());
+        }
+        bios.source_name = format!("{brand} Official");
+        bios.download_url = Some(sup_url.clone());
+        if is_laptop {
+            bios.release_notes = Some(format!(
+                "Keep your laptop plugged into AC power before updating BIOS. Check {sup_label} for official {brand} BIOS packages."
+            ));
+        } else if extract_msi_board_code(&id.motherboard_model).is_none() {
+            bios.release_notes = Some(format!(
+                "Check {sup_label} for official {brand} BIOS updates and flash safely from inside UEFI BIOS."
+            ));
+        }
+    }
+
+    // On non-MS-7D99 boards (e.g. Acer laptops), hide board-specific MS-7D99 items that aren't present
+    if extract_msi_board_code(&id.motherboard_model).as_deref() != Some("7D99") {
+        rep.items
+            .retain(|i| i.kind == UpdateKind::Bios || i.installed_version != "Not detected");
+    }
+    rep
+}
+
 /// Scans currently installed motherboard BIOS and key hardware drivers in pure Rust (<15 ms).
 pub fn scan_installed_drivers(board_model: &str, bios_version: &str, bios_date: &str) -> DriverAuditReport {
+    let is_msi = extract_msi_board_code(board_model).is_some();
     let mut items = vec![DriverItem {
         kind: UpdateKind::Bios,
         device_name: format!("{board_model}"),
@@ -354,7 +397,7 @@ pub fn scan_installed_drivers(board_model: &str, bios_version: &str, bios_date: 
         latest_version: None,
         latest_date: None,
         latest_size_mb: None,
-        source_name: "MSI Official".into(),
+        source_name: if is_msi { "MSI Official".into() } else { "UEFI / Manufacturer".into() },
         download_url: Some(MSI_SUPPORT_URL.to_string()),
         release_notes: Some("Always update BIOS safely using a FAT32 USB drive and M-Flash inside BIOS — never flash BIOS from Windows.".into()),
         status: UpdateStatus::NotChecked,
@@ -363,7 +406,7 @@ pub fn scan_installed_drivers(board_model: &str, bios_version: &str, bios_date: 
     #[cfg(windows)]
     {
         let targets: [(UpdateKind, &str, &str, &str, &str); 7] = [
-            (UpdateKind::Gpu, "NVIDIA GeForce RTX 4070 Ti SUPER", "VEN_10DE&DEV_2705", "NVIDIA Official", NVIDIA_DRIVERS_PAGE_URL),
+            (UpdateKind::Gpu, "NVIDIA Graphics", "VEN_10DE", "NVIDIA Official", NVIDIA_DRIVERS_PAGE_URL),
             (UpdateKind::Wifi, "Intel Wi-Fi 6E AX211", "VEN_8086&DEV_7A70", "Microsoft WHQL", MSI_SUPPORT_URL),
             (UpdateKind::Lan, "Realtek Gaming 2.5GbE LAN", "VEN_10EC&DEV_8125", "Microsoft WHQL", MSI_SUPPORT_URL),
             (UpdateKind::Bluetooth, "Intel Wireless Bluetooth", "VID_8087&PID_0033", "Microsoft WHQL", MSI_SUPPORT_URL),
@@ -418,11 +461,16 @@ pub fn scan_installed_drivers(board_model: &str, bios_version: &str, bios_date: 
     DriverAuditReport {
         board_model: board_model.to_string(),
         bios_version: bios_version.trim().to_string(),
+        vendor_brand: if is_msi { "MSI".into() } else { "System".into() },
+        system_model: String::new(),
+        is_laptop: false,
+        support_label: if is_msi { "MSI Support Page".into() } else { "Manufacturer Support".into() },
+        support_url: MSI_SUPPORT_URL.to_string(),
         items,
         online_checked: false,
         firewall_blocked: false,
         last_checked_at: None,
-        online_check_note: "Click 'Check for Updates' to compare against official MSI, NVIDIA & Microsoft catalogs.".into(),
+        online_check_note: "Click 'Check for Updates' to compare against official manufacturer, NVIDIA & Microsoft catalogs.".into(),
         last_backup_dir: None,
     }
 }
@@ -574,12 +622,40 @@ fn url_encode(s: &str) -> String {
 /// - GPU:  `gfwsl.geforce.com` (official NVIDIA Game Ready Driver API)
 /// - Board drivers: `catalog.update.microsoft.com` (official Microsoft WHQL Catalog)
 pub fn check_all_online_updates(report: &mut DriverAuditReport) {
-    let board_code = extract_msi_board_code(&report.board_model);
+    let msi_board_code = extract_msi_board_code(&report.board_model);
     let installed_bios = report.bios_version.clone();
+    let vendor_brand = report.vendor_brand.clone();
+    let system_model = report.system_model.clone();
+    let support_label = if report.support_label.is_empty() {
+        "Manufacturer Support".to_string()
+    } else {
+        report.support_label.clone()
+    };
+    let support_url = if report.support_url.is_empty() {
+        MSI_SUPPORT_URL.to_string()
+    } else {
+        report.support_url.clone()
+    };
 
-    // 1. Spawn BIOS probe + NVIDIA check + Microsoft WHQL Catalog checks in parallel!
-    let bios_handle = thread::spawn(move || check_msi_bios_cdn(&board_code, &installed_bios));
-    let gpu_handle = thread::spawn(check_nvidia_official_api);
+    // 1. Spawn BIOS probe (MSI CDN for MSI boards; Microsoft Update Catalog UEFI firmware for Acer/others)
+    let bios_handle = thread::spawn(move || {
+        if let Some(code) = msi_board_code {
+            check_msi_bios_cdn(&code, &installed_bios)
+        } else {
+            check_generic_oem_bios_catalog(
+                &vendor_brand,
+                &system_model,
+                &installed_bios,
+                &support_label,
+                &support_url,
+            )
+        }
+    });
+    let has_nvidia_gpu = report
+        .items
+        .iter()
+        .any(|i| i.kind == UpdateKind::Gpu && i.installed_version != "Not detected");
+    let gpu_handle = has_nvidia_gpu.then(|| thread::spawn(check_nvidia_official_api));
 
     let mut catalog_handles = Vec::new();
     for item in &report.items {
@@ -631,8 +707,8 @@ pub fn check_all_online_updates(report: &mut DriverAuditReport) {
         }
     }
 
-    // Apply NVIDIA GPU result
-    if let Ok(gpu_res) = gpu_handle.join() {
+    // Apply NVIDIA GPU result (only when an NVIDIA GPU is detected)
+    if let Some(Ok(gpu_res)) = gpu_handle.map(|h| h.join()) {
         if let Some(item) = report.items.iter_mut().find(|i| i.kind == UpdateKind::Gpu) {
             match gpu_res {
                 Ok(info) => {
@@ -695,20 +771,64 @@ pub fn check_all_online_updates(report: &mut DriverAuditReport) {
     report.firewall_blocked = firewall_blocked && checked_ok == 0;
     report.last_checked_at = Some(chrono::Local::now().format("%I:%M %p").to_string());
     let updates = report.updates_available_count();
+    let vendor_tag = if report.vendor_brand.is_empty() { "Manufacturer" } else { &report.vendor_brand };
     report.online_check_note = if report.firewall_blocked {
         "Your firewall (e.g. simplewall) blocked TotalControl.exe from checking online. Allow TotalControl.exe in your firewall, then click Check for Updates.".into()
     } else if checked_ok == 0 {
         "Could not reach online update servers — check your internet connection and try again.".into()
     } else if updates == 0 && checked_err == 0 {
-        "All drivers and BIOS are up to date with official MSI, NVIDIA & Microsoft catalogs.".into()
+        format!("All drivers and BIOS are up to date with official {vendor_tag}, NVIDIA & Microsoft catalogs.")
     } else if updates > 0 {
         format!(
-            "Found {updates} update{} available across official MSI, NVIDIA & Microsoft catalogs.",
+            "Found {updates} update{} available across official {vendor_tag}, NVIDIA & Microsoft catalogs.",
             if updates == 1 { "" } else { "s" }
         )
     } else {
         format!("Checked {checked_ok} components ({checked_err} could not be reached right now).")
     };
+}
+
+/// Probes Microsoft's official WHQL Update Catalog for OEM UEFI System Firmware capsules
+/// (used on Acer, ASUS, Lenovo, Dell, HP laptops & boards). Falls back cleanly to the official
+/// manufacturer support page if no Windows Update firmware capsule is published for that model.
+fn check_generic_oem_bios_catalog(
+    vendor_brand: &str,
+    system_model: &str,
+    installed_bios: &str,
+    support_label: &str,
+    support_url: &str,
+) -> Result<OnlineVersionInfo, String> {
+    let query = if !system_model.trim().is_empty() && vendor_brand != "System" {
+        format!("{vendor_brand} {} Firmware", system_model.trim())
+    } else if vendor_brand != "System" {
+        format!("{vendor_brand} System Firmware")
+    } else {
+        return Ok(OnlineVersionInfo {
+            version: installed_bios.to_string(),
+            date: None,
+            size_mb: None,
+            download_url: Some(support_url.to_string()),
+            notes: Some(format!("Check {support_label} for official BIOS releases.")),
+        });
+    };
+
+    match check_ms_update_catalog(&query) {
+        Ok(mut info) => {
+            if info.download_url.is_none() {
+                info.download_url = Some(support_url.to_string());
+            }
+            Ok(info)
+        }
+        Err(_) => Ok(OnlineVersionInfo {
+            version: installed_bios.to_string(),
+            date: None,
+            size_mb: None,
+            download_url: Some(support_url.to_string()),
+            notes: Some(format!(
+                "No newer Windows Update UEFI firmware capsule found. Check {support_label} for manual {vendor_brand} BIOS downloads."
+            )),
+        }),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1029,7 +1149,8 @@ mod tests {
         assert_eq!(next_msi_bios_code("AD").as_deref(), Some("AE"));
         assert_eq!(next_msi_bios_code("A9").as_deref(), Some("AA"));
         assert_eq!(next_msi_bios_code("AZ").as_deref(), Some("B0"));
-        assert_eq!(extract_msi_board_code("PRO B760M-A WIFI (MS-7D99)"), "7D99");
+        assert_eq!(extract_msi_board_code("PRO B760M-A WIFI (MS-7D99)").as_deref(), Some("7D99"));
+        assert_eq!(extract_msi_board_code("Jimny_ADH"), None);
     }
 
     #[test]

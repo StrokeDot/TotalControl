@@ -1,4 +1,4 @@
-use crate::core::hardware::{DetectedRamStick, ServiceConflicts, SystemIdentity};
+use crate::core::hardware::{ChassisKind, DetectedRamStick, ServiceConflicts, SystemIdentity};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Default)]
@@ -200,6 +200,16 @@ pub fn read_system_identity() -> SystemIdentity {
     }
     #[cfg(windows)]
     {
+        if let Some(v) = read_reg_string(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemManufacturer") {
+            if !v.is_empty() {
+                id.system_vendor = v;
+            }
+        }
+        if let Some(v) = read_reg_string(r"HARDWARE\DESCRIPTION\System\BIOS", "SystemProductName") {
+            if !v.is_empty() {
+                id.system_model = v;
+            }
+        }
         if let Some(v) = read_reg_string(r"HARDWARE\DESCRIPTION\System\BIOS", "BaseBoardManufacturer") {
             if !v.is_empty() {
                 id.motherboard_vendor = v;
@@ -233,7 +243,12 @@ pub fn read_system_identity() -> SystemIdentity {
                 id.cpu_name = v;
             }
         }
-        id.ram_sticks = detect_installed_ram_sticks();
+        if let Some(v) = detect_primary_gpu_name() {
+            id.gpu_name = v;
+        }
+        let (chassis, sticks) = detect_smbios_hardware();
+        id.chassis = chassis;
+        id.ram_sticks = sticks;
     }
     id
 }
@@ -372,6 +387,7 @@ pub fn parse_smbios_ram_sticks(raw_rsmb: &[u8]) -> Vec<DetectedRamStick> {
                 } else {
                     0
                 };
+                let is_sodimm = formatted[0x0E] == 0x0D;
                 sticks.push(DetectedRamStick {
                     slot_name: clean_slot_name(&raw_locator),
                     raw_locator,
@@ -380,6 +396,7 @@ pub fn parse_smbios_ram_sticks(raw_rsmb: &[u8]) -> Vec<DetectedRamStick> {
                     memory_type: mem_type,
                     capacity_gb: ((size_mb as f32) / 1024.0).round().max(1.0) as u32,
                     speed_mts,
+                    is_sodimm,
                 });
             }
         }
@@ -393,28 +410,114 @@ pub fn parse_smbios_ram_sticks(raw_rsmb: &[u8]) -> Vec<DetectedRamStick> {
     sticks
 }
 
-/// Reads physically installed RAM modules directly from the motherboard's SMBIOS table
-/// (pure Win32 `GetSystemFirmwareTable(RSMB)`, instant, no admin or subprocess needed).
-pub fn detect_installed_ram_sticks() -> Vec<DetectedRamStick> {
+/// Parses SMBIOS Type 3 (System Enclosure / Chassis) to classify Desktop Tower vs Laptop.
+pub fn parse_smbios_chassis(raw_rsmb: &[u8]) -> Option<ChassisKind> {
+    if raw_rsmb.len() < 8 {
+        return None;
+    }
+    let table_len = u32::from_le_bytes([raw_rsmb[4], raw_rsmb[5], raw_rsmb[6], raw_rsmb[7]]) as usize;
+    let table_end = (8 + table_len).min(raw_rsmb.len());
+    let mut pos = 8usize;
+
+    while pos + 4 <= table_end {
+        let stype = raw_rsmb[pos];
+        let slen = raw_rsmb[pos + 1] as usize;
+        if slen < 4 || pos + slen > table_end {
+            break;
+        }
+        let formatted = &raw_rsmb[pos..pos + slen];
+        let str_start = pos + slen;
+        let mut next_pos = str_start;
+        while next_pos + 1 < table_end {
+            if raw_rsmb[next_pos] == 0 && raw_rsmb[next_pos + 1] == 0 {
+                next_pos += 2;
+                break;
+            }
+            next_pos += 1;
+        }
+
+        // Type 3 = System Enclosure; byte 0x05 bits 6..0 = Chassis Type
+        if stype == 3 && slen >= 6 {
+            let code = formatted[0x05] & 0x7F;
+            return match code {
+                // Portable (8), Laptop (9), Notebook (10), Hand Held (11), Sub Notebook (14),
+                // Tablet (30), Convertible (31), Detachable (32)
+                8 | 9 | 10 | 11 | 14 | 30 | 31 | 32 => Some(ChassisKind::Laptop),
+                // Desktop (3), Low Profile (4), Mini Tower (6), Tower (7), All-in-One (13), Mini PC (35)
+                3 | 4 | 6 | 7 | 13 | 15 | 24 | 35 => Some(ChassisKind::DesktopTower),
+                _ => None,
+            };
+        }
+
+        if stype == 127 || next_pos <= pos {
+            break;
+        }
+        pos = next_pos;
+    }
+    None
+}
+
+#[cfg(windows)]
+fn detect_primary_gpu_name() -> Option<String> {
+    // Prefer discrete NVIDIA/AMD GPU if multiple adapters exist (e.g. Optimus laptop with Intel + RTX).
+    let mut best: Option<String> = None;
+    for idx in 0..4 {
+        let key = format!(
+            r"SYSTEM\CurrentControlSet\Control\Class\{{4d36e968-e325-11ce-bfc1-08002be10318}}\{idx:04}"
+        );
+        if let Some(desc) = read_reg_string(&key, "DriverDesc") {
+            if desc.is_empty() || desc.to_ascii_uppercase().contains("BASIC DISPLAY") {
+                continue;
+            }
+            let up = desc.to_ascii_uppercase();
+            if up.contains("NVIDIA") || up.contains("RADEON RX") {
+                return Some(desc);
+            }
+            if best.is_none() {
+                best = Some(desc);
+            }
+        }
+    }
+    best
+}
+
+/// Reads both chassis form factor (SMBIOS Type 3) and installed RAM modules (SMBIOS Type 17)
+/// in a single pure-Win32 `GetSystemFirmwareTable(RSMB)` call.
+pub fn detect_smbios_hardware() -> (ChassisKind, Vec<DetectedRamStick>) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::SystemInformation::GetSystemFirmwareTable;
         const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
         let needed = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
         if needed < 8 || needed > 4 * 1024 * 1024 {
-            return Vec::new();
+            return (ChassisKind::DesktopTower, Vec::new());
         }
         let mut buf = vec![0u8; needed as usize];
         let written = unsafe { GetSystemFirmwareTable(RSMB, 0, buf.as_mut_ptr(), needed) };
         if written < 8 {
-            return Vec::new();
+            return (ChassisKind::DesktopTower, Vec::new());
         }
-        parse_smbios_ram_sticks(&buf[..written as usize])
+        let slice = &buf[..written as usize];
+        let sticks = parse_smbios_ram_sticks(slice);
+        let chassis = parse_smbios_chassis(slice).unwrap_or_else(|| {
+            if sticks.iter().any(|s| s.is_sodimm) {
+                ChassisKind::Laptop
+            } else {
+                ChassisKind::DesktopTower
+            }
+        });
+        (chassis, sticks)
     }
     #[cfg(not(windows))]
     {
-        Vec::new()
+        (ChassisKind::DesktopTower, Vec::new())
     }
+}
+
+/// Reads physically installed RAM modules directly from the motherboard's SMBIOS table
+/// (pure Win32 `GetSystemFirmwareTable(RSMB)`, instant, no admin or subprocess needed).
+pub fn detect_installed_ram_sticks() -> Vec<DetectedRamStick> {
+    detect_smbios_hardware().1
 }
 
 #[cfg(windows)]
@@ -586,5 +689,65 @@ mod tests {
         // Also check live PC SMBIOS table returns populated sticks cleanly
         let live = detect_installed_ram_sticks();
         assert!(!live.is_empty(), "live PC must report at least 1 installed RAM stick");
+    }
+
+    #[test]
+    fn detects_laptop_chassis_sodimm_and_acer_vendor_cleanly() {
+        use crate::core::hardware::{CpuVendor, GpuVendor, RamFormFactor};
+
+        // Synthetic RSMB with Type 3 Notebook (code 10) + Type 17 SO-DIMM (form factor 0x0D)
+        let mut raw = vec![0u8; 8];
+        let mut table = Vec::new();
+
+        // Type 3: Notebook (0x0A)
+        let mut t3 = vec![0u8; 0x09];
+        t3[0] = 3;
+        t3[1] = 0x09;
+        t3[5] = 10; // Notebook
+        table.extend_from_slice(&t3);
+        table.extend_from_slice(&[0, 0]);
+
+        // Type 17: 16 GB DDR5 SO-DIMM (form factor 0x0D at offset 0x0E)
+        let mut t17 = vec![0u8; 0x22];
+        t17[0] = 17;
+        t17[1] = 0x22;
+        t17[0x0C..0x0E].copy_from_slice(&16384u16.to_le_bytes());
+        t17[0x0E] = 0x0D; // SODIMM
+        t17[0x10] = 1;
+        t17[0x12] = 0x22; // DDR5
+        t17[0x20..0x22].copy_from_slice(&5600u16.to_le_bytes());
+        table.extend_from_slice(&t17);
+        table.extend_from_slice(b"DIMM0\0\0");
+
+        let len = table.len() as u32;
+        raw[4..8].copy_from_slice(&len.to_le_bytes());
+        raw.extend_from_slice(&table);
+
+        assert_eq!(parse_smbios_chassis(&raw), Some(ChassisKind::Laptop));
+        let sticks = parse_smbios_ram_sticks(&raw);
+        assert_eq!(sticks.len(), 1);
+        assert!(sticks[0].is_sodimm);
+
+        let acer = SystemIdentity {
+            computer_name: "WIFE-LAPTOP".into(),
+            chassis: ChassisKind::Laptop,
+            system_vendor: "Acer".into(),
+            system_model: "Nitro AN515-58".into(),
+            motherboard_vendor: "ADL".into(),
+            motherboard_model: "Jimny_ADH".into(),
+            motherboard_rev: "V2.10".into(),
+            bios_version: "V2.10".into(),
+            bios_date: "03/15/2025".into(),
+            cpu_name: "12th Gen Intel(R) Core(TM) i7-12700H".into(),
+            gpu_name: "NVIDIA GeForce RTX 3060 Laptop GPU".into(),
+            ram_sticks: sticks,
+        };
+        assert_eq!(acer.cpu_vendor(), CpuVendor::Intel);
+        assert_eq!(acer.gpu_vendor_from(None), GpuVendor::Nvidia);
+        assert_eq!(acer.ram_form_factor(), RamFormFactor::SoDimm);
+        assert_eq!(acer.vendor_brand(), "Acer");
+        assert_eq!(acer.support_page_info().0, "Acer Support Page");
+        assert!(acer.short_board_label().contains("Nitro"));
+        assert!(acer.short_cpu_label().contains("i7-12700H"));
     }
 }

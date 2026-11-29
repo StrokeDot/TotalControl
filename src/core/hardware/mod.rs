@@ -49,6 +49,34 @@ impl ServiceConflicts {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ChassisKind {
+    #[default]
+    DesktopTower,
+    Laptop,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CpuVendor {
+    Intel,
+    Amd,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum GpuVendor {
+    Nvidia,
+    Amd,
+    Intel,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RamFormFactor {
+    Dimm,
+    SoDimm,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DetectedRamStick {
     pub slot_name: String,
@@ -58,6 +86,8 @@ pub struct DetectedRamStick {
     pub memory_type: String,
     pub capacity_gb: u32,
     pub speed_mts: u32,
+    #[serde(default)]
+    pub is_sodimm: bool,
 }
 
 impl DetectedRamStick {
@@ -76,6 +106,12 @@ impl DetectedRamStick {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemIdentity {
     pub computer_name: String,
+    #[serde(default)]
+    pub chassis: ChassisKind,
+    #[serde(default)]
+    pub system_vendor: String,
+    #[serde(default)]
+    pub system_model: String,
     pub motherboard_vendor: String,
     pub motherboard_model: String,
     pub motherboard_rev: String,
@@ -88,6 +124,172 @@ pub struct SystemIdentity {
 }
 
 impl SystemIdentity {
+    pub fn cpu_vendor(&self) -> CpuVendor {
+        let up = self.cpu_name.to_ascii_uppercase();
+        if up.contains("INTEL") || up.contains("CORE") || up.contains("PENTIUM") || up.contains("CELERON") || up.contains("XEON") {
+            CpuVendor::Intel
+        } else if up.contains("AMD") || up.contains("RYZEN") || up.contains("ATHLON") || up.contains("THREADRIPPER") {
+            CpuVendor::Amd
+        } else {
+            CpuVendor::Other
+        }
+    }
+
+    pub fn gpu_vendor_from(&self, live_gpu_name: Option<&str>) -> GpuVendor {
+        let name = live_gpu_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.gpu_name);
+        let up = name.to_ascii_uppercase();
+        if up.contains("NVIDIA") || up.contains("GEFORCE") || up.contains("RTX") || up.contains("GTX") || up.contains("QUADRO") {
+            GpuVendor::Nvidia
+        } else if up.contains("AMD") || up.contains("RADEON") {
+            GpuVendor::Amd
+        } else if up.contains("INTEL") || up.contains("ARC") || up.contains("IRIS") || up.contains("UHD") {
+            GpuVendor::Intel
+        } else {
+            GpuVendor::Other
+        }
+    }
+
+    pub fn ram_form_factor(&self) -> RamFormFactor {
+        if self.ram_sticks.iter().any(|s| s.is_sodimm) {
+            RamFormFactor::SoDimm
+        } else if self.chassis == ChassisKind::Laptop && self.ram_sticks.is_empty() {
+            RamFormFactor::SoDimm
+        } else if self.chassis == ChassisKind::Laptop
+            && self
+                .ram_sticks
+                .iter()
+                .any(|s| s.memory_type.starts_with("LP") || s.raw_locator.to_ascii_uppercase().contains("SODIMM"))
+        {
+            RamFormFactor::SoDimm
+        } else {
+            RamFormFactor::Dimm
+        }
+    }
+
+    pub fn vendor_brand(&self) -> &'static str {
+        let combined = format!(
+            "{} {} {} {}",
+            self.system_vendor, self.motherboard_vendor, self.system_model, self.motherboard_model
+        )
+        .to_ascii_uppercase();
+        if combined.contains("MICRO-STAR") || combined.contains("MSI") || combined.contains("MS-7") {
+            "MSI"
+        } else if combined.contains("ACER") {
+            "Acer"
+        } else if combined.contains("ASUSTEK") || combined.contains("ASUS") || combined.contains("ROG") {
+            "ASUS"
+        } else if combined.contains("GIGABYTE") || combined.contains("AORUS") {
+            "Gigabyte"
+        } else if combined.contains("LENOVO") || combined.contains("THINKPAD") {
+            "Lenovo"
+        } else if combined.contains("DELL") || combined.contains("ALIENWARE") {
+            "Dell"
+        } else if combined.contains("HP") || combined.contains("HEWLETT") || combined.contains("OMEN") {
+            "HP"
+        } else if combined.contains("ASROCK") {
+            "ASRock"
+        } else {
+            "System"
+        }
+    }
+
+    pub fn support_page_info(&self) -> (&'static str, String) {
+        match self.vendor_brand() {
+            "MSI" => {
+                if self.motherboard_model.to_ascii_uppercase().contains("7D99") {
+                    (
+                        "MSI Support Page",
+                        "https://www.msi.com/Motherboard/PRO-B760M-A-WIFI/support".into(),
+                    )
+                } else {
+                    ("MSI Support Page", "https://www.msi.com/support".into())
+                }
+            }
+            "Acer" => (
+                "Acer Support Page",
+                "https://www.acer.com/us-en/support/drivers-and-manuals".into(),
+            ),
+            "ASUS" => ("ASUS Support Page", "https://www.asus.com/support/download-center/".into()),
+            "Gigabyte" => ("Gigabyte Support Page", "https://www.gigabyte.com/Support".into()),
+            "Lenovo" => ("Lenovo Support Page", "https://pcsupport.lenovo.com/".into()),
+            "Dell" => ("Dell Support Page", "https://www.dell.com/support/home/".into()),
+            "HP" => ("HP Support Page", "https://support.hp.com/drivers".into()),
+            "ASRock" => ("ASRock Support Page", "https://www.asrock.com/support/index.asp".into()),
+            _ => ("Manufacturer Support", "https://www.catalog.update.microsoft.com/".into()),
+        }
+    }
+
+    /// Short compact CPU name for the top strip (e.g. `"i7-14700KF"`, `"Ryzen 7 7800X3D"`, `"i7-12700H"`).
+    pub fn short_cpu_label(&self) -> String {
+        let cleaned = self
+            .cpu_name
+            .replace("(R)", "")
+            .replace("(TM)", "")
+            .replace("Intel", "")
+            .replace("AMD", "")
+            .replace("Processor", "")
+            .replace("CPU", "");
+        let compact: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        let trimmed = compact.split('@').next().unwrap_or(&compact).trim();
+        // Strip leading "12th Gen " / "13th Gen " / "14th Gen " prefix
+        let trimmed = if let Some(idx) = trimmed.find(" Gen ") {
+            trimmed[idx + 5..].trim()
+        } else {
+            trimmed
+        };
+        let trimmed = trimmed.strip_prefix("Core ").unwrap_or(trimmed).trim();
+        if trimmed.is_empty() {
+            "CPU".into()
+        } else if trimmed.len() > 22 {
+            format!("{}…", &trimmed[..21])
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    /// Short board or laptop model label (e.g. `"MS-7D99"` on PANDORA or `"Acer Nitro AN515"` on a laptop).
+    pub fn short_board_label(&self) -> String {
+        // On MSI boards with `(MS-XXXX)`, extract the crisp model code
+        let up = self.motherboard_model.to_ascii_uppercase();
+        if let Some(idx) = up.find("MS-") {
+            let code: String = self.motherboard_model[idx..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect();
+            if code.len() >= 6 {
+                return code;
+            }
+        }
+        // On laptops, prefer the friendly system model (e.g. "Nitro AN515-58" or "Aspire A515")
+        let candidate = if self.chassis == ChassisKind::Laptop
+            && !self.system_model.trim().is_empty()
+            && !self.system_model.eq_ignore_ascii_case("System Product Name")
+            && !self.system_model.eq_ignore_ascii_case("To be filled by O.E.M.")
+        {
+            let brand = self.vendor_brand();
+            if self.system_model.to_ascii_uppercase().contains(&brand.to_ascii_uppercase()) || brand == "System" {
+                self.system_model.trim().to_string()
+            } else {
+                format!("{brand} {}", self.system_model.trim())
+            }
+        } else if !self.motherboard_model.trim().is_empty() {
+            self.motherboard_model.trim().to_string()
+        } else {
+            self.vendor_brand().to_string()
+        };
+        if candidate.len() > 18 {
+            format!("{}…", &candidate[..17])
+        } else {
+            candidate
+        }
+    }
+
+    pub fn short_hardware_subtitle(&self) -> String {
+        format!("{} · {}", self.short_board_label(), self.short_cpu_label())
+    }
+
     /// Short summary string built directly from the motherboard's SMBIOS memory table.
     pub fn ram_kit_summary(&self) -> String {
         if self.ram_sticks.is_empty() {
@@ -125,13 +327,16 @@ impl Default for SystemIdentity {
     fn default() -> Self {
         Self {
             computer_name: "My PC".into(),
-            motherboard_vendor: "MSI".into(),
-            motherboard_model: "PRO B760M-A WIFI (MS-7D99)".into(),
-            motherboard_rev: "2.0".into(),
-            bios_version: "A.D0".into(),
-            bios_date: "08/02/2025".into(),
-            cpu_name: "Intel Core i7-14700KF".into(),
-            gpu_name: "NVIDIA GeForce RTX 4070 Ti SUPER".into(),
+            chassis: ChassisKind::DesktopTower,
+            system_vendor: String::new(),
+            system_model: String::new(),
+            motherboard_vendor: String::new(),
+            motherboard_model: "Motherboard".into(),
+            motherboard_rev: String::new(),
+            bios_version: "Unknown".into(),
+            bios_date: String::new(),
+            cpu_name: "Processor".into(),
+            gpu_name: String::new(),
             ram_sticks: Vec::new(),
         }
     }

@@ -16,7 +16,9 @@ use crate::core::updater::{self, UpdateInfo};
 use crate::ui::icons::{IconKind, paint_icon};
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, vec2};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -95,7 +97,7 @@ pub struct TotalControlApp {
     pub toast: Option<(String, Instant)>,
     pub new_profile_name: String,
     pub hidden_to_tray: bool,
-    pub allow_exit: bool,
+    pub allow_exit: Arc<AtomicBool>,
     pub tray: SystemTray,
     last_frame: Instant,
     last_poll: Instant,
@@ -127,21 +129,33 @@ impl TotalControlApp {
             p.sync_ram_stick_count(detected_ram);
         }
         let initial_mode = config.active_profile().cooling_mode;
-        let tray = SystemTray::start(cc.egui_ctx.clone(), initial_mode, start_minimized);
+        let allow_exit = Arc::new(AtomicBool::new(false));
+        let tray = SystemTray::start(
+            cc.egui_ctx.clone(),
+            initial_mode,
+            start_minimized,
+            Arc::clone(&allow_exit),
+        );
         if start_minimized {
             cc.egui_ctx
                 .send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
         let id = &snapshot.identity;
+        let (sup_lbl, sup_url) = id.support_page_info();
         let driver_report = DriverAuditReport {
             board_model: id.motherboard_model.clone(),
             bios_version: id.bios_version.clone(),
+            vendor_brand: id.vendor_brand().into(),
+            system_model: id.system_model.clone(),
+            is_laptop: id.chassis == crate::core::hardware::ChassisKind::Laptop,
+            support_label: sup_lbl.into(),
+            support_url: sup_url,
             items: Vec::new(),
             online_checked: false,
             firewall_blocked: false,
             last_checked_at: None,
-            online_check_note: "Checking official MSI, NVIDIA & Microsoft update catalogs in background...".into(),
+            online_check_note: "Checking official manufacturer, NVIDIA & Microsoft update catalogs in background...".into(),
             last_backup_dir: None,
         };
 
@@ -169,7 +183,7 @@ impl TotalControlApp {
             toast: None,
             new_profile_name: String::new(),
             hidden_to_tray: start_minimized,
-            allow_exit: false,
+            allow_exit,
             tray,
             last_frame: Instant::now(),
             last_poll: Instant::now(),
@@ -185,7 +199,7 @@ impl TotalControlApp {
     }
 
     pub fn request_full_quit(&mut self, ctx: &egui::Context) {
-        self.allow_exit = true;
+        self.allow_exit.store(true, Ordering::SeqCst);
         self.hidden_to_tray = false;
         self.tray.set_hidden(false);
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -387,13 +401,11 @@ impl TotalControlApp {
             return;
         }
         self.checking_drivers = true;
-        let board = self.snapshot.identity.motherboard_model.clone();
-        let bios = self.snapshot.identity.bios_version.clone();
-        let bios_date = self.snapshot.identity.bios_date.clone();
+        let identity = self.snapshot.identity.clone();
         let (tx, rx) = mpsc::channel();
         self.driver_check_rx = Some(rx);
         thread::spawn(move || {
-            let mut rep = driver_checker::scan_installed_drivers(&board, &bios, &bios_date);
+            let mut rep = driver_checker::scan_installed_drivers_for_identity(&identity);
             if check_online {
                 driver_checker::check_all_online_updates(&mut rep);
             }
@@ -511,7 +523,10 @@ impl eframe::App for TotalControlApp {
         self.handle_tray_commands(ctx);
 
         // Close button [X] hides Total Control to the System Tray so fans & Phone Monitor stay alive.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_exit && self.config.minimize_to_tray {
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_exit.load(Ordering::SeqCst)
+            && self.config.minimize_to_tray
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.hidden_to_tray = true;
@@ -855,8 +870,13 @@ impl TotalControlApp {
                     .size(11.0)
                     .color(theme::TEXT_MUTED),
             );
+            let footer_hw = if self.snapshot.pawnio_available {
+                format!("{} · PawnIO", self.snapshot.identity.short_board_label())
+            } else {
+                self.snapshot.identity.short_board_label()
+            };
             ui.label(
-                RichText::new("MS-7D99 · PawnIO")
+                RichText::new(footer_hw)
                     .size(11.0)
                     .color(theme::TEXT_MUTED),
             );

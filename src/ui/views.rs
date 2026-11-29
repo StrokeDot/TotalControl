@@ -767,10 +767,19 @@ pub fn render_drivers_page(app: &mut TotalControlApp, ui: &mut Ui) {
                     .as_deref()
                     .map(|t| format!(" · Checked at {t}"))
                     .unwrap_or_default();
+                let vendor_tag = if app.driver_report.vendor_brand.is_empty() {
+                    "Manufacturer"
+                } else {
+                    &app.driver_report.vendor_brand
+                };
+                let board_disp = if app.driver_report.is_laptop && !app.driver_report.system_model.trim().is_empty() {
+                    format!("{} ({})", app.driver_report.system_model.trim(), app.driver_report.board_model)
+                } else {
+                    app.driver_report.board_model.clone()
+                };
                 ui.label(
                     RichText::new(format!(
-                        "{} · Verified against official MSI, NVIDIA & Microsoft catalogs{checked_tail}",
-                        app.driver_report.board_model
+                        "{board_disp} · Verified against official {vendor_tag}, NVIDIA & Microsoft catalogs{checked_tail}",
                     ))
                     .size(12.0)
                     .color(TEXT_SECONDARY),
@@ -778,12 +787,22 @@ pub fn render_drivers_page(app: &mut TotalControlApp, ui: &mut Ui) {
             });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let msi_btn = egui::Button::new(RichText::new("MSI Support Page").size(12.0).color(TEXT_PRIMARY))
+                let sup_lbl = if app.driver_report.support_label.is_empty() {
+                    "Support Page"
+                } else {
+                    &app.driver_report.support_label
+                };
+                let sup_url = if app.driver_report.support_url.is_empty() {
+                    MSI_SUPPORT_URL
+                } else {
+                    &app.driver_report.support_url
+                };
+                let sup_btn = egui::Button::new(RichText::new(sup_lbl).size(12.0).color(TEXT_PRIMARY))
                     .fill(CARD_BG_ALT)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .corner_radius(CornerRadius::same(9));
-                if ui.add(msi_btn).clicked() {
-                    let _ = open::that(MSI_SUPPORT_URL);
+                if ui.add(sup_btn).clicked() {
+                    let _ = open::that(sup_url);
                 }
 
                 let check_lbl = if app.checking_drivers {

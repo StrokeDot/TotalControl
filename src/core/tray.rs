@@ -1,16 +1,17 @@
 //! Native Windows System Tray icon (`Shell_NotifyIconW`) + Single-Instance Guard.
 //!
-//! Runs a tiny hidden Win32 message-only window on a dedicated thread so:
+//! Designed with zero-deadlock Win32 message handling:
+//! - Never holds any `Mutex` across Win32 calls (`TrackPopupMenu`, `ShowWindow`, `SetForegroundWindow`).
 //! - Clicking `[X]` hides Total Control to the System Tray while keeping fan control, RGB, and Phone Monitor alive.
-//! - Left-clicking or double-clicking the tray icon immediately restores & focuses Total Control.
-//! - Right-clicking opens a clean context menu (Open, quick Cooling presets, Quit Total Control).
+//! - Left-click or double-click restores & focuses the main window directly via Win32 + egui viewport commands.
+//! - Right-click opens a responsive context menu (Open, quick Cooling presets, Quit Total Control).
+//! - Clicking Quit sets an atomic `allow_exit` flag and posts `WM_CLOSE` directly to the main window so exit always works.
 //! - Launching a second instance wakes the already-running tray instance instead of opening a duplicate.
-//! - A 1-second timer wakes `egui::Context` while hidden so fan curves & Phone Monitor never stall.
 
 use crate::core::engine::CoolingMode;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +22,7 @@ pub enum TrayCommand {
 }
 
 #[cfg(windows)]
-const TRAY_CLASS_NAME: &str = "TotalControlTrayWindowClass_v1";
+const TRAY_CLASS_NAME: &str = "TotalControlTrayWindowClass_v2";
 #[cfg(windows)]
 const MUTEX_NAME: &str = "Local\\TotalControl_SingleInstance_v1";
 
@@ -48,6 +49,30 @@ const CMD_MODE_BALANCED: u32 = 1013;
 const CMD_MODE_PERFORMANCE: u32 = 1014;
 #[cfg(windows)]
 const CMD_QUIT: u32 = 1099;
+
+fn mode_to_u8(mode: CoolingMode) -> u8 {
+    match mode {
+        CoolingMode::Quiet => 0,
+        CoolingMode::SteadySilent => 1,
+        CoolingMode::SteadyBalanced => 2,
+        CoolingMode::SteadyCool => 3,
+        CoolingMode::Balanced => 4,
+        CoolingMode::Performance => 5,
+        CoolingMode::Custom => 6,
+    }
+}
+
+fn u8_to_mode(v: u8) -> CoolingMode {
+    match v {
+        0 => CoolingMode::Quiet,
+        1 => CoolingMode::SteadySilent,
+        2 => CoolingMode::SteadyBalanced,
+        3 => CoolingMode::SteadyCool,
+        4 => CoolingMode::Balanced,
+        5 => CoolingMode::Performance,
+        _ => CoolingMode::Custom,
+    }
+}
 
 /// Holds the single-instance mutex for the lifetime of the process.
 pub struct SingleInstanceGuard {
@@ -110,13 +135,37 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+#[cfg(windows)]
+struct TrayShared {
+    egui_ctx: egui::Context,
+    tx: Mutex<Sender<TrayCommand>>,
+    hidden_flag: Arc<AtomicBool>,
+    allow_exit_flag: Arc<AtomicBool>,
+    tooltip_slot: Mutex<String>,
+    current_mode: AtomicU8,
+    taskbar_created_msg: std::sync::atomic::AtomicU32,
+    hicon_raw: AtomicIsize,
+    tray_hwnd_raw: AtomicIsize,
+}
+
+#[cfg(windows)]
+static TRAY_SHARED: OnceLock<Mutex<Option<Arc<TrayShared>>>> = OnceLock::new();
+
+#[cfg(windows)]
+fn get_shared() -> Option<Arc<TrayShared>> {
+    TRAY_SHARED
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.clone())
+}
+
 /// Manages the live Windows System Tray icon thread and bridges actions to `TotalControlApp`.
 pub struct SystemTray {
     rx: Receiver<TrayCommand>,
     hidden_flag: Arc<AtomicBool>,
-    tray_hwnd: Arc<AtomicIsize>,
-    tooltip_slot: Arc<std::sync::Mutex<String>>,
-    current_mode: Arc<std::sync::Mutex<CoolingMode>>,
+    allow_exit_flag: Arc<AtomicBool>,
+    #[cfg(windows)]
+    shared: Arc<TrayShared>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -125,24 +174,29 @@ impl SystemTray {
         egui_ctx: egui::Context,
         initial_mode: CoolingMode,
         initially_hidden: bool,
+        allow_exit_flag: Arc<AtomicBool>,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<TrayCommand>();
         let hidden_flag = Arc::new(AtomicBool::new(initially_hidden));
-        let tray_hwnd = Arc::new(AtomicIsize::new(0));
-        let tooltip_slot = Arc::new(std::sync::Mutex::new(format!(
-            "Total Control · {}",
-            initial_mode.label()
-        )));
-        let current_mode = Arc::new(std::sync::Mutex::new(initial_mode));
+
+        #[cfg(windows)]
+        let shared = Arc::new(TrayShared {
+            egui_ctx,
+            tx: Mutex::new(tx),
+            hidden_flag: Arc::clone(&hidden_flag),
+            allow_exit_flag: Arc::clone(&allow_exit_flag),
+            tooltip_slot: Mutex::new(format!("Total Control · {}", initial_mode.label())),
+            current_mode: AtomicU8::new(mode_to_u8(initial_mode)),
+            taskbar_created_msg: std::sync::atomic::AtomicU32::new(0),
+            hicon_raw: AtomicIsize::new(0),
+            tray_hwnd_raw: AtomicIsize::new(0),
+        });
 
         #[cfg(windows)]
         let thread = {
-            let hidden_c = Arc::clone(&hidden_flag);
-            let hwnd_c = Arc::clone(&tray_hwnd);
-            let tip_c = Arc::clone(&tooltip_slot);
-            let mode_c = Arc::clone(&current_mode);
+            let s = Arc::clone(&shared);
             Some(std::thread::spawn(move || {
-                run_win32_tray_loop(egui_ctx, tx, hidden_c, hwnd_c, tip_c, mode_c);
+                run_win32_tray_loop(s);
             }))
         };
         #[cfg(not(windows))]
@@ -154,9 +208,9 @@ impl SystemTray {
         Self {
             rx,
             hidden_flag,
-            tray_hwnd,
-            tooltip_slot,
-            current_mode,
+            allow_exit_flag,
+            #[cfg(windows)]
+            shared,
             thread,
         }
     }
@@ -166,43 +220,50 @@ impl SystemTray {
     }
 
     pub fn set_hidden(&self, hidden: bool) {
-        self.hidden_flag.store(hidden, Ordering::Relaxed);
+        self.hidden_flag.store(hidden, Ordering::SeqCst);
     }
 
     pub fn update_status(&self, mode: CoolingMode, tooltip: String) {
-        if let Ok(mut m) = self.current_mode.lock() {
-            *m = mode;
-        }
-        let changed = if let Ok(mut t) = self.tooltip_slot.lock() {
-            if *t != tooltip {
-                *t = tooltip;
-                true
+        #[cfg(windows)]
+        {
+            self.shared
+                .current_mode
+                .store(mode_to_u8(mode), Ordering::Relaxed);
+            let changed = if let Ok(mut t) = self.shared.tooltip_slot.lock() {
+                if *t != tooltip {
+                    *t = tooltip;
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
-            }
-        } else {
-            false
-        };
-        #[cfg(windows)]
-        if changed {
-            let raw = self.tray_hwnd.load(Ordering::Relaxed);
-            if raw != 0 {
-                unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        raw as windows_sys::Win32::Foundation::HWND,
-                        WM_UPDATE_TOOLTIP,
-                        0,
-                        0,
-                    );
+            };
+            if changed {
+                let raw = self.shared.tray_hwnd_raw.load(Ordering::Relaxed);
+                if raw != 0 {
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            raw as windows_sys::Win32::Foundation::HWND,
+                            WM_UPDATE_TOOLTIP,
+                            0,
+                            0,
+                        );
+                    }
                 }
             }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (mode, tooltip);
         }
     }
 
     pub fn shutdown(&mut self) {
+        let _ = &self.allow_exit_flag;
         #[cfg(windows)]
         {
-            let raw = self.tray_hwnd.swap(0, Ordering::SeqCst);
+            let raw = self.shared.tray_hwnd_raw.swap(0, Ordering::SeqCst);
             if raw != 0 {
                 unsafe {
                     windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
@@ -226,18 +287,72 @@ impl Drop for SystemTray {
     }
 }
 
-/// Brings the main Total Control window cleanly to the foreground on Windows.
+/// Finds THIS process's main `eframe` window (`Total Control`) even when hidden (`SW_HIDE`),
+/// excluding our hidden tray helper window.
+#[cfg(windows)]
+fn find_our_main_window(exclude_tray_hwnd: isize) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId,
+    };
+
+    struct SearchCtx {
+        target_pid: u32,
+        exclude_hwnd: isize,
+        found: isize,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam as *mut SearchCtx) };
+        if hwnd as isize == ctx.exclude_hwnd {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid != ctx.target_pid {
+            return 1;
+        }
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title == "Total Control" {
+                ctx.found = hwnd as isize;
+                return 0; // stop enumerating
+            }
+        }
+        1
+    }
+
+    let mut ctx = SearchCtx {
+        target_pid: std::process::id(),
+        exclude_hwnd: exclude_tray_hwnd,
+        found: 0,
+    };
+    unsafe {
+        EnumWindows(Some(enum_cb), (&mut ctx as *mut SearchCtx) as LPARAM);
+    }
+    if ctx.found != 0 {
+        Some(ctx.found as HWND)
+    } else {
+        None
+    }
+}
+
+/// Brings the main Total Control window cleanly to the foreground on Windows (even from hidden tray state).
 pub fn restore_main_window_win32() {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+            BringWindowToTop, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
         };
-        let title_w = to_wide("Total Control");
-        let hwnd = FindWindowW(std::ptr::null(), title_w.as_ptr());
-        if !hwnd.is_null() {
+        let tray_raw = get_shared()
+            .map(|s| s.tray_hwnd_raw.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        if let Some(hwnd) = find_our_main_window(tray_raw) {
             ShowWindow(hwnd, SW_SHOW);
             ShowWindow(hwnd, SW_RESTORE);
+            BringWindowToTop(hwnd);
             SetForegroundWindow(hwnd);
         }
     }
@@ -255,21 +370,6 @@ fn fill_tip_buf(dst: &mut [u16; 128], text: &str) {
         dst[i] = u;
     }
 }
-
-#[cfg(windows)]
-struct TrayProcState {
-    egui_ctx: egui::Context,
-    tx: Sender<TrayCommand>,
-    hidden_flag: Arc<AtomicBool>,
-    tooltip_slot: Arc<std::sync::Mutex<String>>,
-    current_mode: Arc<std::sync::Mutex<CoolingMode>>,
-    taskbar_created_msg: u32,
-    hicon_raw: isize,
-}
-
-#[cfg(windows)]
-static TRAY_STATE: std::sync::OnceLock<std::sync::Mutex<Option<TrayProcState>>> =
-    std::sync::OnceLock::new();
 
 #[cfg(windows)]
 unsafe fn add_or_modify_tray_icon(
@@ -313,9 +413,9 @@ unsafe fn show_tray_context_menu(
 ) -> Option<TrayCommand> {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, SetForegroundWindow,
-        SetMenuDefaultItem, TrackPopupMenu, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW, SetForegroundWindow,
+        SetMenuDefaultItem, TrackPopupMenu, MF_CHECKED, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN,
+        TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
     };
 
     let hmenu = unsafe { CreatePopupMenu() };
@@ -362,6 +462,8 @@ unsafe fn show_tray_context_menu(
     let mut pt = POINT { x: 0, y: 0 };
     unsafe {
         GetCursorPos(&mut pt);
+        // Per MSDN: SetForegroundWindow before TrackPopupMenu + PostMessage(WM_NULL) after
+        // ensures clicking outside the popup dismisses it reliably.
         SetForegroundWindow(hwnd);
     }
     let selected = unsafe {
@@ -375,7 +477,10 @@ unsafe fn show_tray_context_menu(
             std::ptr::null(),
         ) as u32
     };
-    unsafe { DestroyMenu(hmenu) };
+    unsafe {
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(hmenu);
+    }
 
     match selected {
         CMD_OPEN => Some(TrayCommand::ShowWindow),
@@ -390,20 +495,53 @@ unsafe fn show_tray_context_menu(
 }
 
 #[cfg(windows)]
-fn dispatch_tray_command(state: &TrayProcState, cmd: TrayCommand) {
-    let _ = state.tx.send(cmd);
-    if cmd == TrayCommand::ShowWindow {
-        state.hidden_flag.store(false, Ordering::Relaxed);
-        state
-            .egui_ctx
-            .send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        state
-            .egui_ctx
-            .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        state.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        restore_main_window_win32();
+fn dispatch_tray_command(
+    shared: &TrayShared,
+    tray_hwnd: windows_sys::Win32::Foundation::HWND,
+    cmd: TrayCommand,
+) {
+    if let Ok(tx) = shared.tx.lock() {
+        let _ = tx.send(cmd);
     }
-    state.egui_ctx.request_repaint();
+    match cmd {
+        TrayCommand::ShowWindow => {
+            shared.hidden_flag.store(false, Ordering::SeqCst);
+            restore_main_window_win32();
+            shared
+                .egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            shared
+                .egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            shared
+                .egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Focus);
+            shared.egui_ctx.request_repaint();
+        }
+        TrayCommand::SetCoolingMode(_) => {
+            shared.egui_ctx.request_repaint();
+        }
+        TrayCommand::QuitApp => {
+            shared.allow_exit_flag.store(true, Ordering::SeqCst);
+            shared.hidden_flag.store(false, Ordering::SeqCst);
+            unsafe { remove_tray_icon(tray_hwnd) };
+            // Wake main eframe loop AND post WM_CLOSE directly so Quit works even when window is SW_HIDE!
+            if let Some(main_hwnd) = find_our_main_window(tray_hwnd as isize) {
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        main_hwnd,
+                        windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                        0,
+                        0,
+                    );
+                }
+            }
+            shared
+                .egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Close);
+            shared.egui_ctx.request_repaint();
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -419,62 +557,58 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
     };
 
-    if let Some(lock) = TRAY_STATE.get() {
-        if let Ok(guard) = lock.lock() {
-            if let Some(state) = guard.as_ref() {
-                if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-                    let tip = state
-                        .tooltip_slot
-                        .lock()
-                        .map(|s| s.clone())
-                        .unwrap_or_else(|_| "Total Control".into());
-                    let hicon = state.hicon_raw as windows_sys::Win32::UI::WindowsAndMessaging::HICON;
-                    unsafe { add_or_modify_tray_icon(hwnd, NIM_ADD, hicon, &tip) };
+    // Clone the Arc and IMMEDIATELY drop the outer lock — NEVER hold a Mutex across Win32 calls!
+    if let Some(shared) = get_shared() {
+        let tb_msg = shared.taskbar_created_msg.load(Ordering::Relaxed);
+        if tb_msg != 0 && msg == tb_msg {
+            let tip = shared
+                .tooltip_slot
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_else(|_| "Total Control".into());
+            let hicon = shared.hicon_raw.load(Ordering::Relaxed)
+                as windows_sys::Win32::UI::WindowsAndMessaging::HICON;
+            unsafe { add_or_modify_tray_icon(hwnd, NIM_ADD, hicon, &tip) };
+            return 0;
+        }
+
+        match msg {
+            WM_TRAY_ICON => {
+                let ev = (lparam as u32) & 0xFFFF;
+                if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                    dispatch_tray_command(&shared, hwnd, TrayCommand::ShowWindow);
                     return 0;
                 }
-
-                match msg {
-                    WM_TRAY_ICON => {
-                        let ev = (lparam as u32) & 0xFFFF;
-                        if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-                            dispatch_tray_command(state, TrayCommand::ShowWindow);
-                            return 0;
-                        }
-                        if ev == WM_RBUTTONUP {
-                            let mode = state
-                                .current_mode
-                                .lock()
-                                .map(|m| *m)
-                                .unwrap_or(CoolingMode::Balanced);
-                            if let Some(cmd) = unsafe { show_tray_context_menu(hwnd, mode) } {
-                                dispatch_tray_command(state, cmd);
-                            }
-                            return 0;
-                        }
+                if ev == WM_RBUTTONUP {
+                    let mode = u8_to_mode(shared.current_mode.load(Ordering::Relaxed));
+                    if let Some(cmd) = unsafe { show_tray_context_menu(hwnd, mode) } {
+                        dispatch_tray_command(&shared, hwnd, cmd);
                     }
-                    WM_SHOW_EXISTING => {
-                        dispatch_tray_command(state, TrayCommand::ShowWindow);
-                        return 0;
-                    }
-                    WM_UPDATE_TOOLTIP => {
-                        let tip = state
-                            .tooltip_slot
-                            .lock()
-                            .map(|s| s.clone())
-                            .unwrap_or_else(|_| "Total Control".into());
-                        let hicon = state.hicon_raw as windows_sys::Win32::UI::WindowsAndMessaging::HICON;
-                        unsafe { add_or_modify_tray_icon(hwnd, NIM_MODIFY, hicon, &tip) };
-                        return 0;
-                    }
-                    WM_TIMER if wparam == TIMER_HIDDEN_HEARTBEAT => {
-                        if state.hidden_flag.load(Ordering::Relaxed) {
-                            state.egui_ctx.request_repaint();
-                        }
-                        return 0;
-                    }
-                    _ => {}
+                    return 0;
                 }
             }
+            WM_SHOW_EXISTING => {
+                dispatch_tray_command(&shared, hwnd, TrayCommand::ShowWindow);
+                return 0;
+            }
+            WM_UPDATE_TOOLTIP => {
+                let tip = shared
+                    .tooltip_slot
+                    .lock()
+                    .map(|s| s.clone())
+                    .unwrap_or_else(|_| "Total Control".into());
+                let hicon = shared.hicon_raw.load(Ordering::Relaxed)
+                    as windows_sys::Win32::UI::WindowsAndMessaging::HICON;
+                unsafe { add_or_modify_tray_icon(hwnd, NIM_MODIFY, hicon, &tip) };
+                return 0;
+            }
+            WM_TIMER if wparam == TIMER_HIDDEN_HEARTBEAT => {
+                if shared.hidden_flag.load(Ordering::Relaxed) {
+                    shared.egui_ctx.request_repaint();
+                }
+                return 0;
+            }
+            _ => {}
         }
     }
 
@@ -496,14 +630,7 @@ unsafe extern "system" fn tray_wnd_proc(
 }
 
 #[cfg(windows)]
-fn run_win32_tray_loop(
-    egui_ctx: egui::Context,
-    tx: Sender<TrayCommand>,
-    hidden_flag: Arc<AtomicBool>,
-    tray_hwnd_out: Arc<AtomicIsize>,
-    tooltip_slot: Arc<std::sync::Mutex<String>>,
-    current_mode: Arc<std::sync::Mutex<CoolingMode>>,
-) {
+fn run_win32_tray_loop(shared: Arc<TrayShared>) {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::NIM_ADD;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -525,7 +652,6 @@ fn run_win32_tray_loop(
         };
         RegisterClassW(&wc);
 
-        // Load embedded icon resource #1 (set by winresource in build.rs), fallback to app icon.
         let mut hicon = LoadImageW(
             hinstance,
             1usize as *const u16,
@@ -537,21 +663,15 @@ fn run_win32_tray_loop(
         if hicon.is_null() {
             hicon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
         }
+        shared.hicon_raw.store(hicon as isize, Ordering::SeqCst);
 
         let taskbar_msg_w = to_wide("TaskbarCreated");
-        let taskbar_created_msg = RegisterWindowMessageW(taskbar_msg_w.as_ptr());
+        let tb_msg = RegisterWindowMessageW(taskbar_msg_w.as_ptr());
+        shared.taskbar_created_msg.store(tb_msg, Ordering::SeqCst);
 
-        let cell = TRAY_STATE.get_or_init(|| std::sync::Mutex::new(None));
+        let cell = TRAY_SHARED.get_or_init(|| Mutex::new(None));
         if let Ok(mut slot) = cell.lock() {
-            *slot = Some(TrayProcState {
-                egui_ctx,
-                tx,
-                hidden_flag,
-                tooltip_slot: Arc::clone(&tooltip_slot),
-                current_mode,
-                taskbar_created_msg,
-                hicon_raw: hicon as isize,
-            });
+            *slot = Some(Arc::clone(&shared));
         }
 
         let hwnd = CreateWindowExW(
@@ -571,9 +691,10 @@ fn run_win32_tray_loop(
         if hwnd.is_null() {
             return;
         }
-        tray_hwnd_out.store(hwnd as isize, Ordering::SeqCst);
+        shared.tray_hwnd_raw.store(hwnd as isize, Ordering::SeqCst);
 
-        let initial_tip = tooltip_slot
+        let initial_tip = shared
+            .tooltip_slot
             .lock()
             .map(|s| s.clone())
             .unwrap_or_else(|_| "Total Control".into());
@@ -586,9 +707,29 @@ fn run_win32_tray_loop(
             DispatchMessageW(&msg);
         }
 
-        tray_hwnd_out.store(0, Ordering::SeqCst);
+        shared.tray_hwnd_raw.store(0, Ordering::SeqCst);
         if let Ok(mut slot) = cell.lock() {
             *slot = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cooling_mode_atomic_roundtrip_covers_all_modes() {
+        for m in [
+            CoolingMode::Quiet,
+            CoolingMode::SteadySilent,
+            CoolingMode::SteadyBalanced,
+            CoolingMode::SteadyCool,
+            CoolingMode::Balanced,
+            CoolingMode::Performance,
+            CoolingMode::Custom,
+        ] {
+            assert_eq!(u8_to_mode(mode_to_u8(m)), m);
         }
     }
 }

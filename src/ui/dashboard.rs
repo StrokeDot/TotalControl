@@ -190,55 +190,76 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
 
     let frame_resp = card_frame().show(ui, |ui| {
         ui.columns(5, |cols| {
-            // 1. PANDORA PC Card
-            cols[0].horizontal(|ui| {
-                let (tower_rect, _) = ui.allocate_exact_size(vec2(42.0, 46.0), egui::Sense::hover());
-                paint_icon(ui.painter(), tower_rect, IconKind::PcTower, NEON_CYAN);
-                ui.add_space(4.0);
+            // 1. System Chassis Card (auto-detects High Tower Desktop vs Laptop!)
+            cols[0].horizontal_centered(|ui| {
+                if s.identity.chassis == crate::core::hardware::ChassisKind::Laptop {
+                    let (lap_rect, _) = ui.allocate_exact_size(vec2(56.0, 52.0), egui::Sense::hover());
+                    crate::ui::icons::paint_laptop(ui.painter(), lap_rect);
+                } else {
+                    let (tower_rect, _) = ui.allocate_exact_size(vec2(46.0, 66.0), egui::Sense::hover());
+                    crate::ui::icons::paint_pc_tower(ui.painter(), tower_rect);
+                }
+                ui.add_space(6.0);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(&s.identity.computer_name).size(14.5).strong().color(TEXT_PRIMARY));
+                    ui.label(RichText::new(&s.identity.computer_name).size(15.0).strong().color(TEXT_PRIMARY));
                     ui.horizontal(|ui| {
                         paint_status_dot(ui, NEON_GREEN);
                         ui.label(RichText::new("Online").size(11.5).color(NEON_GREEN).strong());
                     });
-                    ui.label(RichText::new("MS-7D99 · i7-14700KF").size(10.0).color(TEXT_MUTED));
+                    ui.label(
+                        RichText::new(s.identity.short_hardware_subtitle())
+                            .size(10.0)
+                            .color(TEXT_MUTED),
+                    );
                 });
             });
 
-            // 2. CPU
+            // 2. CPU (bigger vendor-aware Intel/AMD CPU package!)
+            let cpu_vendor = s.identity.cpu_vendor();
+            let cpu_col = match cpu_vendor {
+                crate::core::hardware::CpuVendor::Amd => Color32::from_rgb(249, 115, 22),
+                _ => NEON_CYAN,
+            };
             cols[1].vertical(|ui| {
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), egui::Sense::hover());
-                    paint_icon(ui.painter(), r, IconKind::Cpu, NEON_CYAN);
-                    ui.label(RichText::new("CPU").size(11.5).color(TEXT_SECONDARY).strong());
+                    let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), egui::Sense::hover());
+                    crate::ui::icons::paint_cpu_badge(ui.painter(), r, cpu_vendor);
+                    ui.label(RichText::new("CPU").size(12.0).color(TEXT_SECONDARY).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{:.0}%", s.cpu_usage_pct)).size(11.5).color(NEON_CYAN));
+                        ui.label(RichText::new(format!("{:.0}%", s.cpu_usage_pct)).size(12.0).color(cpu_col));
                     });
                 });
-                ui.label(RichText::new(cpu_temp).size(20.5).strong().color(TEXT_PRIMARY));
-                paint_gradient_bar(ui, s.cpu_usage_pct / 100.0, 5.5, NEON_GREEN, NEON_CYAN);
+                ui.label(RichText::new(cpu_temp).size(21.0).strong().color(TEXT_PRIMARY));
+                paint_gradient_bar(ui, s.cpu_usage_pct / 100.0, 5.5, NEON_GREEN, cpu_col);
             });
 
-            // 3. GPU
+            // 3. GPU (bigger vendor-aware NVIDIA RTX / Radeon / Arc graphics card!)
+            let gpu_vendor = s.identity.gpu_vendor_from(s.gpu_name.as_deref());
+            let gpu_col = match gpu_vendor {
+                crate::core::hardware::GpuVendor::Nvidia => Color32::from_rgb(118, 185, 0),
+                crate::core::hardware::GpuVendor::Amd => Color32::from_rgb(239, 68, 68),
+                _ => NEON_BLUE,
+            };
             cols[2].vertical(|ui| {
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), egui::Sense::hover());
-                    paint_icon(ui.painter(), r, IconKind::Gpu, NEON_BLUE);
-                    ui.label(RichText::new("GPU").size(11.5).color(TEXT_SECONDARY).strong());
+                    let (r, _) = ui.allocate_exact_size(vec2(38.0, 26.0), egui::Sense::hover());
+                    crate::ui::icons::paint_gpu_card(ui.painter(), r, gpu_vendor);
+                    ui.label(RichText::new("GPU").size(12.0).color(TEXT_SECONDARY).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{gpu_pct:.0}%")).size(11.5).color(NEON_BLUE));
+                        ui.label(RichText::new(format!("{gpu_pct:.0}%")).size(12.0).color(gpu_col));
                     });
                 });
-                ui.label(RichText::new(gpu_temp).size(20.5).strong().color(TEXT_PRIMARY));
-                paint_gradient_bar(ui, gpu_pct / 100.0, 5.5, NEON_CYAN, NEON_BLUE);
+                ui.label(RichText::new(gpu_temp).size(21.0).strong().color(TEXT_PRIMARY));
+                paint_gradient_bar(ui, gpu_pct / 100.0, 5.5, NEON_CYAN, gpu_col);
             });
 
-            // 4. RAM
+            // 4. RAM (bigger Desktop DIMM vs Laptop SO-DIMM stick!)
+            let ram_ff = s.identity.ram_form_factor();
             cols[3].vertical(|ui| {
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), egui::Sense::hover());
-                    paint_icon(ui.painter(), r, IconKind::Ram, NEON_PURPLE);
-                    ui.label(RichText::new("RAM").size(11.5).color(TEXT_SECONDARY).strong());
+                    let (r, _) = ui.allocate_exact_size(vec2(38.0, 26.0), egui::Sense::hover());
+                    crate::ui::icons::paint_ram_stick(ui.painter(), r, ram_ff);
+                    ui.label(RichText::new("RAM").size(12.0).color(TEXT_SECONDARY).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!("{:.1} / {:.0} GB", s.ram_used_gb, s.ram_total_gb))
@@ -249,7 +270,7 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
                 });
                 ui.label(
                     RichText::new(format!("{:.0}%", s.ram_usage_pct))
-                        .size(20.5)
+                        .size(21.0)
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
@@ -271,14 +292,14 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
                 ui.add_space(6.0);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), egui::Sense::hover());
+                        let (r, _) = ui.allocate_exact_size(vec2(22.0, 26.0), egui::Sense::hover());
                         paint_icon(
                             ui.painter(),
                             r,
                             IconKind::Shield,
                             if updates_n > 0 { NEON_AMBER } else { NEON_PINK },
                         );
-                        ui.label(RichText::new("MB & BIOS").size(11.5).color(TEXT_SECONDARY).strong());
+                        ui.label(RichText::new("MB & BIOS").size(12.0).color(TEXT_SECONDARY).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let btn_lbl = if updates_n > 0 { "Updates" } else { "Check" };
                             if ui.small_button(btn_lbl).clicked() {
