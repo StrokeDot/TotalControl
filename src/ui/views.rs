@@ -1437,7 +1437,76 @@ pub fn render_settings_page(app: &mut TotalControlApp, ui: &mut Ui) {
 
     ui.add_space(10.0);
 
-    // 2. Built-in In-App Updater
+    // 2. Startup & System Tray
+    card_frame().show(ui, |ui| {
+        ui.label(RichText::new("System Tray & Windows Startup").size(15.0).strong());
+        ui.label(
+            RichText::new("Keep Total Control running quietly in the System Tray so fans, RGB, and Phone Monitor never stop.")
+                .size(12.0)
+                .color(TEXT_SECONDARY),
+        );
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            let mut start_win = app.config.start_with_windows;
+            if neon_toggle(ui, &mut start_win).changed() {
+                let res = std::env::current_exe()
+                    .map_err(|e| format!("current_exe: {e}"))
+                    .and_then(|exe| crate::core::autostart::set_autostart(start_win, &exe));
+                match res {
+                    Ok(()) => {
+                        app.config.start_with_windows = start_win;
+                        app.mark_dirty();
+                        if start_win {
+                            app.notify("Start with Windows ENABLED (starts minimized to System Tray, elevated, no UAC prompt).");
+                        } else {
+                            app.notify("Start with Windows DISABLED (scheduled logon task removed).");
+                        }
+                    }
+                    Err(e) => {
+                        app.notify(e);
+                    }
+                }
+            }
+            ui.label(
+                RichText::new("Start with Windows (minimized to System Tray, elevated — no UAC prompt)")
+                    .strong(),
+            );
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if neon_toggle(ui, &mut app.config.minimize_to_tray).changed() {
+                app.mark_dirty();
+                if app.config.minimize_to_tray {
+                    app.notify("Close button [X] now hides Total Control to the System Tray.");
+                } else {
+                    app.notify("Close button [X] will now completely exit Total Control.");
+                }
+            }
+            ui.label(RichText::new("Hide to System Tray when clicking Close [X] (use tray right-click → Quit to exit)").strong());
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let quit_btn = egui::Button::new(RichText::new("Quit Total Control Completely").size(12.0).color(NEON_RED))
+                .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 22))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(239, 68, 68, 120)))
+                .corner_radius(CornerRadius::same(8));
+            if ui.add(quit_btn).clicked() {
+                app.request_full_quit(ui.ctx());
+            }
+            ui.label(
+                RichText::new("Right-clicking the System Tray icon also lets you switch Cooling modes or Quit.")
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+            );
+        });
+    });
+
+    ui.add_space(10.0);
+
+    // 3. Built-in In-App Updater
     card_frame().show(ui, |ui| {
         ui.label(RichText::new("In-App Updater").size(15.0).strong());
         ui.label(

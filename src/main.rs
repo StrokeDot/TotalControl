@@ -6,11 +6,39 @@ mod ui;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    let mut start_minimized = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--version" | "-v" => {
                 println!("Total Control {}", core::updater::CURRENT_VERSION);
                 return ExitCode::SUCCESS;
+            }
+            "--minimized" | "--tray" => {
+                start_minimized = true;
+            }
+            "--install-autostart" => {
+                match std::env::current_exe()
+                    .map_err(|e| format!("current_exe: {e}"))
+                    .and_then(|exe| core::autostart::set_autostart(true, &exe))
+                {
+                    Ok(()) => return ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--uninstall-autostart" => {
+                match std::env::current_exe()
+                    .map_err(|e| format!("current_exe: {e}"))
+                    .and_then(|exe| core::autostart::set_autostart(false, &exe))
+                {
+                    Ok(()) => return ExitCode::SUCCESS,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
             }
             "--diagnostics" => {
                 // Safe read-only diagnostic check (no GUI window, no hardware writes)
@@ -96,10 +124,17 @@ fn main() -> ExitCode {
         }
     }
 
+    // Single-instance guard: if Total Control is already running in the tray, wake it and exit.
+    let _single_instance = match core::tray::SingleInstanceGuard::acquire_or_wake_existing() {
+        Some(g) => g,
+        None => return ExitCode::SUCCESS,
+    };
+
     let viewport = egui::ViewportBuilder::default()
         .with_title("Total Control")
         .with_inner_size([1320.0, 840.0])
         .with_min_inner_size([1080.0, 700.0])
+        .with_visible(!start_minimized)
         .with_icon(ui::logo::build_window_icon());
 
     let options = eframe::NativeOptions {
@@ -110,7 +145,7 @@ fn main() -> ExitCode {
     match eframe::run_native(
         "Total Control",
         options,
-        Box::new(|cc| Ok(Box::new(ui::TotalControlApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(ui::TotalControlApp::new(cc, start_minimized)))),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

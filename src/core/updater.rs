@@ -46,18 +46,7 @@ pub fn check_for_updates() -> Result<UpdateInfo, String> {
         .unwrap_or("https://github.com/StrokeDot/TotalControl/releases")
         .to_string();
     let notes = json["body"].as_str().unwrap_or("").to_string();
-    let asset_url = json["assets"]
-        .as_array()
-        .and_then(|arr| {
-            arr.iter().find_map(|a| {
-                let name = a["name"].as_str()?;
-                if name.ends_with(".exe") {
-                    a["browser_download_url"].as_str().map(|s| s.to_string())
-                } else {
-                    None
-                }
-            })
-        });
+    let asset_url = json["assets"].as_array().and_then(|arr| pick_release_asset_url(arr));
 
     Ok(UpdateInfo {
         is_newer: is_newer_semver(CURRENT_VERSION, &tag),
@@ -66,6 +55,29 @@ pub fn check_for_updates() -> Result<UpdateInfo, String> {
         asset_url,
         notes,
     })
+}
+
+/// Picks the standalone `TotalControl.exe` binary asset for in-app swap, avoiding installer exes
+/// (`*Setup*.exe` / `*Installer*.exe`) when both are attached to a GitHub Release.
+pub fn pick_release_asset_url(assets: &[serde_json::Value]) -> Option<String> {
+    let find_matching = |pred: &dyn Fn(&str) -> bool| -> Option<String> {
+        assets.iter().find_map(|a| {
+            let name = a["name"].as_str()?;
+            if pred(name) {
+                a["browser_download_url"].as_str().map(|s| s.to_string())
+            } else {
+                None
+            }
+        })
+    };
+    find_matching(&|n| n.eq_ignore_ascii_case("TotalControl.exe"))
+        .or_else(|| {
+            find_matching(&|n| {
+                let low = n.to_ascii_lowercase();
+                low.ends_with(".exe") && !low.contains("setup") && !low.contains("installer")
+            })
+        })
+        .or_else(|| find_matching(&|n| n.to_ascii_lowercase().ends_with(".exe")))
 }
 
 /// Creates a versioned backup next to the installed executable (`TotalControl-<version>-backup.exe`).
@@ -132,5 +144,23 @@ mod tests {
         assert_eq!(bak.file_name().unwrap(), "TotalControl-0.1.0-backup.exe");
         assert_eq!(fs::read(&bak).unwrap(), b"binary-v0.1.0");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picks_standalone_exe_over_setup_installer() {
+        let assets = vec![
+            serde_json::json!({
+                "name": "TotalControl-Setup-0.8.0.exe",
+                "browser_download_url": "https://example.com/TotalControl-Setup-0.8.0.exe"
+            }),
+            serde_json::json!({
+                "name": "TotalControl.exe",
+                "browser_download_url": "https://example.com/TotalControl.exe"
+            }),
+        ];
+        assert_eq!(
+            pick_release_asset_url(&assets).as_deref(),
+            Some("https://example.com/TotalControl.exe")
+        );
     }
 }

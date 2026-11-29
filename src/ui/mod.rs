@@ -5,11 +5,13 @@ pub mod logo;
 pub mod theme;
 pub mod views;
 
+use crate::core::autostart;
 use crate::core::config::AppConfig;
 use crate::core::driver_checker::{self, DriverAuditReport};
 use crate::core::hardware::{HardwareManager, HardwareSnapshot};
 use crate::core::phone_server::PhoneServer;
 use crate::core::rgb::RgbManager;
+use crate::core::tray::{SystemTray, TrayCommand};
 use crate::core::updater::{self, UpdateInfo};
 use crate::ui::icons::{IconKind, paint_icon};
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, vec2};
@@ -92,6 +94,9 @@ pub struct TotalControlApp {
     pub checking_app_update: bool,
     pub toast: Option<(String, Instant)>,
     pub new_profile_name: String,
+    pub hidden_to_tray: bool,
+    pub allow_exit: bool,
+    pub tray: SystemTray,
     last_frame: Instant,
     last_poll: Instant,
     last_rgb_apply: Instant,
@@ -101,11 +106,12 @@ pub struct TotalControlApp {
 }
 
 impl TotalControlApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
         theme::apply_theme(&cc.egui_ctx);
         let textures = logo::UiTextures::load(&cc.egui_ctx);
 
         let mut config = AppConfig::load_default();
+        config.start_with_windows = autostart::is_autostart_enabled();
         let mut hw = HardwareManager::new();
         let rgb = RgbManager::new(hw.pawnio());
         let mut phone = PhoneServer::new(config.phone_port);
@@ -120,6 +126,13 @@ impl TotalControlApp {
         for p in &mut config.profiles {
             p.sync_ram_stick_count(detected_ram);
         }
+        let initial_mode = config.active_profile().cooling_mode;
+        let tray = SystemTray::start(cc.egui_ctx.clone(), initial_mode, start_minimized);
+        if start_minimized {
+            cc.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
         let id = &snapshot.identity;
         let driver_report = DriverAuditReport {
             board_model: id.motherboard_model.clone(),
@@ -155,6 +168,9 @@ impl TotalControlApp {
             checking_app_update: false,
             toast: None,
             new_profile_name: String::new(),
+            hidden_to_tray: start_minimized,
+            allow_exit: false,
+            tray,
             last_frame: Instant::now(),
             last_poll: Instant::now(),
             last_rgb_apply: Instant::now() - Duration::from_secs(1),
@@ -166,6 +182,51 @@ impl TotalControlApp {
         // Fast non-blocking background scan + live official catalog check so status is ready immediately
         app.start_driver_scan(true);
         app
+    }
+
+    pub fn request_full_quit(&mut self, ctx: &egui::Context) {
+        self.allow_exit = true;
+        self.hidden_to_tray = false;
+        self.tray.set_hidden(false);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn sync_tray_tooltip(&self) {
+        let mode = self.config.active_profile().cooling_mode;
+        let cpu = self
+            .snapshot
+            .cpu_temp_c
+            .map(|t| format!("{t:.0}°C"))
+            .unwrap_or_else(|| "—".into());
+        let gpu = self
+            .snapshot
+            .gpu_temp_c
+            .map(|t| format!("{t:.0}°C"))
+            .unwrap_or_else(|| "—".into());
+        let tip = format!("Total Control · {} · CPU {cpu} · GPU {gpu}", mode.label());
+        self.tray.update_status(mode, tip);
+    }
+
+    fn handle_tray_commands(&mut self, ctx: &egui::Context) {
+        while let Some(cmd) = self.tray.try_recv() {
+            match cmd {
+                TrayCommand::ShowWindow => {
+                    self.hidden_to_tray = false;
+                    self.tray.set_hidden(false);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    crate::core::tray::restore_main_window_win32();
+                }
+                TrayCommand::SetCoolingMode(mode) => {
+                    self.set_cooling_mode(mode);
+                    self.sync_tray_tooltip();
+                }
+                TrayCommand::QuitApp => {
+                    self.request_full_quit(ctx);
+                }
+            }
+        }
     }
 
     pub fn fan_angle(&self, fan_id: &str) -> f32 {
@@ -436,6 +497,7 @@ impl TotalControlApp {
                 prof.motherboard_rgb.clone(),
                 prof.ram_rgb.clone(),
             );
+            self.sync_tray_tooltip();
             if self.config_dirty {
                 let _ = self.config.save_default();
                 self.config_dirty = false;
@@ -446,6 +508,26 @@ impl TotalControlApp {
 
 impl eframe::App for TotalControlApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_tray_commands(ctx);
+
+        // Close button [X] hides Total Control to the System Tray so fans & Phone Monitor stay alive.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_exit && self.config.minimize_to_tray {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden_to_tray = true;
+            self.tray.set_hidden(true);
+            let _ = self.config.save_default();
+            self.config_dirty = false;
+        }
+
+        self.poll_background_tasks();
+
+        if self.hidden_to_tray {
+            // Near-zero GPU/CPU while hidden in the System Tray (1 Hz wake for fans & Phone Monitor).
+            ctx.request_repaint_after(Duration::from_secs(1));
+            return;
+        }
+
         let (minimized, focused) = ctx.input(|i| {
             let vp = i.viewport();
             (vp.minimized.unwrap_or(false), vp.focused.unwrap_or(true))
@@ -454,7 +536,6 @@ impl eframe::App for TotalControlApp {
             && focused
             && matches!(self.page, NavPage::Dashboard | NavPage::Cooling);
         let ram_animating = self.advance_animations(animate_fans);
-        self.poll_background_tasks();
 
         let any_fan_spinning = self.snapshot.fans.iter().any(|f| f.rpm > 0);
         let repaint_after = choose_repaint_interval(
@@ -600,6 +681,7 @@ impl eframe::App for TotalControlApp {
             self.hw.restore_fans_to_default();
         }
         self.phone.stop();
+        self.tray.shutdown();
         let _ = self.config.save_default();
     }
 }
