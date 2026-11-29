@@ -61,35 +61,45 @@ pub fn render_dashboard(app: &mut TotalControlApp, ui: &mut Ui) {
     ui.add_space(8.0);
 
     // 3. Main middle grid: Left (Cooling 4 Fans) | Center (Motherboard + 3D RAM) | Right (Phone Bezel)
-    let avail = ui.available_width();
-    let phone_w = (avail * 0.232).clamp(224.0, 268.0);
-    let remaining = (avail - phone_w - 18.0).max(520.0);
-    let left_w = remaining * 0.47;
-    let center_w = remaining - left_w;
+    // Set item_spacing.x = 0 so ONLY explicit gaps are consumed -> exact fit, ZERO right-edge overflow!
+    let avail = (ui.available_width() - 6.0).max(760.0);
+    let gap = 10.0_f32;
+    let phone_w = (avail * 0.232).clamp(218.0, 260.0);
+    let remaining = (avail - phone_w - gap * 2.0).max(500.0);
+    let left_w = (remaining * 0.475).floor();
+    let center_w = (remaining - left_w).floor();
 
     ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
         ui.allocate_ui_with_layout(
             vec2(left_w, 0.0),
             egui::Layout::top_down(egui::Align::Min),
-            |ui| render_cooling_card(app, ui, time),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                render_cooling_card(app, ui, time);
+            },
         );
-        ui.add_space(9.0);
+        ui.add_space(gap);
 
         ui.allocate_ui_with_layout(
             vec2(center_w, 0.0),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 render_motherboard_rgb_card(app, ui, time);
                 ui.add_space(8.0);
                 render_ram_rgb_card(app, ui, time);
             },
         );
-        ui.add_space(9.0);
+        ui.add_space(gap);
 
         ui.allocate_ui_with_layout(
             vec2(phone_w, 0.0),
             egui::Layout::top_down(egui::Align::Min),
-            |ui| render_phone_card(app, ui),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                render_phone_card(app, ui);
+            },
         );
     });
 
@@ -363,31 +373,31 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
                             .fill(Color32::from_rgb(16, 20, 40))
                             .stroke(Stroke::new(1.0_f32, border_col))
                             .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::symmetric(10, 9))
+                            .inner_margin(Margin::symmetric(8, 8))
                             .show(&mut cols[col_idx], |ui| {
-                                ui.set_min_height(74.0);
+                                ui.set_min_height(70.0);
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
                                     // Studio-grade 60 FPS mockup fan rotating proportionally to real RPM
                                     let (wheel_rect, _) =
-                                        ui.allocate_exact_size(vec2(62.0, 62.0), egui::Sense::hover());
+                                        ui.allocate_exact_size(vec2(56.0, 56.0), egui::Sense::hover());
                                     paint_studio_fan(ui.painter(), wheel_rect, &app.textures, angle);
 
-                                    ui.add_space(5.0);
                                     ui.vertical(|ui| {
-                                        ui.add_space(3.0);
+                                        ui.add_space(2.0);
                                         ui.label(
                                             RichText::new(&fan.label)
-                                                .size(13.0)
+                                                .size(12.5)
                                                 .strong()
                                                 .color(TEXT_PRIMARY),
                                         );
                                         ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
                                             ui.label(
                                                 RichText::new(format_rpm(fan.rpm))
-                                                    .size(10.8)
+                                                    .size(10.5)
                                                     .color(TEXT_SECONDARY),
                                             );
-                                            ui.add_space(4.0);
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
@@ -400,11 +410,11 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
                                                 },
                                             );
                                         });
-                                        ui.add_space(4.0);
+                                        ui.add_space(3.0);
                                         paint_fan_duty_bar(
                                             ui,
                                             live_pct / 100.0,
-                                            5.5,
+                                            5.0,
                                             accent,
                                             NEON_PURPLE,
                                         );
@@ -859,25 +869,28 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
             });
         });
 
-        ui.add_space(5.0);
-        let avail = ui.available_width();
-        let tiles_w = (avail * 0.34).clamp(296.0, 360.0);
-        let chart_w = (avail - tiles_w - 12.0).max(240.0);
+        ui.add_space(4.0);
+        let avail = (ui.available_width() - 2.0).max(520.0);
+        let gap = 10.0_f32;
+        let tiles_w = (avail * 0.34).clamp(280.0, 352.0).floor();
+        let chart_w = (avail - tiles_w - gap).max(220.0).floor();
 
         let s = &app.snapshot;
         let pts = app.hw.history.window(app.chart_window.seconds(), 90);
 
         ui.horizontal_top(|ui| {
-            ui.allocate_ui(vec2(chart_w, 88.0), |ui| {
-                paint_performance_chart(ui, &pts, 86.0);
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.allocate_ui(vec2(chart_w, 78.0), |ui| {
+                paint_performance_chart(ui, &pts, 76.0);
             });
-            ui.add_space(10.0);
+            ui.add_space(gap);
 
-            // FIXED: 4 equal columns so ALL FOUR glowing neon tiles (CPU, GPU, RAM, VRAM) render side-by-side!
+            // 4 equal columns with exact width -> VRAM tile sits cleanly inside the card with ZERO clipping!
             ui.allocate_ui_with_layout(
-                vec2(tiles_w, 88.0),
+                vec2(tiles_w, 78.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     let metrics = [
                         ("CPU", format!("{:.0}%", s.cpu_usage_pct), NEON_CYAN),
                         ("GPU", format!("{:.0}%", s.gpu_usage_pct.unwrap_or(0.0)), NEON_BLUE),
@@ -890,13 +903,13 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
                                 .fill(Color32::from_rgb(13, 18, 36))
                                 .stroke(Stroke::new(1.4_f32, border))
                                 .corner_radius(CornerRadius::same(11))
-                                .inner_margin(Margin::symmetric(4, 14))
+                                .inner_margin(Margin::symmetric(4, 11))
                                 .show(&mut cols[idx], |ui| {
-                                    ui.set_min_height(56.0);
+                                    ui.set_min_height(50.0);
                                     ui.vertical_centered(|ui| {
                                         ui.label(RichText::new(title).size(10.5).color(border).strong());
-                                        ui.add_space(4.0);
-                                        ui.label(RichText::new(value).size(18.5).strong().color(TEXT_PRIMARY));
+                                        ui.add_space(3.0);
+                                        ui.label(RichText::new(value).size(17.5).strong().color(TEXT_PRIMARY));
                                     });
                                 });
                         }
