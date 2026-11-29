@@ -222,7 +222,7 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
             };
             cols[1].vertical(|ui| {
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), egui::Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::hover());
                     crate::ui::icons::paint_cpu_badge(ui.painter(), r, cpu_vendor);
                     ui.label(RichText::new("CPU").size(12.0).color(TEXT_SECONDARY).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -242,7 +242,7 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
             };
             cols[2].vertical(|ui| {
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(38.0, 26.0), egui::Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(vec2(42.0, 28.0), egui::Sense::hover());
                     crate::ui::icons::paint_gpu_card(ui.painter(), r, gpu_vendor);
                     ui.label(RichText::new("GPU").size(12.0).color(TEXT_SECONDARY).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -257,7 +257,7 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
             let ram_ff = s.identity.ram_form_factor();
             cols[3].vertical(|ui| {
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(38.0, 26.0), egui::Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(vec2(42.0, 28.0), egui::Sense::hover());
                     crate::ui::icons::paint_ram_stick(ui.painter(), r, ram_ff);
                     ui.label(RichText::new("RAM").size(12.0).color(TEXT_SECONDARY).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -292,12 +292,12 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
                 ui.add_space(6.0);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(22.0, 26.0), egui::Sense::hover());
+                        let (r, _) = ui.allocate_exact_size(vec2(24.0, 28.0), egui::Sense::hover());
                         paint_icon(
                             ui.painter(),
                             r,
                             IconKind::Shield,
-                            if updates_n > 0 { NEON_AMBER } else { NEON_PINK },
+                            if updates_n > 0 { NEON_AMBER } else { Color32::from_rgb(152, 122, 248) },
                         );
                         ui.label(RichText::new("MB & BIOS").size(12.0).color(TEXT_SECONDARY).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

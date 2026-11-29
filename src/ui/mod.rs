@@ -844,15 +844,19 @@ impl TotalControlApp {
             );
         }
 
-        let icon_col = if active { theme::NEON_CYAN } else { theme::TEXT_SECONDARY };
+        let icon_col = if active {
+            Color32::from_rgb(167, 139, 250)
+        } else {
+            theme::TEXT_SECONDARY
+        };
         let icon_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + 18.0 + indent, rect.center().y),
-            vec2(16.0, 16.0),
+            egui::pos2(rect.left() + 19.0 + indent, rect.center().y),
+            vec2(19.0, 19.0),
         );
         paint_icon(painter, icon_rect, icon, icon_col);
 
         painter.text(
-            egui::pos2(rect.left() + 34.0 + indent, rect.center().y),
+            egui::pos2(rect.left() + 36.0 + indent, rect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
             egui::FontId::proportional(13.0),
@@ -912,12 +916,12 @@ impl TotalControlApp {
         let hdr_col = if lighting_active { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY };
         paint_icon(
             painter,
-            egui::Rect::from_center_size(egui::pos2(hdr_rect.left() + 18.0, hdr_rect.center().y), vec2(16.0, 16.0)),
+            egui::Rect::from_center_size(egui::pos2(hdr_rect.left() + 19.0, hdr_rect.center().y), vec2(19.0, 19.0)),
             IconKind::Light,
-            if lighting_active { theme::NEON_PURPLE } else { theme::TEXT_SECONDARY },
+            if lighting_active { Color32::from_rgb(167, 139, 250) } else { theme::TEXT_SECONDARY },
         );
         painter.text(
-            egui::pos2(hdr_rect.left() + 34.0, hdr_rect.center().y),
+            egui::pos2(hdr_rect.left() + 36.0, hdr_rect.center().y),
             egui::Align2::LEFT_CENTER,
             "Lighting",
             egui::FontId::proportional(13.0),

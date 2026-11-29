@@ -1,8 +1,26 @@
-//! Crisp vector icons painted directly with `egui::Painter` — zero missing Unicode `□` glyphs!
+//! Precision futuristic-industrial duotone vector iconography for Total Control.
+//!
+//! Unified design language across sidebar navigation, card headers, Drivers & BIOS badges,
+//! and top-strip hardware monitoring cards:
+//! - Consistent monoline stroke weight & chamfered industrial corner geometry
+//! - Refined cool-titanium silver primary strokes paired with restrained duotone accents
+//! - Subtle vertical plate gradients + hairline top specular highlights for dimensional depth
+//! - Zero cartoonish shapes, zero harsh neon overload, zero missing Unicode glyphs.
 
 use crate::core::hardware::{CpuVendor, GpuVendor, RamFormFactor};
-use crate::ui::theme::{NEON_BLUE, NEON_CYAN, NEON_GREEN, NEON_PINK, NEON_PURPLE, TEXT_PRIMARY, lerp_color};
+use crate::ui::theme::{NEON_BLUE, NEON_CYAN, NEON_GREEN, NEON_PURPLE, lerp_color};
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
+
+// Refined industrial hardware material palette (cool titanium + architectural violet + subtle steel)
+const TITANIUM_LIGHT: Color32 = Color32::from_rgb(203, 213, 225); // #CBD5E1
+const TITANIUM_MID: Color32 = Color32::from_rgb(148, 163, 184); // #94A3B8
+const TITANIUM_DIM: Color32 = Color32::from_rgb(94, 108, 134);
+const PLATE_TOP: Color32 = Color32::from_rgb(30, 38, 60);
+const PLATE_BOT: Color32 = Color32::from_rgb(15, 20, 34);
+const CAVITY_DARK: Color32 = Color32::from_rgb(10, 14, 24);
+const SPECULAR_TOP: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 28);
+const PIN_GOLD_MUTED: Color32 = Color32::from_rgb(208, 168, 72);
+const INDIGO_ACCENT: Color32 = Color32::from_rgb(152, 122, 248);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconKind {
@@ -30,153 +48,343 @@ pub enum IconKind {
     Audio,
 }
 
+/// Refined duotone pair derived from any semantic tint passed by callers.
+/// Keeps metallic titanium readability while applying controlled accent depth.
+#[derive(Debug, Clone, Copy)]
+struct Duotone {
+    /// Primary precision outline stroke (brushed titanium or softly tinted metal)
+    stroke: Color32,
+    /// Controlled accent for inner cores, active telemetry indicators, and highlights
+    accent: Color32,
+    /// Subtle upper duotone plate tint (slight dimensional depth)
+    fill_top: Color32,
+    /// Deeper lower duotone plate tint (vertical depth gradient)
+    fill_bot: Color32,
+    /// Hairline top specular edge highlight
+    specular: Color32,
+}
+
+fn refine_duotone(input: Color32) -> Duotone {
+    // Detect neutral/muted slate inputs vs semantic/active accent colors
+    let max_c = input.r().max(input.g()).max(input.b()) as i32;
+    let min_c = input.r().min(input.g()).min(input.b()) as i32;
+    let chroma = max_c - min_c;
+
+    if chroma < 38 {
+        // Resting / neutral metallic titanium icon with restrained violet-steel duotone depth
+        let stroke = lerp_color(input, TITANIUM_LIGHT, 0.42);
+        Duotone {
+            stroke,
+            accent: lerp_color(stroke, INDIGO_ACCENT, 0.38),
+            fill_top: Color32::from_rgba_unmultiplied(148, 163, 184, 30),
+            fill_bot: Color32::from_rgba_unmultiplied(15, 20, 34, 42),
+            specular: Color32::from_rgba_unmultiplied(226, 232, 240, 34),
+        }
+    } else {
+        // Active or semantic-colored icon: refine raw neon into sophisticated metallic duotone
+        let stroke = lerp_color(input, TITANIUM_LIGHT, 0.24);
+        let accent = lerp_color(input, Color32::WHITE, 0.08);
+        Duotone {
+            stroke,
+            accent,
+            fill_top: Color32::from_rgba_unmultiplied(input.r(), input.g(), input.b(), 44),
+            fill_bot: Color32::from_rgba_unmultiplied(input.r(), input.g(), input.b(), 14),
+            specular: Color32::from_rgba_unmultiplied(240, 248, 255, 42),
+        }
+    }
+}
+
+/// Paints a crisp 2-band vertical duotone gradient plate + hairline top specular bevel inside `rect`.
+fn paint_duotone_plate(painter: &Painter, rect: Rect, rounding: u8, dt: Duotone) {
+    painter.rect_filled(rect, CornerRadius::same(rounding), dt.fill_bot);
+    let top_half = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.center().y + rect.height() * 0.06));
+    painter.rect_filled(top_half, CornerRadius::same(rounding), dt.fill_top);
+    let inset = (rounding as f32).max(1.5).min(rect.width() * 0.25);
+    if rect.width() > inset * 2.5 {
+        painter.line_segment(
+            [pos2(rect.left() + inset, rect.top() + 0.9), pos2(rect.right() - inset, rect.top() + 0.9)],
+            Stroke::new(0.8_f32, dt.specular),
+        );
+    }
+}
+
+/// Paints a dark brushed-titanium metallic chassis plate with subtle top-to-bottom depth & bevel.
+fn paint_metallic_plate(painter: &Painter, rect: Rect, rounding: u8, border: Color32, border_w: f32) {
+    painter.rect_filled(rect, CornerRadius::same(rounding), PLATE_BOT);
+    let upper = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.top() + rect.height() * 0.52));
+    painter.rect_filled(upper, CornerRadius::same(rounding), PLATE_TOP);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(rounding),
+        Stroke::new(border_w, border),
+        egui::StrokeKind::Inside,
+    );
+    let inset = (rounding as f32).max(2.0).min(rect.width() * 0.25);
+    if rect.width() > inset * 2.4 {
+        painter.line_segment(
+            [pos2(rect.left() + inset, rect.top() + 1.1), pos2(rect.right() - inset, rect.top() + 1.1)],
+            Stroke::new(0.85_f32, SPECULAR_TOP),
+        );
+    }
+}
+
+/// Builds a closed industrial rectangle with a 45° chamfered top-right corner.
+fn chamfered_tr_points(rect: Rect, cut: f32) -> Vec<Pos2> {
+    let c = cut.min(rect.width() * 0.35).min(rect.height() * 0.35);
+    vec![
+        pos2(rect.left(), rect.top()),
+        pos2(rect.right() - c, rect.top()),
+        pos2(rect.right(), rect.top() + c),
+        pos2(rect.right(), rect.bottom()),
+        pos2(rect.left(), rect.bottom()),
+    ]
+}
+
+fn paint_chamfered_box(painter: &Painter, rect: Rect, cut: f32, fill: Color32, stroke: Stroke) {
+    let pts = chamfered_tr_points(rect, cut);
+    painter.add(Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
+    let mut outline = pts;
+    outline.push(pos2(rect.left(), rect.top()));
+    painter.add(Shape::line(outline, stroke));
+}
+
+/// Paints a precision swept turbine fan impeller (matches reference sheet's industrial fan geometry).
+fn paint_swept_impeller(
+    painter: &Painter,
+    center: Pos2,
+    radius: f32,
+    blades: usize,
+    blade_col: Color32,
+    hub_fill: Color32,
+) {
+    let hub_r = (radius * 0.28).max(1.2);
+    let blade_w = (radius * 0.24).clamp(0.95, 1.8);
+    for i in 0..blades {
+        let a = (i as f32) * (std::f32::consts::TAU / blades as f32) - 0.35;
+        let p0 = pos2(center.x + a.cos() * hub_r, center.y + a.sin() * hub_r);
+        let p1 = pos2(
+            center.x + (a + 0.34).cos() * (radius * 0.62),
+            center.y + (a + 0.34).sin() * (radius * 0.62),
+        );
+        let p2 = pos2(
+            center.x + (a + 0.66).cos() * (radius * 0.90),
+            center.y + (a + 0.66).sin() * (radius * 0.90),
+        );
+        painter.add(Shape::line(vec![p0, p1, p2], Stroke::new(blade_w, blade_col)));
+    }
+    painter.circle_filled(center, hub_r, hub_fill);
+    painter.circle_stroke(center, hub_r, Stroke::new((blade_w * 0.8).clamp(0.8, 1.3), blade_col));
+}
+
 pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32) {
     let c = rect.center();
     let s = rect.width().min(rect.height());
-    let stroke = Stroke::new((s * 0.11).clamp(1.3, 2.2), color);
+    let dt = refine_duotone(color);
+    let sw = (s * 0.082).clamp(1.2, 1.75);
+    let st = Stroke::new(sw, dt.stroke);
+    let st_thin = Stroke::new((sw * 0.78).clamp(1.0, 1.35), dt.stroke);
+    let st_accent = Stroke::new(sw, dt.accent);
     let p = |x: f32, y: f32| pos2(c.x + x * s, c.y + y * s);
 
     match kind {
         IconKind::Home => {
-            // Modern 2x2 Bento / Command Dashboard Grid (asymmetric pro dashboard tiles)
-            let fill_soft = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 52);
-            let st = Stroke::new((s * 0.10).clamp(1.2, 1.8), color);
-            let tl = Rect::from_min_max(p(-0.40, -0.40), p(-0.05, 0.04));
-            let bl = Rect::from_min_max(p(-0.40, 0.14), p(-0.05, 0.40));
-            let tr = Rect::from_min_max(p(0.05, -0.40), p(0.40, -0.14));
-            let br = Rect::from_min_max(p(0.05, -0.04), p(0.40, 0.40));
-            painter.rect_filled(tl, CornerRadius::same(2), fill_soft);
+            // Precision industrial 3-module telemetry dashboard grid (asymmetric command tiles)
+            let tl = Rect::from_min_max(p(-0.42, -0.40), p(0.02, 0.02));
+            let bl = Rect::from_min_max(p(-0.42, 0.12), p(0.02, 0.40));
+            let right = Rect::from_min_max(p(0.12, -0.40), p(0.42, 0.40));
+
+            paint_duotone_plate(painter, tl, 2, dt);
             painter.rect_stroke(tl, CornerRadius::same(2), st, egui::StrokeKind::Inside);
-            painter.rect_filled(bl, CornerRadius::same(2), color);
-            painter.rect_filled(tr, CornerRadius::same(2), color);
-            painter.rect_filled(br, CornerRadius::same(2), fill_soft);
-            painter.rect_stroke(br, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            // Tiny precision telemetry bar inside primary tile
+            painter.line_segment([p(-0.31, -0.14), p(-0.10, -0.14)], Stroke::new((sw * 0.9).clamp(1.1, 1.5), dt.accent));
+
+            painter.rect_filled(bl, CornerRadius::same(2), dt.fill_top);
+            painter.rect_stroke(bl, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+
+            paint_duotone_plate(painter, right, 2, dt);
+            painter.rect_stroke(right, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            // Precision vertical gauge indicator inside right telemetry column
+            painter.line_segment([p(0.27, 0.24), p(0.27, -0.06)], Stroke::new((sw * 1.05).clamp(1.3, 1.8), dt.accent));
+            painter.circle_filled(p(0.27, -0.22), (s * 0.055).max(1.0), dt.accent);
         }
+
         IconKind::Fan => {
-            // Sleek 5-blade swept turbine impeller inside a glowing shroud ring
-            let ring_r = s * 0.43;
-            painter.circle_filled(
-                c,
-                ring_r,
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 22),
-            );
-            painter.circle_stroke(c, ring_r, Stroke::new((s * 0.095).clamp(1.2, 1.8), color));
-            for i in 0..5 {
-                let a = (i as f32) * (std::f32::consts::TAU / 5.0) - 0.3;
-                let inner = pos2(c.x + a.cos() * s * 0.11, c.y + a.sin() * s * 0.11);
-                let mid = pos2(c.x + (a + 0.42).cos() * s * 0.25, c.y + (a + 0.42).sin() * s * 0.25);
-                let tip = pos2(c.x + (a + 0.12).cos() * s * 0.36, c.y + (a + 0.12).sin() * s * 0.36);
-                let lead = pos2(c.x + (a - 0.18).cos() * s * 0.24, c.y + (a - 0.18).sin() * s * 0.24);
-                painter.add(Shape::convex_polygon(vec![inner, lead, tip, mid], color, Stroke::NONE));
+            // Industrial square fan frame with 4 corner screw holes + 7-blade swept turbine
+            let frame = Rect::from_min_max(p(-0.42, -0.42), p(0.42, 0.42));
+            paint_duotone_plate(painter, frame, 3, dt);
+            painter.rect_stroke(frame, CornerRadius::same(3), st, egui::StrokeKind::Inside);
+
+            // 4 corner mounting screw holes
+            let screw_r = (s * 0.042).max(0.85);
+            for (sx, sy) in [(-0.31, -0.31), (0.31, -0.31), (-0.31, 0.31), (0.31, 0.31)] {
+                painter.circle_filled(p(sx, sy), screw_r, dt.stroke);
             }
-            painter.circle_filled(c, s * 0.12, Color32::from_rgb(13, 17, 32));
-            painter.circle_stroke(c, s * 0.12, Stroke::new(1.1_f32, color));
-            painter.circle_filled(c, s * 0.05, color);
+
+            // Recessed circular shroud + swept impeller
+            let shroud_r = s * 0.30;
+            painter.circle_filled(c, shroud_r, CAVITY_DARK);
+            painter.circle_stroke(c, shroud_r, st_thin);
+            paint_swept_impeller(painter, c, shroud_r * 0.92, 6, dt.accent, CAVITY_DARK);
         }
+
         IconKind::Light => {
-            // Sculpted glowing lightbulb with filament spark, screw base, and subtle neon rays
-            let bulb_c = p(0.0, -0.09);
-            let bulb_r = s * 0.24;
-            painter.circle_filled(
-                bulb_c,
-                bulb_r,
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 44),
-            );
-            painter.circle_stroke(bulb_c, bulb_r, Stroke::new((s * 0.095).clamp(1.2, 1.8), color));
-            // Inner glowing filament V
-            painter.line_segment([p(-0.08, -0.10), p(0.0, -0.02)], Stroke::new(1.2_f32, color));
-            painter.line_segment([p(0.0, -0.02), p(0.08, -0.10)], Stroke::new(1.2_f32, color));
-            // Neck & screw base
-            let base = Rect::from_min_max(p(-0.11, 0.14), p(0.11, 0.26));
-            painter.rect_filled(base, CornerRadius::same(1), color);
-            painter.line_segment([p(-0.09, 0.33), p(0.09, 0.33)], Stroke::new(1.5_f32, color));
-            // 5 crisp light rays around upper arc
-            for i in 0..5 {
-                let a = -std::f32::consts::PI * 0.88 + (i as f32) * (std::f32::consts::PI * 0.44);
-                let p0 = pos2(bulb_c.x + a.cos() * s * 0.33, bulb_c.y + a.sin() * s * 0.33);
-                let p1 = pos2(bulb_c.x + a.cos() * s * 0.43, bulb_c.y + a.sin() * s * 0.43);
-                painter.line_segment([p0, p1], Stroke::new(1.3_f32, color));
-            }
+            // Futuristic industrial optical LED emitter / prism diode (not a cartoon bulb)
+            let dome = Rect::from_min_max(p(-0.22, -0.24), p(0.22, 0.14));
+            paint_duotone_plate(painter, dome, 5, dt);
+            painter.rect_stroke(dome, CornerRadius::same(5), st, egui::StrokeKind::Inside);
+
+            // Inner glowing optical emitter core diamond
+            let core = vec![p(0.0, -0.14), p(0.09, -0.04), p(0.0, 0.06), p(-0.09, -0.04)];
+            painter.add(Shape::convex_polygon(core, dt.accent, Stroke::NONE));
+
+            // Precision stepped heatsink collar + twin LED leads
+            painter.line_segment([p(-0.28, 0.16), p(0.28, 0.16)], st);
+            painter.line_segment([p(-0.11, 0.18), p(-0.11, 0.40)], st_thin);
+            painter.line_segment([p(0.11, 0.18), p(0.11, 0.36)], st_thin);
+
+            // 3 clean precision optical emission ticks above lens
+            painter.line_segment([p(0.0, -0.34), p(0.0, -0.44)], st_accent);
+            painter.line_segment([p(-0.28, -0.24), p(-0.37, -0.33)], st_thin);
+            painter.line_segment([p(0.28, -0.24), p(0.37, -0.33)], st_thin);
         }
+
         IconKind::Motherboard => {
-            // Real miniature ATX Motherboard PCB: CPU socket, 2 RAM slots, PCIe slot, chipset
-            let pcb = Rect::from_min_max(p(-0.40, -0.40), p(0.40, 0.40));
-            painter.rect_filled(
-                pcb,
-                CornerRadius::same(2),
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26),
-            );
-            painter.rect_stroke(pcb, CornerRadius::same(2), Stroke::new((s * 0.095).clamp(1.2, 1.7), color), egui::StrokeKind::Inside);
-            // Top-left CPU socket square
-            let sock = Rect::from_min_max(p(-0.26, -0.26), p(0.02, 0.02));
-            painter.rect_stroke(sock, CornerRadius::same(1), Stroke::new(1.2_f32, color), egui::StrokeKind::Inside);
-            painter.rect_filled(sock.shrink(s * 0.06), CornerRadius::same(1), color);
-            // Top-right 2 vertical RAM slots
-            painter.line_segment([p(0.15, -0.26), p(0.15, 0.04)], Stroke::new(1.5_f32, color));
-            painter.line_segment([p(0.27, -0.26), p(0.27, 0.04)], Stroke::new(1.5_f32, color));
-            // Bottom-left horizontal PCIe x16 slot
-            painter.line_segment([p(-0.27, 0.22), p(0.06, 0.22)], Stroke::new(2.0_f32, color));
-            // Bottom-right chipset square
-            let pch = Rect::from_min_max(p(0.15, 0.14), p(0.30, 0.29));
-            painter.rect_filled(pch, CornerRadius::same(1), color);
+            // Architectural ATX Motherboard PCB: rear I/O shield + audio ports + chamfered top-right
+            // corner + CPU socket with micro pins + horizontal PCIe x16 slot (matches reference sheet!)
+            let pcb = Rect::from_min_max(p(-0.30, -0.42), p(0.42, 0.42));
+            paint_chamfered_box(painter, pcb, s * 0.14, dt.fill_bot, st);
+            // Upper sheen band inside PCB
+            let top_tint = Rect::from_min_max(p(-0.29, -0.40), p(0.34, 0.0));
+            painter.rect_filled(top_tint, CornerRadius::same(1), dt.fill_top);
+
+            // Left rear I/O shield block + 2 port bumps
+            let io_block = Rect::from_min_max(p(-0.44, -0.28), p(-0.30, -0.02));
+            painter.rect_filled(io_block, CornerRadius::same(1), dt.fill_top);
+            painter.rect_stroke(io_block, CornerRadius::same(1), st_thin, egui::StrokeKind::Inside);
+            painter.circle_stroke(p(-0.36, 0.12), s * 0.055, st_thin);
+            painter.circle_stroke(p(-0.36, 0.28), s * 0.055, st_thin);
+
+            // Recessed CPU socket with micro pin ticks
+            let sock = Rect::from_min_max(p(-0.12, -0.24), p(0.16, 0.04));
+            painter.rect_filled(sock, CornerRadius::same(1), CAVITY_DARK);
+            painter.rect_stroke(sock, CornerRadius::same(1), st_accent, egui::StrokeKind::Inside);
+            for d in [-0.04_f32, 0.08] {
+                painter.line_segment([p(d, -0.24), p(d, -0.31)], st_thin);
+                painter.line_segment([p(d, 0.04), p(d, 0.11)], st_thin);
+                painter.line_segment([p(-0.12, d - 0.12), p(-0.19, d - 0.12)], st_thin);
+                painter.line_segment([p(0.16, d - 0.12), p(0.23, d - 0.12)], st_thin);
+            }
+
+            // Vertical DIMM slot rail on right
+            painter.line_segment([p(0.31, -0.24), p(0.31, 0.06)], st_thin);
+
+            // Bottom horizontal PCIe x16 slot bar
+            let pcie = Rect::from_min_max(p(-0.16, 0.22), p(0.30, 0.33));
+            painter.rect_filled(pcie, CornerRadius::same(1), dt.fill_top);
+            painter.rect_stroke(pcie, CornerRadius::same(1), st_thin, egui::StrokeKind::Inside);
         }
+
         IconKind::Ram => {
-            // Crisp miniature horizontal RAM stick with glowing top bar, 3 DRAM chips, gold pins + notch
-            let body = Rect::from_min_max(p(-0.44, -0.22), p(0.44, 0.16));
-            painter.rect_filled(
-                body,
-                CornerRadius::same(2),
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 34),
-            );
-            painter.rect_stroke(body, CornerRadius::same(2), Stroke::new((s * 0.095).clamp(1.2, 1.7), color), egui::StrokeKind::Inside);
-            // Bright top diffuser accent
-            painter.line_segment([p(-0.36, -0.22), p(0.36, -0.22)], Stroke::new(1.8_f32, color));
-            // 3 distinct DRAM IC packages
+            // Precision industrial DDR5 RAM stick: side retention notches, 3 vertical DRAM ICs,
+            // segmented bottom edge pins with asymmetric keying gap (matches reference sheet!)
+            let body = Rect::from_min_max(p(-0.44, -0.26), p(0.44, 0.14));
+            paint_duotone_plate(painter, body, 1, dt);
+            painter.rect_stroke(body, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+
+            // Side retention clip notches
+            let nr = (s * 0.06).max(1.1);
+            painter.circle_filled(p(-0.44, -0.06), nr, CAVITY_DARK);
+            painter.circle_filled(p(0.44, -0.06), nr, CAVITY_DARK);
+
+            // 3 crisp vertical DRAM memory IC blocks
             for x in [-0.24_f32, 0.0, 0.24] {
-                let chip = Rect::from_center_size(p(x, -0.02), vec2(s * 0.15, s * 0.18));
-                painter.rect_filled(chip, CornerRadius::same(1), color);
+                let ic = Rect::from_center_size(p(x, -0.06), vec2(s * 0.13, s * 0.21));
+                painter.rect_filled(ic, CornerRadius::same(1), dt.accent);
             }
-            // Bottom edge connector pins split by keying notch
-            let pin_y = 0.25;
-            painter.line_segment([p(-0.38, pin_y), p(-0.05, pin_y)], Stroke::new(1.8_f32, Color32::from_rgb(234, 179, 8)));
-            painter.line_segment([p(0.08, pin_y), p(0.38, pin_y)], Stroke::new(1.8_f32, Color32::from_rgb(234, 179, 8)));
+
+            // Bottom edge connector rail + segmented contact ticks + keying notch
+            painter.line_segment([p(-0.38, 0.26), p(-0.04, 0.26)], st);
+            painter.line_segment([p(0.08, 0.26), p(0.38, 0.26)], st);
+            for x in [-0.32_f32, -0.18, 0.16, 0.30] {
+                painter.line_segment([p(x, 0.15), p(x, 0.25)], st_thin);
+            }
         }
+
         IconKind::Cpu => {
-            let die = Rect::from_min_max(p(-0.26, -0.26), p(0.26, 0.26));
-            painter.rect_stroke(die, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
-            painter.rect_stroke(die.shrink(s * 0.10), CornerRadius::same(1), Stroke::new(1.0_f32, color), egui::StrokeKind::Middle);
-            for d in [-0.14, 0.0, 0.14] {
-                painter.line_segment([p(d, -0.26), p(d, -0.40)], stroke);
-                painter.line_segment([p(d, 0.26), p(d, 0.40)], stroke);
-                painter.line_segment([p(-0.26, d), p(-0.40, d)], stroke);
-                painter.line_segment([p(0.26, d), p(0.40, d)], stroke);
+            // Precision square silicon package with chamfered Pin-1 corner, 12 contact pins,
+            // and recessed inner silicon die (matches reference sheet!)
+            let pkg = Rect::from_min_max(p(-0.28, -0.28), p(0.28, 0.28));
+            paint_chamfered_box(painter, pkg, s * 0.11, dt.fill_bot, st);
+            let inner = Rect::from_min_max(p(-0.14, -0.14), p(0.14, 0.14));
+            painter.rect_filled(inner, CornerRadius::same(1), dt.fill_top);
+            painter.rect_stroke(inner, CornerRadius::same(1), st_accent, egui::StrokeKind::Inside);
+
+            for d in [-0.15_f32, 0.0, 0.15] {
+                painter.line_segment([p(d, -0.28), p(d, -0.43)], st_thin);
+                painter.line_segment([p(d, 0.28), p(d, 0.43)], st_thin);
+                painter.line_segment([p(-0.28, d), p(-0.43, d)], st_thin);
+                painter.line_segment([p(0.28, d), p(0.43, d)], st_thin);
             }
         }
+
         IconKind::Gpu => {
-            let card = Rect::from_min_max(p(-0.40, -0.24), p(0.40, 0.22));
-            painter.rect_stroke(card, CornerRadius::same(3), stroke, egui::StrokeKind::Middle);
-            painter.circle_stroke(p(-0.14, -0.01), s * 0.14, Stroke::new(1.2_f32, color));
-            painter.circle_stroke(p(0.16, -0.01), s * 0.14, Stroke::new(1.2_f32, color));
-            painter.line_segment([p(-0.28, 0.22), p(0.10, 0.22)], Stroke::new(2.2_f32, color));
+            // Precision industrial PCIe graphics card: left I/O bracket + top lip, chamfered shroud,
+            // 2 intake louver vents, swept cooling fan on right, bottom PCIe connector tabs (matches reference!)
+            let bx = -0.36_f32;
+            painter.line_segment([p(bx - 0.09, -0.34), p(bx, -0.34)], st);
+            painter.line_segment([p(bx, -0.34), p(bx, 0.38)], st);
+
+            let shroud = Rect::from_min_max(p(bx + 0.02, -0.22), p(0.44, 0.20));
+            paint_chamfered_box(painter, shroud, s * 0.12, dt.fill_bot, st);
+
+            // 2 vertical intake louver vents on left
+            painter.line_segment([p(-0.22, -0.10), p(-0.22, 0.08)], st_thin);
+            painter.line_segment([p(-0.11, -0.10), p(-0.11, 0.08)], st_thin);
+
+            // Recessed cooling fan on right
+            let fc = p(0.18, -0.01);
+            let fr = s * 0.15;
+            painter.circle_filled(fc, fr, CAVITY_DARK);
+            painter.circle_stroke(fc, fr, st_accent);
+            paint_swept_impeller(painter, fc, fr * 0.88, 5, dt.accent, CAVITY_DARK);
+
+            // Bottom PCIe connector tabs
+            painter.line_segment([p(-0.18, 0.21), p(-0.18, 0.31)], st_thin);
+            painter.line_segment([p(-0.18, 0.31), p(0.02, 0.31)], st_thin);
+            painter.line_segment([p(0.02, 0.21), p(0.02, 0.31)], st_thin);
+            painter.line_segment([p(0.12, 0.21), p(0.12, 0.31)], st_thin);
+            painter.line_segment([p(0.12, 0.31), p(0.24, 0.31)], st_thin);
+            painter.line_segment([p(0.24, 0.21), p(0.24, 0.31)], st_thin);
         }
+
         IconKind::Chart => {
-            for (x, h) in [(-0.28, 0.24), (-0.09, 0.48), (0.10, 0.34), (0.29, 0.62)] {
-                let r = Rect::from_min_max(p(x - 0.06, 0.36 - h), p(x + 0.06, 0.36));
-                painter.rect_filled(r, CornerRadius::same(1), color);
+            // Precision telemetry analyzer bars + baseline rail + peak highlight
+            painter.line_segment([p(-0.42, 0.38), p(0.42, 0.38)], st_thin);
+            let bars: [(f32, f32, bool); 4] = [
+                (-0.30, 0.24, false),
+                (-0.10, 0.44, false),
+                (0.10, 0.34, false),
+                (0.30, 0.68, true),
+            ];
+            for (x, h, is_peak) in bars {
+                let r = Rect::from_min_max(p(x - 0.07, 0.36 - h), p(x + 0.07, 0.36));
+                if is_peak {
+                    painter.rect_filled(r, CornerRadius::same(1), dt.accent);
+                } else {
+                    paint_duotone_plate(painter, r, 1, dt);
+                    painter.rect_stroke(r, CornerRadius::same(1), st_thin, egui::StrokeKind::Inside);
+                }
             }
         }
+
         IconKind::Phone => {
-            // Sleek modern smartphone with Dynamic Island pill, live pulse waveform, and home indicator
+            // Machined monolith smartphone with duotone glass screen, live telemetry pulse, & gesture bar
             let body = Rect::from_min_max(p(-0.27, -0.43), p(0.27, 0.43));
-            painter.rect_filled(
-                body,
-                CornerRadius::same(4),
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28),
-            );
-            painter.rect_stroke(body, CornerRadius::same(4), Stroke::new((s * 0.095).clamp(1.2, 1.8), color), egui::StrokeKind::Inside);
-            // Top speaker / Dynamic Island pill
-            painter.line_segment([p(-0.08, -0.32), p(0.08, -0.32)], Stroke::new(1.5_f32, color));
-            // Live telemetry pulse line on screen
+            paint_duotone_plate(painter, body, 4, dt);
+            painter.rect_stroke(body, CornerRadius::same(4), st, egui::StrokeKind::Inside);
+            // Top speaker slit
+            painter.line_segment([p(-0.08, -0.33), p(0.08, -0.33)], st_thin);
+            // Live hardware pulse waveform on display
             let pulse = vec![
                 p(-0.18, 0.02),
                 p(-0.08, 0.02),
@@ -185,265 +393,289 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
                 p(0.12, 0.02),
                 p(0.18, 0.02),
             ];
-            painter.add(Shape::line(pulse, Stroke::new(1.3_f32, color)));
-            // Bottom home indicator bar
-            painter.line_segment([p(-0.10, 0.32), p(0.10, 0.32)], Stroke::new(1.5_f32, color));
+            painter.add(Shape::line(pulse, st_accent));
+            // Bottom gesture rail
+            painter.line_segment([p(-0.10, 0.33), p(0.10, 0.33)], st_thin);
         }
+
         IconKind::Shield => {
-            // Sleek filled double-layered Security & Update Shield with crisp bold check emblem
-            let fill_pts = vec![
+            // Architectural double-bevel industrial firmware shield + crisp geometric check
+            let pts = vec![
                 p(0.0, -0.43),
-                p(0.36, -0.26),
-                p(0.32, 0.10),
+                p(0.37, -0.27),
+                p(0.33, 0.10),
                 p(0.0, 0.43),
-                p(-0.32, 0.10),
-                p(-0.36, -0.26),
+                p(-0.33, 0.10),
+                p(-0.37, -0.27),
             ];
-            painter.add(Shape::convex_polygon(
-                fill_pts.clone(),
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 38),
-                Stroke::NONE,
-            ));
-            let mut outline = fill_pts;
+            painter.add(Shape::convex_polygon(pts.clone(), dt.fill_bot, Stroke::NONE));
+            let top_facet = vec![p(0.0, -0.42), p(0.35, -0.26), p(0.32, -0.02), p(-0.32, -0.02), p(-0.35, -0.26)];
+            painter.add(Shape::convex_polygon(top_facet, dt.fill_top, Stroke::NONE));
+            let mut outline = pts;
             outline.push(p(0.0, -0.43));
-            painter.add(Shape::line(outline, Stroke::new((s * 0.10).clamp(1.3, 1.9), color)));
-            // Bold inner check emblem
-            let ck = Stroke::new((s * 0.115).clamp(1.5, 2.2), color);
+            painter.add(Shape::line(outline, st));
+
+            // Crisp geometric check emblem
+            let ck = Stroke::new((sw * 1.15).clamp(1.4, 2.0), dt.accent);
             painter.line_segment([p(-0.15, 0.01), p(-0.03, 0.14)], ck);
             painter.line_segment([p(-0.03, 0.14), p(0.18, -0.12)], ck);
         }
+
         IconKind::Profiles => {
-            // 3 stacked neon diamond layers
-            for dy in [-0.18, 0.0, 0.18] {
-                let pts = vec![
-                    p(0.0, dy - 0.14),
-                    p(0.34, dy),
-                    p(0.0, dy + 0.14),
-                    p(-0.34, dy),
-                    p(0.0, dy - 0.14),
-                ];
-                painter.add(Shape::line(pts, stroke));
-            }
+            // 3 precision isometric stacked hardware profile layers (top duotone plate + crisp chevrons)
+            let top_diamond = vec![
+                p(0.0, -0.36),
+                p(0.36, -0.18),
+                p(0.0, 0.0),
+                p(-0.36, -0.18),
+            ];
+            painter.add(Shape::convex_polygon(top_diamond.clone(), dt.fill_top, Stroke::NONE));
+            let mut top_outline = top_diamond;
+            top_outline.push(p(0.0, -0.36));
+            painter.add(Shape::line(top_outline, st));
+
+            // Middle & lower precision chevrons
+            let mid = vec![p(-0.36, 0.02), p(0.0, 0.20), p(0.36, 0.02)];
+            let bot = vec![p(-0.36, 0.20), p(0.0, 0.38), p(0.36, 0.20)];
+            painter.add(Shape::line(mid, st_accent));
+            painter.add(Shape::line(bot, st_thin));
         }
+
         IconKind::Settings => {
-            painter.circle_stroke(c, s * 0.20, stroke);
+            // Machined 8-tooth precision rotary gear with duotone plate & recessed axle bore
+            painter.circle_filled(c, s * 0.27, dt.fill_top);
+            painter.circle_stroke(c, s * 0.27, st);
             for i in 0..8 {
                 let a = (i as f32) * std::f32::consts::FRAC_PI_4;
-                let p0 = pos2(c.x + a.cos() * s * 0.24, c.y + a.sin() * s * 0.24);
-                let p1 = pos2(c.x + a.cos() * s * 0.38, c.y + a.sin() * s * 0.38);
-                painter.line_segment([p0, p1], stroke);
+                let p0 = pos2(c.x + a.cos() * s * 0.27, c.y + a.sin() * s * 0.27);
+                let p1 = pos2(c.x + a.cos() * s * 0.40, c.y + a.sin() * s * 0.40);
+                painter.line_segment([p0, p1], Stroke::new((sw * 1.15).clamp(1.4, 2.0), dt.stroke));
             }
+            painter.circle_filled(c, s * 0.12, CAVITY_DARK);
+            painter.circle_stroke(c, s * 0.12, st_accent);
         }
+
         IconKind::Bell => {
-            let dome = Rect::from_min_max(p(-0.24, -0.32), p(0.24, 0.18));
-            painter.rect_stroke(dome, CornerRadius::same(6), stroke, egui::StrokeKind::Middle);
-            painter.line_segment([p(-0.34, 0.20), p(0.34, 0.20)], stroke);
-            painter.circle_filled(p(0.0, 0.32), s * 0.07, color);
+            // Architectural industrial alert bell with duotone dome & crisp flange
+            let dome = Rect::from_min_max(p(-0.24, -0.30), p(0.24, 0.18));
+            paint_duotone_plate(painter, dome, 6, dt);
+            painter.rect_stroke(dome, CornerRadius::same(6), st, egui::StrokeKind::Inside);
+            painter.line_segment([p(0.0, -0.38), p(0.0, -0.30)], st_thin);
+            painter.line_segment([p(-0.34, 0.20), p(0.34, 0.20)], st);
+            painter.circle_filled(p(0.0, 0.33), (s * 0.075).max(1.3), dt.accent);
         }
+
         IconKind::CheckCircle => {
-            painter.circle_filled(
-                c,
-                s * 0.42,
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 36),
-            );
-            painter.circle_stroke(c, s * 0.42, Stroke::new(1.4_f32, color));
-            painter.line_segment([p(-0.18, 0.02), p(-0.04, 0.16)], Stroke::new(1.8_f32, color));
-            painter.line_segment([p(-0.04, 0.16), p(0.20, -0.14)], Stroke::new(1.8_f32, color));
+            painter.circle_filled(c, s * 0.42, dt.fill_top);
+            painter.circle_stroke(c, s * 0.42, st);
+            painter.line_segment([p(-0.18, 0.02), p(-0.04, 0.16)], st_accent);
+            painter.line_segment([p(-0.04, 0.16), p(0.20, -0.14)], st_accent);
         }
+
         IconKind::ChevronDown => {
-            painter.line_segment([p(-0.24, -0.10), p(0.0, 0.16)], stroke);
-            painter.line_segment([p(0.0, 0.16), p(0.24, -0.10)], stroke);
+            painter.line_segment([p(-0.24, -0.10), p(0.0, 0.16)], st);
+            painter.line_segment([p(0.0, 0.16), p(0.24, -0.10)], st);
         }
+
         IconKind::ChevronRight => {
-            painter.line_segment([p(-0.10, -0.24), p(0.16, 0.0)], stroke);
-            painter.line_segment([p(0.16, 0.0), p(-0.10, 0.24)], stroke);
+            painter.line_segment([p(-0.10, -0.24), p(0.16, 0.0)], st);
+            painter.line_segment([p(0.16, 0.0), p(-0.10, 0.24)], st);
         }
+
         IconKind::PcTower => {
             paint_pc_tower(painter, rect);
         }
+
         IconKind::Wifi => {
-            // 3 smooth wireless signal arcs + base dot
-            let base = p(0.0, 0.28);
-            painter.circle_filled(base, s * 0.08, color);
-            for &rad in &[0.22_f32, 0.36, 0.50] {
-                let segs = 10;
+            let base = p(0.0, 0.29);
+            painter.circle_filled(base, (s * 0.08).max(1.3), dt.accent);
+            for (idx, &rad) in [0.22_f32, 0.36, 0.50].iter().enumerate() {
+                let segs = 12;
                 let mut pts = Vec::with_capacity(segs + 1);
                 for i in 0..=segs {
                     let a = -std::f32::consts::FRAC_PI_4 * 3.0
                         + (i as f32 / segs as f32) * std::f32::consts::FRAC_PI_2;
                     pts.push(pos2(base.x + a.cos() * s * rad, base.y + a.sin() * s * rad));
                 }
-                painter.add(Shape::line(pts, Stroke::new((s * 0.10).clamp(1.3, 2.0), color)));
+                let arc_st = if idx == 0 { st_accent } else { st };
+                painter.add(Shape::line(pts, arc_st));
             }
         }
+
         IconKind::Ethernet => {
-            // RJ45 jack outline + pins
-            let jack = Rect::from_min_max(p(-0.34, -0.26), p(0.34, 0.24));
-            painter.rect_stroke(jack, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
-            for dx in [-0.16, 0.0, 0.16] {
-                painter.line_segment([p(dx, -0.24), p(dx, -0.06)], stroke);
+            // Precision industrial RJ45 socket with stepped clip notch & 4 contact pins
+            let jack = Rect::from_min_max(p(-0.35, -0.26), p(0.35, 0.24));
+            paint_duotone_plate(painter, jack, 2, dt);
+            painter.rect_stroke(jack, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            for dx in [-0.18_f32, -0.06, 0.06, 0.18] {
+                painter.line_segment([p(dx, -0.24), p(dx, -0.06)], st_accent);
             }
-            painter.line_segment([p(0.0, 0.24), p(0.0, 0.40)], stroke);
-            painter.line_segment([p(-0.26, 0.40), p(0.26, 0.40)], stroke);
+            painter.line_segment([p(0.0, 0.24), p(0.0, 0.40)], st_thin);
+            painter.line_segment([p(-0.26, 0.40), p(0.26, 0.40)], st);
         }
+
         IconKind::Bluetooth => {
+            let badge = Rect::from_min_max(p(-0.34, -0.42), p(0.34, 0.42));
+            paint_duotone_plate(painter, badge, 5, dt);
+            painter.rect_stroke(badge, CornerRadius::same(5), st_thin, egui::StrokeKind::Inside);
             let pts = vec![
-                p(-0.22, -0.18),
-                p(0.22, 0.18),
-                p(0.0, 0.38),
-                p(0.0, -0.38),
-                p(0.22, -0.18),
-                p(-0.22, 0.18),
+                p(-0.16, -0.15),
+                p(0.16, 0.14),
+                p(0.0, 0.29),
+                p(0.0, -0.29),
+                p(0.16, -0.14),
+                p(-0.16, 0.15),
             ];
-            painter.add(Shape::line(pts, stroke));
+            painter.add(Shape::line(pts, st_accent));
         }
+
         IconKind::Audio => {
-            // Speaker cone + sound wave
+            // Precision studio acoustic driver + 2 clean soundwave arcs
+            let housing = Rect::from_min_max(p(-0.36, -0.14), p(-0.16, 0.14));
+            painter.rect_filled(housing, CornerRadius::same(1), dt.fill_top);
             let cone = vec![
-                p(-0.34, -0.12),
-                p(-0.14, -0.12),
-                p(0.08, -0.32),
-                p(0.08, 0.32),
-                p(-0.14, 0.12),
-                p(-0.34, 0.12),
+                p(-0.36, -0.14),
+                p(-0.15, -0.14),
+                p(0.07, -0.32),
+                p(0.07, 0.32),
+                p(-0.15, 0.14),
+                p(-0.36, 0.14),
             ];
-            painter.add(Shape::convex_polygon(cone, color, Stroke::NONE));
-            for &rad in &[0.20_f32, 0.34] {
+            painter.add(Shape::convex_polygon(cone.clone(), dt.fill_top, Stroke::NONE));
+            let mut outline = cone;
+            outline.push(p(-0.36, -0.14));
+            painter.add(Shape::line(outline, st));
+            for (idx, &rad) in [0.20_f32, 0.34].iter().enumerate() {
                 let mut pts = Vec::with_capacity(9);
                 for i in 0..=8 {
-                    let a = -0.7 + (i as f32 / 8.0) * 1.4;
-                    pts.push(pos2(c.x + s * 0.10 + a.cos() * s * rad, c.y + a.sin() * s * rad));
+                    let a = -0.68 + (i as f32 / 8.0) * 1.36;
+                    pts.push(pos2(c.x + s * 0.09 + a.cos() * s * rad, c.y + a.sin() * s * rad));
                 }
-                painter.add(Shape::line(pts, Stroke::new((s * 0.10).clamp(1.3, 2.0), color)));
+                painter.add(Shape::line(pts, if idx == 0 { st_accent } else { st }));
             }
         }
     }
 }
 
-/// Tall, crisp High-Tower gaming PC chassis illustration for desktop builds (e.g. PANDORA).
+/// Futuristic industrial full-tower PC chassis (refined brushed titanium + swept intake turbines).
 pub fn paint_pc_tower(painter: &Painter, rect: Rect) {
-    // Tall vertical full-tower proportions (~0.62 width-to-height ratio)
     let h = rect.height() * 0.94;
     let w = (h * 0.62).min(rect.width() * 0.90);
     let c = rect.center();
     let tower = Rect::from_center_size(pos2(c.x, c.y - 1.5), vec2(w, h));
 
-    // Subtle ambient cyan/purple glow behind the high tower
-    painter.rect_filled(
-        tower.expand(2.5),
-        CornerRadius::same(7),
-        Color32::from_rgba_unmultiplied(34, 211, 238, 16),
-    );
+    // Brushed dark-titanium chassis with subtle vertical depth & precision metallic frame
+    paint_metallic_plate(painter, tower, 4, TITANIUM_MID, 1.35);
 
-    // Outer brushed-metal high-tower chassis
-    painter.rect_filled(tower, CornerRadius::same(5), Color32::from_rgb(19, 24, 44));
-    painter.rect_stroke(
-        tower,
-        CornerRadius::same(5),
-        Stroke::new(1.5_f32, Color32::from_rgb(78, 98, 152)),
-        egui::StrokeKind::Inside,
-    );
-
-    // Top mesh ventilation & subtle I/O accent bar
+    // Top brushed I/O vent strip & subtle power dot
     painter.line_segment(
         [
-            pos2(tower.left() + 5.0, tower.top() + 3.0),
-            pos2(tower.right() - 9.0, tower.top() + 3.0),
+            pos2(tower.left() + 5.0, tower.top() + 3.2),
+            pos2(tower.right() - 10.0, tower.top() + 3.2),
         ],
-        Stroke::new(1.3_f32, Color32::from_rgb(56, 72, 114)),
+        Stroke::new(1.1_f32, TITANIUM_DIM),
     );
-    painter.circle_filled(pos2(tower.right() - 5.0, tower.top() + 3.2), 1.4, NEON_CYAN);
+    painter.circle_filled(pos2(tower.right() - 5.2, tower.top() + 3.2), 1.3, NEON_CYAN);
 
-    // Upper tempered-glass main chamber (top ~72% of chassis)
+    // Smoked tempered-glass chamber (upper ~75%)
     let psu_split_y = tower.top() + tower.height() * 0.77;
     let glass = Rect::from_min_max(
-        pos2(tower.left() + 3.5, tower.top() + 6.0),
-        pos2(tower.left() + tower.width() * 0.72, psu_split_y - 2.0),
+        pos2(tower.left() + 3.5, tower.top() + 6.2),
+        pos2(tower.left() + tower.width() * 0.75, psu_split_y - 2.0),
     );
-    painter.rect_filled(glass, CornerRadius::same(3), Color32::from_rgb(8, 12, 25));
+    painter.rect_filled(glass, CornerRadius::same(2), CAVITY_DARK);
     painter.rect_stroke(
         glass,
-        CornerRadius::same(3),
-        Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(34, 211, 238, 130)),
+        CornerRadius::same(2),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 120)),
         egui::StrokeKind::Inside,
     );
 
-    // Subtle tempered-glass diagonal reflection sheen
+    // Subtle glass specular reflection
     painter.line_segment(
         [
-            pos2(glass.left() + 2.5, glass.top() + 8.0),
-            pos2(glass.left() + 9.0, glass.top() + 2.5),
+            pos2(glass.left() + 2.5, glass.top() + 8.5),
+            pos2(glass.left() + 8.5, glass.top() + 2.5),
         ],
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+        Stroke::new(0.85_f32, SPECULAR_TOP),
     );
 
-    // 3 vertically stacked RGB intake fans inside the tall chamber
-    let fan_r = (glass.width() * 0.29).clamp(3.6, 7.2);
+    // 3 precision swept-blade intake turbines in refined duotone (violet-indigo -> titanium)
+    let fan_r = (glass.width() * 0.31).clamp(3.8, 7.4);
     for (idx, fy) in [0.20_f32, 0.50, 0.80].iter().enumerate() {
         let fc = pos2(glass.center().x, glass.top() + glass.height() * fy);
-        let col = match idx {
-            0 => NEON_CYAN,
-            1 => NEON_PURPLE,
-            _ => NEON_PINK,
+        let ring_col = match idx {
+            0 => lerp_color(NEON_CYAN, TITANIUM_LIGHT, 0.35),
+            1 => INDIGO_ACCENT,
+            _ => lerp_color(NEON_PURPLE, TITANIUM_MID, 0.30),
         };
-        painter.circle_filled(fc, fan_r + 1.1, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 28));
-        painter.circle_stroke(fc, fan_r, Stroke::new(1.4_f32, col));
-        painter.circle_filled(fc, fan_r * 0.36, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 175));
+        painter.circle_filled(
+            fc,
+            fan_r,
+            Color32::from_rgba_unmultiplied(ring_col.r(), ring_col.g(), ring_col.b(), 18),
+        );
+        painter.circle_stroke(fc, fan_r, Stroke::new(1.15_f32, ring_col));
+        paint_swept_impeller(painter, fc, fan_r * 0.86, 5, ring_col, CAVITY_DARK);
     }
 
-    // Bottom PSU shroud compartment (gives the unmistakable tall tower silhouette!)
+    // Bottom PSU shroud compartment with precision machined trim
     let psu = Rect::from_min_max(
         pos2(tower.left() + 3.5, psu_split_y),
-        pos2(tower.left() + tower.width() * 0.72, tower.bottom() - 3.5),
+        pos2(tower.left() + tower.width() * 0.75, tower.bottom() - 3.5),
     );
-    painter.rect_filled(psu, CornerRadius::same(2), Color32::from_rgb(13, 17, 33));
+    painter.rect_filled(psu, CornerRadius::same(2), Color32::from_rgb(16, 21, 36));
     painter.rect_stroke(
         psu,
         CornerRadius::same(2),
-        Stroke::new(0.9_f32, Color32::from_rgb(48, 60, 96)),
+        Stroke::new(0.9_f32, TITANIUM_DIM),
         egui::StrokeKind::Inside,
     );
-    // Tiny horizontal PSU accent bar
     painter.line_segment(
         [
-            pos2(psu.left() + 3.0, psu.center().y),
-            pos2(psu.left() + psu.width() * 0.58, psu.center().y),
+            pos2(psu.left() + 3.5, psu.center().y),
+            pos2(psu.left() + psu.width() * 0.56, psu.center().y),
         ],
-        Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(168, 85, 247, 170)),
+        Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(152, 122, 248, 165)),
     );
 
-    // Tall vertical neon RGB light strip along the right front panel
-    let strip_x = tower.right() - tower.width() * 0.14;
-    let segs = 8;
+    // Restrained architectural vertical edge accent on front fascia
+    let strip_x = tower.right() - tower.width() * 0.12;
+    let segs = 6;
     for i in 0..segs {
         let t0 = i as f32 / segs as f32;
         let t1 = (i + 1) as f32 / segs as f32;
-        let y0 = tower.top() + 7.5 + t0 * (tower.height() - 18.0);
-        let y1 = tower.top() + 7.5 + t1 * (tower.height() - 18.0);
-        let col = lerp_color(NEON_CYAN, NEON_PINK, (t0 + t1) * 0.5);
-        painter.line_segment([pos2(strip_x, y0), pos2(strip_x, y1)], Stroke::new(2.3_f32, col));
+        let y0 = tower.top() + 8.0 + t0 * (tower.height() - 19.0);
+        let y1 = tower.top() + 8.0 + t1 * (tower.height() - 19.0);
+        let col = lerp_color(
+            lerp_color(NEON_CYAN, TITANIUM_LIGHT, 0.30),
+            INDIGO_ACCENT,
+            (t0 + t1) * 0.5,
+        );
+        painter.line_segment([pos2(strip_x, y0), pos2(strip_x, y1)], Stroke::new(1.6_f32, col));
     }
 
-    // Emerald power status indicator at bottom-right front
-    painter.circle_filled(pos2(strip_x, tower.bottom() - 5.5), 1.8, NEON_GREEN);
-
-    // Sturdy high-tower rubber feet
-    let foot_h = 2.6;
-    let left_foot = Rect::from_min_max(
-        pos2(tower.left() + 3.0, tower.bottom()),
-        pos2(tower.left() + 10.0, tower.bottom() + foot_h),
+    // Subtle status LED + machined feet
+    painter.circle_filled(pos2(strip_x, tower.bottom() - 5.2), 1.5, NEON_GREEN);
+    let foot_h = 2.4;
+    painter.rect_filled(
+        Rect::from_min_max(
+            pos2(tower.left() + 3.5, tower.bottom()),
+            pos2(tower.left() + 10.5, tower.bottom() + foot_h),
+        ),
+        CornerRadius::same(1),
+        TITANIUM_DIM,
     );
-    let right_foot = Rect::from_min_max(
-        pos2(tower.right() - 10.0, tower.bottom()),
-        pos2(tower.right() - 3.0, tower.bottom() + foot_h),
+    painter.rect_filled(
+        Rect::from_min_max(
+            pos2(tower.right() - 10.5, tower.bottom()),
+            pos2(tower.right() - 3.5, tower.bottom() + foot_h),
+        ),
+        CornerRadius::same(1),
+        TITANIUM_DIM,
     );
-    painter.rect_filled(left_foot, CornerRadius::same(1), Color32::from_rgb(90, 108, 152));
-    painter.rect_filled(right_foot, CornerRadius::same(1), Color32::from_rgb(90, 108, 152));
-
-    let _ = (Pos2::ZERO, TEXT_PRIMARY);
 }
 
-/// Sleek open laptop illustration automatically displayed on laptops (e.g. Acer Nitro / Aspire).
+/// Futuristic industrial aluminum laptop illustration (auto-shown on laptops like Acer).
 pub fn paint_laptop(painter: &Painter, rect: Rect) {
     let w = rect.width() * 0.94;
     let h = (w * 0.76).min(rect.height() * 0.92);
@@ -452,35 +684,22 @@ pub fn paint_laptop(painter: &Painter, rect: Rect) {
     let screen_h = h * 0.68;
     let screen_w = w * 0.80;
 
-    // Outer display lid
     let lid = Rect::from_min_size(pos2(c.x - screen_w * 0.5, top), vec2(screen_w, screen_h));
-    painter.rect_filled(
-        lid.expand(2.0),
-        CornerRadius::same(5),
-        Color32::from_rgba_unmultiplied(34, 211, 238, 18),
-    );
-    painter.rect_filled(lid, CornerRadius::same(4), Color32::from_rgb(20, 26, 46));
-    painter.rect_stroke(
-        lid,
-        CornerRadius::same(4),
-        Stroke::new(1.5_f32, Color32::from_rgb(82, 104, 158)),
-        egui::StrokeKind::Inside,
-    );
+    paint_metallic_plate(painter, lid, 3, TITANIUM_MID, 1.35);
 
-    // Inner glowing widescreen display
     let disp = lid.shrink2(vec2(3.2, 3.2));
-    painter.rect_filled(disp, CornerRadius::same(2), Color32::from_rgb(9, 15, 32));
+    painter.rect_filled(disp, CornerRadius::same(2), CAVITY_DARK);
     painter.rect_stroke(
         disp,
         CornerRadius::same(2),
-        Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(34, 211, 238, 110)),
+        Stroke::new(0.85_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 110)),
         egui::StrokeKind::Inside,
     );
 
-    // Tiny webcam dot
-    painter.circle_filled(pos2(lid.center().x, lid.top() + 1.8), 1.0, Color32::from_rgb(120, 145, 195));
+    // Webcam micro-lens
+    painter.circle_filled(pos2(lid.center().x, lid.top() + 1.8), 0.9, TITANIUM_MID);
 
-    // Stylized live telemetry glow line inside the laptop screen
+    // Refined live telemetry curve on laptop display
     let wave = vec![
         pos2(disp.left() + 3.0, disp.bottom() - 5.0),
         pos2(disp.left() + disp.width() * 0.28, disp.center().y + 1.5),
@@ -488,16 +707,16 @@ pub fn paint_laptop(painter: &Painter, rect: Rect) {
         pos2(disp.left() + disp.width() * 0.74, disp.center().y + 0.5),
         pos2(disp.right() - 3.0, disp.top() + 4.5),
     ];
-    painter.add(Shape::line(wave, Stroke::new(1.6_f32, NEON_CYAN)));
+    painter.add(Shape::line(wave, Stroke::new(1.4_f32, lerp_color(NEON_CYAN, TITANIUM_LIGHT, 0.28))));
 
-    // Metallic hinge
+    // Central CNC hinge
     let hinge_y = lid.bottom() + 1.0;
     painter.line_segment(
-        [pos2(lid.left() + 5.0, hinge_y), pos2(lid.right() - 5.0, hinge_y)],
-        Stroke::new(2.0_f32, Color32::from_rgb(95, 115, 165)),
+        [pos2(lid.left() + 6.0, hinge_y), pos2(lid.right() - 6.0, hinge_y)],
+        Stroke::new(1.8_f32, TITANIUM_DIM),
     );
 
-    // Angled keyboard deck (perspective trapezoid!)
+    // Brushed aluminum angled deck
     let deck_top = hinge_y + 1.0;
     let deck_bot = top + h;
     let deck_pts = vec![
@@ -508,251 +727,230 @@ pub fn paint_laptop(painter: &Painter, rect: Rect) {
     ];
     painter.add(Shape::convex_polygon(
         deck_pts,
-        Color32::from_rgb(28, 36, 62),
-        Stroke::new(1.3_f32, Color32::from_rgb(84, 106, 158)),
+        PLATE_TOP,
+        Stroke::new(1.25_f32, TITANIUM_MID),
     ));
-
-    // Front lip bevel + subtle touchpad + emerald power LED
     painter.line_segment(
         [pos2(c.x - w * 0.48, deck_bot - 0.5), pos2(c.x + w * 0.48, deck_bot - 0.5)],
-        Stroke::new(2.0_f32, Color32::from_rgb(65, 84, 130)),
+        Stroke::new(1.8_f32, TITANIUM_DIM),
     );
     painter.line_segment(
         [pos2(c.x - 6.0, deck_top + 4.0), pos2(c.x + 6.0, deck_top + 4.0)],
-        Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(168, 85, 247, 175)),
+        Stroke::new(1.2_f32, INDIGO_ACCENT),
     );
-    painter.circle_filled(pos2(c.x + w * 0.36, deck_top + 3.0), 1.5, NEON_GREEN);
+    painter.circle_filled(pos2(c.x + w * 0.36, deck_top + 3.0), 1.4, NEON_GREEN);
 }
 
-/// Bigger, sharper vendor-aware CPU silicon package badge (Intel cyan-blue / AMD crimson-orange).
+/// Precision industrial vendor-aware CPU silicon die badge (matches reference row 2, col 4).
 pub fn paint_cpu_badge(painter: &Painter, rect: Rect, vendor: CpuVendor) {
     let s = rect.width().min(rect.height());
     let c = rect.center();
-    let (accent, fill_tint) = match vendor {
-        CpuVendor::Intel => (NEON_CYAN, Color32::from_rgb(14, 34, 58)),
-        CpuVendor::Amd => (Color32::from_rgb(249, 115, 22), Color32::from_rgb(52, 22, 16)),
-        CpuVendor::Other => (NEON_BLUE, Color32::from_rgb(18, 28, 52)),
+    let accent = match vendor {
+        CpuVendor::Intel => lerp_color(NEON_CYAN, TITANIUM_LIGHT, 0.22),
+        CpuVendor::Amd => Color32::from_rgb(234, 108, 44),
+        CpuVendor::Other => INDIGO_ACCENT,
     };
 
-    // Precision gold/metallic pins on all 4 sides
-    let pcb = Rect::from_center_size(c, vec2(s * 0.68, s * 0.68));
+    let pkg = Rect::from_center_size(c, vec2(s * 0.64, s * 0.64));
     let pin_len = s * 0.14;
-    let pin_col = Color32::from_rgb(175, 195, 225);
-    for i in 0..4 {
-        let t = -0.22 + (i as f32) * (0.44 / 3.0);
-        let dx = t * s;
-        let dy = t * s;
-        painter.line_segment([pos2(c.x + dx, pcb.top()), pos2(c.x + dx, pcb.top() - pin_len)], Stroke::new(1.4_f32, pin_col));
-        painter.line_segment([pos2(c.x + dx, pcb.bottom()), pos2(c.x + dx, pcb.bottom() + pin_len)], Stroke::new(1.4_f32, pin_col));
-        painter.line_segment([pos2(pcb.left(), c.y + dy), pos2(pcb.left() - pin_len, c.y + dy)], Stroke::new(1.4_f32, pin_col));
-        painter.line_segment([pos2(pcb.right(), c.y + dy), pos2(pcb.right() + pin_len, c.y + dy)], Stroke::new(1.4_f32, pin_col));
+    let pin_st = Stroke::new((s * 0.055).clamp(1.15, 1.55), TITANIUM_MID);
+
+    // 12 precision contact pins (3 per side — crisp, spacious, industrial!)
+    for d in [-0.17_f32, 0.0, 0.17] {
+        let off = d * s;
+        painter.line_segment([pos2(c.x + off, pkg.top()), pos2(c.x + off, pkg.top() - pin_len)], pin_st);
+        painter.line_segment([pos2(c.x + off, pkg.bottom()), pos2(c.x + off, pkg.bottom() + pin_len)], pin_st);
+        painter.line_segment([pos2(pkg.left(), c.y + off), pos2(pkg.left() - pin_len, c.y + off)], pin_st);
+        painter.line_segment([pos2(pkg.right(), c.y + off), pos2(pkg.right() + pin_len, c.y + off)], pin_st);
     }
 
-    // Outer substrate PCB
-    painter.rect_filled(pcb, CornerRadius::same(3), fill_tint);
-    painter.rect_stroke(pcb, CornerRadius::same(3), Stroke::new(1.4_f32, accent), egui::StrokeKind::Inside);
+    // Chamfered outer substrate package with subtle metallic depth
+    let cut = s * 0.12;
+    let pkg_pts = chamfered_tr_points(pkg, cut);
+    painter.add(Shape::convex_polygon(pkg_pts.clone(), PLATE_BOT, Stroke::NONE));
+    let top_tint = Rect::from_min_max(pkg.min, pos2(pkg.max.x - cut * 0.6, pkg.center().y));
+    painter.rect_filled(top_tint, CornerRadius::same(1), PLATE_TOP);
+    let mut outline = pkg_pts;
+    outline.push(pkg.min);
+    painter.add(Shape::line(outline, Stroke::new(1.35_f32, TITANIUM_LIGHT)));
 
-    // Raised metallic IHS heatspreader
-    let ihs = pcb.shrink(s * 0.10);
-    painter.rect_filled(ihs, CornerRadius::same(2), Color32::from_rgb(24, 32, 56));
+    // Recessed precision silicon core frame in refined vendor accent
+    let core = pkg.shrink(s * 0.13);
+    painter.rect_filled(
+        core,
+        CornerRadius::same(1),
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 30),
+    );
     painter.rect_stroke(
-        ihs,
-        CornerRadius::same(2),
-        Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 190)),
+        core,
+        CornerRadius::same(1),
+        Stroke::new(1.25_f32, accent),
         egui::StrokeKind::Inside,
     );
 
-    // Vendor core emblem inside the heatspreader
-    match vendor {
-        CpuVendor::Intel => {
-            // Crisp Intel-inspired core bar + dot ("i" silhouette)
-            painter.circle_filled(pos2(c.x, c.y - s * 0.10), s * 0.055, accent);
-            painter.rect_filled(
-                Rect::from_center_size(pos2(c.x, c.y + s * 0.055), vec2(s * 0.095, s * 0.18)),
-                CornerRadius::same(1),
-                accent,
-            );
-        }
-        CpuVendor::Amd => {
-            // Crisp AMD corner arrow motif
-            let r = s * 0.12;
-            painter.line_segment([pos2(c.x - r, c.y - r), pos2(c.x + r, c.y - r)], Stroke::new(2.0_f32, accent));
-            painter.line_segment([pos2(c.x + r, c.y - r), pos2(c.x + r, c.y + r)], Stroke::new(2.0_f32, accent));
-            painter.circle_filled(pos2(c.x - r * 0.4, c.y + r * 0.4), s * 0.055, accent);
-        }
-        CpuVendor::Other => {
-            painter.rect_filled(ihs.shrink(s * 0.08), CornerRadius::same(1), accent);
-        }
-    }
-
-    // Tiny gold Pin-1 alignment triangle in bottom-left corner of substrate
-    let tri = vec![
-        pos2(pcb.left() + 1.5, pcb.bottom() - 1.5),
-        pos2(pcb.left() + 4.8, pcb.bottom() - 1.5),
-        pos2(pcb.left() + 1.5, pcb.bottom() - 4.8),
-    ];
-    painter.add(Shape::convex_polygon(tri, Color32::from_rgb(245, 196, 66), Stroke::NONE));
+    // Subtle Pin-1 gold bevel dot in bottom-left
+    painter.circle_filled(pos2(pkg.left() + 3.0, pkg.bottom() - 3.0), 1.15, PIN_GOLD_MUTED);
 }
 
-/// Real graphics card silhouette (NVIDIA GeForce green / AMD Radeon red / Intel Arc blue).
+/// Precision industrial GPU graphics card (matches reference row 2, col 3 with brushed titanium depth).
 pub fn paint_gpu_card(painter: &Painter, rect: Rect, vendor: GpuVendor) {
-    let w = rect.width() * 0.96;
-    let h = (w * 0.54).min(rect.height() * 0.88);
+    let w = rect.width() * 0.94;
+    let h = (w * 0.56).min(rect.height() * 0.86);
     let c = rect.center();
-    let card = Rect::from_center_size(pos2(c.x + 1.0, c.y - 1.0), vec2(w - 3.0, h));
+    let card = Rect::from_center_size(pos2(c.x + 1.5, c.y - 1.0), vec2(w - 4.0, h));
 
     let accent = match vendor {
-        GpuVendor::Nvidia => Color32::from_rgb(118, 185, 0), // Signature NVIDIA green (#76B900)
-        GpuVendor::Amd => Color32::from_rgb(239, 68, 68),    // Signature Radeon red
-        GpuVendor::Intel => NEON_BLUE,                        // Intel Arc/Iris blue
-        GpuVendor::Other => NEON_CYAN,
+        GpuVendor::Nvidia => Color32::from_rgb(122, 188, 28), // Refined NVIDIA green
+        GpuVendor::Amd => Color32::from_rgb(225, 76, 76),     // Refined Radeon crimson
+        GpuVendor::Intel => lerp_color(NEON_BLUE, TITANIUM_LIGHT, 0.25),
+        GpuVendor::Other => INDIGO_ACCENT,
     };
 
-    // Left vertical stainless I/O display bracket
-    let bracket_x = card.left() - 1.5;
-    painter.line_segment(
-        [pos2(bracket_x, card.top() - 2.0), pos2(bracket_x, card.bottom() + 4.0)],
-        Stroke::new(2.0_f32, Color32::from_rgb(155, 172, 205)),
-    );
-    painter.line_segment(
-        [pos2(bracket_x - 2.5, card.top() - 2.0), pos2(bracket_x, card.top() - 2.0)],
-        Stroke::new(1.8_f32, Color32::from_rgb(155, 172, 205)),
-    );
+    // Precision left PCIe stainless I/O bracket + top mounting lip
+    let bx = card.left() - 1.5;
+    let br_st = Stroke::new(1.55_f32, TITANIUM_LIGHT);
+    painter.line_segment([pos2(bx - 3.0, card.top() - 2.5), pos2(bx, card.top() - 2.5)], br_st);
+    painter.line_segment([pos2(bx, card.top() - 2.5), pos2(bx, card.bottom() + 4.5)], br_st);
 
-    // Dark sculpted RTX-style GPU shroud body
-    painter.rect_filled(card, CornerRadius::same(3), Color32::from_rgb(19, 24, 42));
-    painter.rect_stroke(
-        card,
-        CornerRadius::same(3),
-        Stroke::new(1.3_f32, Color32::from_rgb(86, 102, 146)),
-        egui::StrokeKind::Inside,
-    );
+    // Chamfered industrial shroud body with top/bottom metallic depth
+    let cut = (card.height() * 0.26).clamp(3.0, 5.5);
+    let shroud_pts = chamfered_tr_points(card, cut);
+    painter.add(Shape::convex_polygon(shroud_pts.clone(), PLATE_BOT, Stroke::NONE));
+    let upper = Rect::from_min_max(card.min, pos2(card.max.x - cut * 0.7, card.center().y));
+    painter.rect_filled(upper, CornerRadius::same(1), PLATE_TOP);
+    let mut outline = shroud_pts;
+    outline.push(card.min);
+    painter.add(Shape::line(outline, Stroke::new(1.3_f32, TITANIUM_LIGHT)));
 
-    // Signature glowing vendor accent strip along the top edge (GeForce / Radeon / Arc)
+    // Restrained vendor accent rail along top shroud edge
     painter.line_segment(
         [
-            pos2(card.left() + 4.0, card.top() + 1.8),
-            pos2(card.right() - 4.0, card.top() + 1.8),
+            pos2(card.left() + 3.0, card.top() + 1.6),
+            pos2(card.right() - cut - 1.5, card.top() + 1.6),
         ],
-        Stroke::new(2.1_f32, accent),
+        Stroke::new(1.6_f32, accent),
     );
 
-    // Dual recessed GPU cooling fans
-    let fan_r = (card.height() * 0.30).clamp(3.2, 6.2);
-    for fx in [0.30_f32, 0.72] {
-        let fc = pos2(card.left() + card.width() * fx, card.center().y + 1.0);
-        painter.circle_filled(fc, fan_r, Color32::from_rgb(10, 13, 25));
-        painter.circle_stroke(
-            fc,
-            fan_r,
-            Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 210)),
-        );
-        // Subtle 3-blade fan hub silhouette
-        for b in 0..3 {
-            let a = (b as f32) * (std::f32::consts::TAU / 3.0) + 0.4;
-            painter.line_segment(
-                [fc, pos2(fc.x + a.cos() * (fan_r - 1.0), fc.y + a.sin() * (fan_r - 1.0))],
-                Stroke::new(1.0_f32, Color32::from_rgb(125, 145, 185)),
-            );
-        }
-        painter.circle_filled(fc, fan_r * 0.30, accent);
-    }
+    // 2 precision vertical intake louver slots on left (signature silhouette from reference!)
+    let vent_top = card.top() + card.height() * 0.30;
+    let vent_bot = card.bottom() - card.height() * 0.22;
+    painter.line_segment(
+        [pos2(card.left() + card.width() * 0.18, vent_top), pos2(card.left() + card.width() * 0.18, vent_bot)],
+        Stroke::new(1.3_f32, TITANIUM_MID),
+    );
+    painter.line_segment(
+        [pos2(card.left() + card.width() * 0.32, vent_top), pos2(card.left() + card.width() * 0.32, vent_bot)],
+        Stroke::new(1.3_f32, TITANIUM_MID),
+    );
 
-    // Gold PCIe x16 bottom edge connector with realistic notch
-    let pcie_y = card.bottom() + 1.6;
-    let gold = Color32::from_rgb(234, 179, 8);
-    painter.line_segment(
-        [pos2(card.left() + 4.0, pcie_y), pos2(card.left() + 10.0, pcie_y)],
-        Stroke::new(2.2_f32, gold),
-    );
-    painter.line_segment(
-        [pos2(card.left() + 12.5, pcie_y), pos2(card.left() + card.width() * 0.74, pcie_y)],
-        Stroke::new(2.2_f32, gold),
-    );
+    // Recessed swept turbine fan on right
+    let fan_r = (card.height() * 0.34).clamp(4.0, 6.8);
+    let fc = pos2(card.left() + card.width() * 0.67, card.center().y + 0.8);
+    painter.circle_filled(fc, fan_r, CAVITY_DARK);
+    painter.circle_stroke(fc, fan_r, Stroke::new(1.15_f32, accent));
+    paint_swept_impeller(painter, fc, fan_r * 0.88, 6, TITANIUM_LIGHT, CAVITY_DARK);
+
+    // Segmented PCIe edge connector tabs along bottom
+    let tab_y = card.bottom() + 2.4;
+    let tab_st = Stroke::new(1.35_f32, PIN_GOLD_MUTED);
+    painter.line_segment([pos2(card.left() + 5.0, tab_y), pos2(card.left() + 13.0, tab_y)], tab_st);
+    painter.line_segment([pos2(card.left() + 16.5, tab_y), pos2(card.left() + card.width() * 0.72, tab_y)], tab_st);
 }
 
-/// Real RAM module ("stick") silhouette — Desktop RGB DIMM vs compact Laptop SO-DIMM!
+/// Precision industrial RAM stick (Desktop DDR5 DIMM vs compact Laptop SO-DIMM — matches reference row 1, col 2).
 pub fn paint_ram_stick(painter: &Painter, rect: Rect, form_factor: RamFormFactor) {
     let c = rect.center();
-    let gold = Color32::from_rgb(234, 179, 8);
 
     match form_factor {
         RamFormFactor::Dimm => {
-            let w = rect.width() * 0.96;
-            let h = (w * 0.42).min(rect.height() * 0.82);
-            let stick = Rect::from_center_size(pos2(c.x, c.y - 1.0), vec2(w, h));
+            let w = rect.width() * 0.94;
+            let h = (w * 0.44).min(rect.height() * 0.76);
+            let body = Rect::from_center_size(pos2(c.x, c.y - 1.2), vec2(w, h));
 
-            // Glowing RGB top diffuser lightbar (Cyan -> Purple -> Pink)
-            let segs = 6;
+            // Brushed dark-titanium heatspreader with subtle vertical depth
+            paint_metallic_plate(painter, body, 1, TITANIUM_LIGHT, 1.3);
+
+            // Restrained duotone top diffuser accent rail (violet -> steel-cyan)
+            let segs = 4;
             for i in 0..segs {
                 let t0 = i as f32 / segs as f32;
                 let t1 = (i + 1) as f32 / segs as f32;
-                let x0 = stick.left() + 2.0 + t0 * (stick.width() - 4.0);
-                let x1 = stick.left() + 2.0 + t1 * (stick.width() - 4.0);
-                let col = lerp_color(NEON_CYAN, NEON_PINK, (t0 + t1) * 0.5);
+                let x0 = body.left() + 2.5 + t0 * (body.width() - 5.0);
+                let x1 = body.left() + 2.5 + t1 * (body.width() - 5.0);
+                let col = lerp_color(
+                    lerp_color(NEON_CYAN, TITANIUM_LIGHT, 0.30),
+                    INDIGO_ACCENT,
+                    (t0 + t1) * 0.5,
+                );
                 painter.line_segment(
-                    [pos2(x0, stick.top() + 1.4), pos2(x1, stick.top() + 1.4)],
-                    Stroke::new(2.4_f32, col),
+                    [pos2(x0, body.top() + 1.5), pos2(x1, body.top() + 1.5)],
+                    Stroke::new(1.5_f32, col),
                 );
             }
 
-            // Sculpted dark metallic heatspreader body
-            let body = Rect::from_min_max(
-                pos2(stick.left(), stick.top() + 3.0),
-                pos2(stick.right(), stick.bottom()),
-            );
-            painter.rect_filled(body, CornerRadius::same(2), Color32::from_rgb(20, 24, 46));
-            painter.rect_stroke(
-                body,
-                CornerRadius::same(2),
-                Stroke::new(1.2_f32, NEON_PURPLE),
-                egui::StrokeKind::Inside,
-            );
+            // Signature left & right semicircular DIMM retention notches
+            painter.circle_filled(pos2(body.left(), body.center().y + 0.5), 2.0, CAVITY_DARK);
+            painter.circle_filled(pos2(body.right(), body.center().y + 0.5), 2.0, CAVITY_DARK);
 
-            // Subtle vertical heatsink/IC ridges
-            for fx in [0.22_f32, 0.41, 0.59, 0.78] {
+            // 3 crisp vertical DRAM memory IC packages
+            for fx in [0.24_f32, 0.50, 0.76] {
                 let x = body.left() + body.width() * fx;
-                painter.rect_filled(
-                    Rect::from_center_size(pos2(x, body.center().y), vec2(3.6, body.height() * 0.56)),
-                    CornerRadius::same(1),
-                    Color32::from_rgb(42, 48, 86),
-                );
+                let ic = Rect::from_center_size(pos2(x, body.center().y + 0.8), vec2(4.4, body.height() * 0.52));
+                painter.rect_filled(ic, CornerRadius::same(1), INDIGO_ACCENT);
             }
 
-            // Gold DDR5 edge connector pins with realistic center keying notch
-            let pin_y = body.bottom() + 1.6;
+            // Segmented edge-connector rail with asymmetric DDR5 keying notch
+            let pin_y = body.bottom() + 2.6;
             let notch_x = body.left() + body.width() * 0.54;
-            painter.line_segment([pos2(body.left() + 2.0, pin_y), pos2(notch_x - 2.0, pin_y)], Stroke::new(2.2_f32, gold));
-            painter.line_segment([pos2(notch_x + 2.0, pin_y), pos2(body.right() - 2.0, pin_y)], Stroke::new(2.2_f32, gold));
+            let pin_st = Stroke::new(1.4_f32, PIN_GOLD_MUTED);
+            painter.line_segment([pos2(body.left() + 3.0, pin_y), pos2(notch_x - 2.2, pin_y)], pin_st);
+            painter.line_segment([pos2(notch_x + 2.2, pin_y), pos2(body.right() - 3.0, pin_y)], pin_st);
+            for fx in [0.18_f32, 0.34, 0.68, 0.84] {
+                let x = body.left() + body.width() * fx;
+                painter.line_segment([pos2(x, body.bottom() + 0.4), pos2(x, pin_y)], Stroke::new(1.0_f32, TITANIUM_DIM));
+            }
         }
         RamFormFactor::SoDimm => {
-            // Distinct compact, taller laptop SO-DIMM module with side retention notches
-            let w = (rect.width() * 0.78).min(30.0);
-            let h = (rect.height() * 0.84).min(17.0);
-            let body = Rect::from_center_size(pos2(c.x, c.y - 1.0), vec2(w, h));
+            // Compact, taller industrial laptop SO-DIMM with side retention notches & offset keying gap
+            let w = (rect.width() * 0.78).min(31.0);
+            let h = (rect.height() * 0.78).min(17.0);
+            let body = Rect::from_center_size(pos2(c.x, c.y - 1.2), vec2(w, h));
 
-            painter.rect_filled(body, CornerRadius::same(2), Color32::from_rgb(18, 36, 46));
-            painter.rect_stroke(body, CornerRadius::same(2), Stroke::new(1.2_f32, NEON_PURPLE), egui::StrokeKind::Inside);
+            paint_metallic_plate(painter, body, 1, TITANIUM_LIGHT, 1.3);
+            painter.circle_filled(pos2(body.left(), body.center().y), 2.1, CAVITY_DARK);
+            painter.circle_filled(pos2(body.right(), body.center().y), 2.1, CAVITY_DARK);
 
-            // Side retention clip notches (signature laptop SO-DIMM feature!)
-            painter.circle_filled(pos2(body.left(), body.center().y), 2.0, Color32::from_rgb(12, 16, 30));
-            painter.circle_filled(pos2(body.right(), body.center().y), 2.0, Color32::from_rgb(12, 16, 30));
-
-            // 4 dark DRAM chips in a tight row
-            for fx in [0.22_f32, 0.41, 0.59, 0.78] {
+            for fx in [0.24_f32, 0.50, 0.76] {
                 let x = body.left() + body.width() * fx;
-                painter.rect_filled(
-                    Rect::from_center_size(pos2(x, body.center().y), vec2(3.8, body.height() * 0.58)),
-                    CornerRadius::same(1),
-                    Color32::from_rgb(38, 46, 78),
-                );
+                let ic = Rect::from_center_size(pos2(x, body.center().y), vec2(4.2, body.height() * 0.56));
+                painter.rect_filled(ic, CornerRadius::same(1), INDIGO_ACCENT);
             }
 
-            // Gold bottom contact pins with offset laptop keying notch
-            let pin_y = body.bottom() + 1.6;
+            let pin_y = body.bottom() + 2.5;
             let notch_x = body.left() + body.width() * 0.42;
-            painter.line_segment([pos2(body.left() + 2.0, pin_y), pos2(notch_x - 2.0, pin_y)], Stroke::new(2.2_f32, gold));
-            painter.line_segment([pos2(notch_x + 2.0, pin_y), pos2(body.right() - 2.0, pin_y)], Stroke::new(2.2_f32, gold));
+            let pin_st = Stroke::new(1.4_f32, PIN_GOLD_MUTED);
+            painter.line_segment([pos2(body.left() + 2.5, pin_y), pos2(notch_x - 2.0, pin_y)], pin_st);
+            painter.line_segment([pos2(notch_x + 2.0, pin_y), pos2(body.right() - 2.5, pin_y)], pin_st);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chamfered_geometry_and_duotone_refinement_stay_bounded() {
+        let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(20.0, 20.0));
+        let pts = chamfered_tr_points(rect, 4.0);
+        assert_eq!(pts.len(), 5);
+        assert_eq!(pts[1], pos2(16.0, 0.0));
+        assert_eq!(pts[2], pos2(20.0, 4.0));
+
+        // Neutral slate stays refined titanium; active color keeps chromatic accent without blowing out
+        let neutral = refine_duotone(Color32::from_rgb(138, 148, 174));
+        assert!(neutral.stroke.r() >= 150 && neutral.stroke.b() >= 170);
+        let active = refine_duotone(NEON_PURPLE);
+        assert!(active.accent.b() > active.accent.g());
     }
 }

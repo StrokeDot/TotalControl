@@ -1034,7 +1034,7 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
 /// Draws a crisp card header with vector icon + bold title.
 pub fn card_header_title(ui: &mut egui::Ui, icon: IconKind, icon_col: Color32, title: &str, size: f32) {
     ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(17.0, 17.0), egui::Sense::hover());
+        let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover());
         paint_icon(ui.painter(), r, icon, icon_col);
         ui.label(egui::RichText::new(title).size(size).strong().color(TEXT_PRIMARY));
     });
@@ -1055,12 +1055,12 @@ pub fn phone_feature_row(
         .inner_margin(egui::Margin::symmetric(9, 5))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let (ir, _) = ui.allocate_exact_size(vec2(15.0, 15.0), egui::Sense::hover());
+                let (ir, _) = ui.allocate_exact_size(vec2(17.0, 17.0), egui::Sense::hover());
                 paint_icon(ui.painter(), ir, icon, icon_col);
                 ui.label(egui::RichText::new(label).size(11.5).color(TEXT_SECONDARY));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let c = if active { theme::NEON_GREEN } else { TEXT_MUTED };
-                    let (r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), egui::Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
                     paint_icon(ui.painter(), r, IconKind::CheckCircle, c);
                 });
             });
