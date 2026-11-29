@@ -252,28 +252,59 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
             });
 
             // 5. MB & BIOS
+            let updates_n = app.driver_report.updates_available_count();
+            let bios_latest = app
+                .driver_report
+                .bios_item()
+                .filter(|b| b.status == crate::core::driver_checker::UpdateStatus::UpdateAvailable)
+                .and_then(|b| b.latest_version.clone());
+            let checked_online = app.driver_report.online_checked;
+            let fw_blocked = app.driver_report.firewall_blocked;
+            let checking_now = app.checking_drivers;
+
             cols[4].vertical(|ui| {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), egui::Sense::hover());
-                    paint_icon(ui.painter(), r, IconKind::Shield, NEON_PINK);
+                    paint_icon(
+                        ui.painter(),
+                        r,
+                        IconKind::Shield,
+                        if updates_n > 0 { NEON_AMBER } else { NEON_PINK },
+                    );
                     ui.label(RichText::new("MB & BIOS").size(11.5).color(TEXT_SECONDARY).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Check").clicked() {
+                        let btn_lbl = if updates_n > 0 { "Updates" } else { "Check" };
+                        if ui.small_button(btn_lbl).clicked() {
                             check_drivers = true;
                         }
                     });
                 });
+                let bios_headline = if let Some(ref latest) = bios_latest {
+                    format!("BIOS {} -> {latest}", s.identity.bios_version)
+                } else {
+                    format!("BIOS {}", s.identity.bios_version)
+                };
                 ui.label(
-                    RichText::new(format!("BIOS {}", s.identity.bios_version))
-                        .size(17.5)
+                    RichText::new(bios_headline)
+                        .size(16.5)
                         .strong()
-                        .color(TEXT_PRIMARY),
+                        .color(if bios_latest.is_some() { NEON_AMBER } else { TEXT_PRIMARY }),
                 );
-                ui.label(
-                    RichText::new(format!("PRO B760M-A · {ram_kit}"))
-                        .size(10.0)
-                        .color(NEON_CYAN),
-                );
+                let (sub_txt, sub_col) = if checking_now {
+                    ("Checking MSI, NVIDIA & MS...".to_string(), NEON_CYAN)
+                } else if fw_blocked {
+                    ("Allow in firewall to check".to_string(), NEON_AMBER)
+                } else if updates_n > 0 {
+                    (
+                        format!("{updates_n} update{} available · Click to view", if updates_n == 1 { "" } else { "s" }),
+                        NEON_AMBER,
+                    )
+                } else if checked_online {
+                    (format!("All up to date · {ram_kit}"), NEON_GREEN)
+                } else {
+                    (format!("PRO B760M-A · {ram_kit}"), NEON_CYAN)
+                };
+                ui.label(RichText::new(sub_txt).size(10.0).color(sub_col));
             });
         });
     });
@@ -290,7 +321,9 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
 
     if check_drivers {
         app.page = NavPage::DriversAndBios;
-        app.start_driver_scan(true);
+        if !app.driver_report.online_checked {
+            app.start_driver_scan(true);
+        }
     }
 }
 

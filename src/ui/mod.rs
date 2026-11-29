@@ -86,6 +86,7 @@ pub struct TotalControlApp {
     pub driver_report: DriverAuditReport,
     pub driver_check_rx: Option<Receiver<DriverAuditReport>>,
     pub checking_drivers: bool,
+    pub show_bios_guide: bool,
     pub app_update: Option<Result<UpdateInfo, String>>,
     pub app_update_rx: Option<Receiver<Result<UpdateInfo, String>>>,
     pub checking_app_update: bool,
@@ -123,9 +124,11 @@ impl TotalControlApp {
         let driver_report = DriverAuditReport {
             board_model: id.motherboard_model.clone(),
             bios_version: id.bios_version.clone(),
-            bios_date: id.bios_date.clone(),
             items: Vec::new(),
-            online_check_note: "Scanning installed motherboard & GPU drivers in background...".into(),
+            online_checked: false,
+            firewall_blocked: false,
+            last_checked_at: None,
+            online_check_note: "Checking official MSI, NVIDIA & Microsoft update catalogs in background...".into(),
             last_backup_dir: None,
         };
 
@@ -146,6 +149,7 @@ impl TotalControlApp {
             driver_report,
             driver_check_rx: None,
             checking_drivers: false,
+            show_bios_guide: false,
             app_update: None,
             app_update_rx: None,
             checking_app_update: false,
@@ -159,7 +163,8 @@ impl TotalControlApp {
             config_dirty: false,
         };
 
-        app.start_driver_scan(false);
+        // Fast non-blocking background scan + live official catalog check so status is ready immediately
+        app.start_driver_scan(true);
         app
     }
 
@@ -297,7 +302,7 @@ impl TotalControlApp {
         thread::spawn(move || {
             let mut rep = driver_checker::scan_installed_drivers(&board, &bios, &bios_date);
             if check_online {
-                driver_checker::check_msi_online_catalog(&mut rep);
+                driver_checker::check_all_online_updates(&mut rep);
             }
             let _ = tx.send(rep);
         });
@@ -372,7 +377,10 @@ impl TotalControlApp {
             }
         }
         if let Some(rx) = &self.driver_check_rx {
-            if let Ok(rep) = rx.try_recv() {
+            if let Ok(mut rep) = rx.try_recv() {
+                if rep.last_backup_dir.is_none() {
+                    rep.last_backup_dir = self.driver_report.last_backup_dir.clone();
+                }
                 self.driver_report = rep;
                 self.checking_drivers = false;
                 self.driver_check_rx = None;
@@ -623,6 +631,35 @@ impl TotalControlApp {
             egui::FontId::proportional(13.0),
             if active { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY },
         );
+
+        // Subtle amber count badge on Drivers & BIOS when official updates are available
+        if page == NavPage::DriversAndBios {
+            let n = self.driver_report.updates_available_count();
+            if n > 0 {
+                let badge = egui::Rect::from_center_size(
+                    egui::pos2(rect.right() - 18.0, rect.center().y),
+                    vec2(20.0, 17.0),
+                );
+                painter.rect_filled(
+                    badge,
+                    CornerRadius::same(8),
+                    Color32::from_rgba_unmultiplied(245, 158, 11, 44),
+                );
+                painter.rect_stroke(
+                    badge,
+                    CornerRadius::same(8),
+                    Stroke::new(1.0_f32, theme::NEON_AMBER),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    badge.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{n}"),
+                    egui::FontId::proportional(10.5),
+                    theme::NEON_AMBER,
+                );
+            }
+        }
     }
 
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {

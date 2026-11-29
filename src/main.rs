@@ -68,6 +68,30 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::SUCCESS;
             }
+            "--check-drivers" => {
+                let id = core::hardware::win_sys::read_system_identity();
+                let mut rep = core::driver_checker::scan_installed_drivers(
+                    &id.motherboard_model,
+                    &id.bios_version,
+                    &id.bios_date,
+                );
+                core::driver_checker::check_all_online_updates(&mut rep);
+                println!("Total Control {} — Live Drivers & BIOS Check", core::updater::CURRENT_VERSION);
+                println!("  Summary: {}", rep.online_check_note);
+                for item in &rep.items {
+                    println!(
+                        "  - {:26} | Installed: {:16} ({:18}) | Latest: {:16} ({:12}) | {:?} {}",
+                        item.kind.label(),
+                        item.installed_version,
+                        item.installed_date,
+                        item.latest_version.as_deref().unwrap_or("—"),
+                        item.latest_date.as_deref().unwrap_or("—"),
+                        item.status,
+                        item.release_notes.as_deref().unwrap_or("")
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
             _ => {}
         }
     }

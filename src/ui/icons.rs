@@ -22,6 +22,10 @@ pub enum IconKind {
     ChevronDown,
     ChevronRight,
     PcTower,
+    Wifi,
+    Ethernet,
+    Bluetooth,
+    Audio,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32) {
@@ -171,6 +175,62 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
         }
         IconKind::PcTower => {
             paint_pc_tower(painter, rect);
+        }
+        IconKind::Wifi => {
+            // 3 smooth wireless signal arcs + base dot
+            let base = p(0.0, 0.28);
+            painter.circle_filled(base, s * 0.08, color);
+            for &rad in &[0.22_f32, 0.36, 0.50] {
+                let segs = 10;
+                let mut pts = Vec::with_capacity(segs + 1);
+                for i in 0..=segs {
+                    let a = -std::f32::consts::FRAC_PI_4 * 3.0
+                        + (i as f32 / segs as f32) * std::f32::consts::FRAC_PI_2;
+                    pts.push(pos2(base.x + a.cos() * s * rad, base.y + a.sin() * s * rad));
+                }
+                painter.add(Shape::line(pts, Stroke::new((s * 0.10).clamp(1.3, 2.0), color)));
+            }
+        }
+        IconKind::Ethernet => {
+            // RJ45 jack outline + pins
+            let jack = Rect::from_min_max(p(-0.34, -0.26), p(0.34, 0.24));
+            painter.rect_stroke(jack, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+            for dx in [-0.16, 0.0, 0.16] {
+                painter.line_segment([p(dx, -0.24), p(dx, -0.06)], stroke);
+            }
+            painter.line_segment([p(0.0, 0.24), p(0.0, 0.40)], stroke);
+            painter.line_segment([p(-0.26, 0.40), p(0.26, 0.40)], stroke);
+        }
+        IconKind::Bluetooth => {
+            let pts = vec![
+                p(-0.22, -0.18),
+                p(0.22, 0.18),
+                p(0.0, 0.38),
+                p(0.0, -0.38),
+                p(0.22, -0.18),
+                p(-0.22, 0.18),
+            ];
+            painter.add(Shape::line(pts, stroke));
+        }
+        IconKind::Audio => {
+            // Speaker cone + sound wave
+            let cone = vec![
+                p(-0.34, -0.12),
+                p(-0.14, -0.12),
+                p(0.08, -0.32),
+                p(0.08, 0.32),
+                p(-0.14, 0.12),
+                p(-0.34, 0.12),
+            ];
+            painter.add(Shape::convex_polygon(cone, color, Stroke::NONE));
+            for &rad in &[0.20_f32, 0.34] {
+                let mut pts = Vec::with_capacity(9);
+                for i in 0..=8 {
+                    let a = -0.7 + (i as f32 / 8.0) * 1.4;
+                    pts.push(pos2(c.x + s * 0.10 + a.cos() * s * rad, c.y + a.sin() * s * rad));
+                }
+                painter.add(Shape::line(pts, Stroke::new((s * 0.10).clamp(1.3, 2.0), color)));
+            }
         }
     }
 }
