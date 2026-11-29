@@ -12,7 +12,8 @@ use crate::core::phone_server::PhoneServer;
 use crate::core::rgb::RgbManager;
 use crate::core::updater::{self, UpdateInfo};
 use crate::ui::icons::{IconKind, paint_icon};
-use egui::{Color32, CornerRadius, Margin, RichText, Stroke, TextureHandle, vec2};
+use egui::{Color32, CornerRadius, Margin, RichText, Stroke, vec2};
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -71,11 +72,16 @@ pub struct TotalControlApp {
     pub rgb: RgbManager,
     pub phone: PhoneServer,
     pub snapshot: HardwareSnapshot,
-    pub logo_tex: TextureHandle,
+    pub textures: logo::UiTextures,
     pub page: NavPage,
     pub lighting_expanded: bool,
     pub selected_mb_header: crate::core::rgb::msi_hid::MsiHeaderTarget,
-    pub selected_ram_stick: usize,
+    /// `None` = normal / unselected resting state; `Some(i)` = stick `i` highlighted & focused!
+    pub selected_ram_stick: Option<usize>,
+    /// Smooth 60 FPS lift/highlight animation state (`0.0` normal .. `1.0` highlighted) per stick.
+    pub ram_stick_lifts: [f32; 4],
+    /// Smooth 60 FPS dt-integrated rotation angles (radians) per detected fan ID.
+    pub fan_angles: HashMap<String, f32>,
     pub chart_window: ChartWindow,
     pub driver_report: DriverAuditReport,
     pub driver_check_rx: Option<Receiver<DriverAuditReport>>,
@@ -85,6 +91,7 @@ pub struct TotalControlApp {
     pub checking_app_update: bool,
     pub toast: Option<(String, Instant)>,
     pub new_profile_name: String,
+    last_frame: Instant,
     last_poll: Instant,
     last_rgb_apply: Instant,
     pending_ram_rgb_apply: bool,
@@ -95,7 +102,7 @@ pub struct TotalControlApp {
 impl TotalControlApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply_theme(&cc.egui_ctx);
-        let logo_tex = logo::load_logo_texture(&cc.egui_ctx);
+        let textures = logo::UiTextures::load(&cc.egui_ctx);
 
         let mut config = AppConfig::load_default();
         let mut hw = HardwareManager::new();
@@ -128,11 +135,13 @@ impl TotalControlApp {
             rgb,
             phone,
             snapshot,
-            logo_tex,
+            textures,
             page: NavPage::Dashboard,
             lighting_expanded: true,
             selected_mb_header: crate::core::rgb::msi_hid::MsiHeaderTarget::AllHeaders,
-            selected_ram_stick: 0,
+            selected_ram_stick: None,
+            ram_stick_lifts: [0.0; 4],
+            fan_angles: HashMap::new(),
             chart_window: ChartWindow::OneMin,
             driver_report,
             driver_check_rx: None,
@@ -142,6 +151,7 @@ impl TotalControlApp {
             checking_app_update: false,
             toast: None,
             new_profile_name: String::new(),
+            last_frame: Instant::now(),
             last_poll: Instant::now(),
             last_rgb_apply: Instant::now() - Duration::from_secs(1),
             pending_ram_rgb_apply: false,
@@ -151,6 +161,68 @@ impl TotalControlApp {
 
         app.start_driver_scan(false);
         app
+    }
+
+    pub fn fan_angle(&self, fan_id: &str) -> f32 {
+        self.fan_angles.get(fan_id).copied().unwrap_or(0.0)
+    }
+
+    /// Handles clicking a 3D SVG RAM stick or background:
+    /// - Click stick A -> highlight stick A
+    /// - Click stick A again (or background) -> smoothly return to normal
+    /// - Click stick B -> switch highlight to stick B
+    pub fn handle_ram_preview_event(&mut self, ev: logo::RamPreviewEvent) -> bool {
+        match ev {
+            logo::RamPreviewEvent::None => false,
+            logo::RamPreviewEvent::ToggleStick(idx) => {
+                if !self.config.active_profile().ram_sync_all && self.selected_ram_stick == Some(idx) {
+                    self.selected_ram_stick = None;
+                } else {
+                    self.selected_ram_stick = Some(idx);
+                    if self.config.active_profile().ram_sync_all {
+                        self.config.active_profile_mut().ram_sync_all = false;
+                        self.mark_dirty();
+                    }
+                }
+                true
+            }
+            logo::RamPreviewEvent::ClearSelection => {
+                if self.selected_ram_stick.is_some() {
+                    self.selected_ram_stick = None;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn advance_60fps_animations(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.0, 0.05);
+        self.last_frame = now;
+
+        // Smooth dt-integrated 60 FPS rotation for every detected fan (zero jumps when RPM changes!)
+        for f in &self.snapshot.fans {
+            let omega = logo::fan_angular_velocity_rad_s(f.rpm);
+            let entry = self.fan_angles.entry(f.id.clone()).or_insert(0.0);
+            *entry = (*entry + omega * dt).rem_euclid(std::f32::consts::TAU);
+        }
+
+        // Smooth 60 FPS spring-like highlight lift/return animation for each RAM stick
+        let sync_all = self.config.active_profile().ram_sync_all;
+        let speed = (dt * 12.0).clamp(0.0, 1.0);
+        for (i, lift) in self.ram_stick_lifts.iter_mut().enumerate() {
+            let target = if !sync_all && self.selected_ram_stick == Some(i) {
+                1.0_f32
+            } else {
+                0.0_f32
+            };
+            *lift += (target - *lift) * speed;
+            if (*lift - target).abs() < 0.005 {
+                *lift = target;
+            }
+        }
     }
 
     pub fn detected_ram_count(&self) -> usize {
@@ -318,8 +390,10 @@ impl TotalControlApp {
 
 impl eframe::App for TotalControlApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.advance_60fps_animations();
         self.poll_background_tasks();
-        ctx.request_repaint_after(Duration::from_millis(60));
+        // Smooth 60 FPS (~16.6ms) repaint cadence for fluid turbine fans & RAM highlights!
+        ctx.request_repaint_after(Duration::from_millis(16));
 
         // Top navigation bar with owner's real logo + vector buttons
         egui::TopBottomPanel::top("tc_topbar")
@@ -333,7 +407,7 @@ impl eframe::App for TotalControlApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     let (logo_rect, _) = ui.allocate_exact_size(vec2(26.0, 26.0), egui::Sense::hover());
-                    logo::paint_logo_image(ui.painter(), logo_rect, &self.logo_tex, false);
+                    logo::paint_logo_image(ui.painter(), logo_rect, &self.textures.logo, false);
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("Total Control")

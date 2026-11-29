@@ -9,10 +9,10 @@ use crate::core::rgb::RgbEffect;
 use crate::ui::charts::paint_performance_chart;
 use crate::ui::icons::{IconKind, paint_icon};
 use crate::ui::logo::{
-    card_header_title, interactive_ram_preview, neon_color_picker_row, neon_slider, neon_toggle,
-    paint_gradient_bar, paint_header_ribbon, paint_logo_image, paint_mini_fan,
+    card_header_title, format_rpm, interactive_ram_preview, neon_color_picker_row, neon_slider,
+    neon_toggle, paint_fan_duty_bar, paint_gradient_bar, paint_header_ribbon, paint_logo_image,
     paint_mini_phone_graphic, paint_motherboard_preview, paint_phone_bezel_glow, paint_status_dot,
-    phone_feature_row, status_pill,
+    paint_studio_fan, phone_feature_row, status_pill,
 };
 use crate::ui::theme::{
     self, BORDER_GLOW_CYAN, BORDER_GLOW_PURPLE, BORDER_SUBTLE, CARD_BG_ALT, NEON_AMBER, NEON_BLUE,
@@ -114,7 +114,7 @@ fn render_hero_banner(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
     );
 
     let (logo_rect, _) = child.allocate_exact_size(vec2(44.0, 44.0), egui::Sense::hover());
-    paint_logo_image(child.painter(), logo_rect, &app.logo_tex, true);
+    paint_logo_image(child.painter(), logo_rect, &app.textures.logo, true);
     child.add_space(10.0);
 
     child.vertical(|ui| {
@@ -284,9 +284,9 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
     }
 }
 
-fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
+fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
     card_frame().show(ui, |ui| {
-        ui.set_min_height(318.0);
+        ui.set_min_height(322.0);
         ui.horizontal(|ui| {
             card_header_title(ui, IconKind::Fan, NEON_CYAN, "Cooling (Fans)", 15.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -330,7 +330,7 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
         if app.snapshot.conflicts.fancontrol_running {
             ui.add_space(4.0);
             ui.label(
-                RichText::new("FanControl.Service active — monitoring live targets safely without conflicting.")
+                RichText::new("FanControl.Service active — showing live targets safely without conflicting.")
                     .size(10.5)
                     .color(NEON_AMBER),
             );
@@ -345,43 +345,40 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                     .color(TEXT_MUTED),
             );
         } else {
-            // Perfectly aligned 2-column rows (ZERO stair-stepping!) — every detected fan spins live!
+            // Perfectly aligned 2-column rows of LARGE 60 FPS GPU-rotated studio mockup fans!
             let fans = app.snapshot.fans.clone();
             for row in fans.chunks(2) {
                 ui.columns(2, |cols| {
                     for (col_idx, fan) in row.iter().enumerate() {
                         let accent = if fan.is_gpu { NEON_BLUE } else { NEON_CYAN };
-                        let border_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 85);
+                        let border_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 75);
+                        let angle = app.fan_angle(&fan.id);
 
                         egui::Frame::NONE
-                            .fill(CARD_BG_ALT)
+                            .fill(Color32::from_rgb(16, 20, 40))
                             .stroke(Stroke::new(1.0_f32, border_col))
-                            .corner_radius(CornerRadius::same(11))
-                            .inner_margin(Margin::symmetric(9, 9))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::symmetric(10, 9))
                             .show(&mut cols[col_idx], |ui| {
-                                ui.set_min_height(66.0);
+                                ui.set_min_height(74.0);
                                 ui.horizontal(|ui| {
+                                    // Studio-grade 60 FPS mockup fan (emerald-cyan-blue-purple halo + 7 swept blades!)
                                     let (wheel_rect, _) =
-                                        ui.allocate_exact_size(vec2(50.0, 50.0), egui::Sense::hover());
-                                    paint_mini_fan(
-                                        ui.painter(),
-                                        wheel_rect,
-                                        time,
-                                        fan.rpm,
-                                        fan.target_percent,
-                                        accent,
-                                    );
+                                        ui.allocate_exact_size(vec2(62.0, 62.0), egui::Sense::hover());
+                                    paint_studio_fan(ui.painter(), wheel_rect, &app.textures, angle);
+
                                     ui.add_space(4.0);
                                     ui.vertical(|ui| {
+                                        ui.add_space(3.0);
                                         ui.label(
                                             RichText::new(&fan.label)
-                                                .size(12.5)
+                                                .size(13.0)
                                                 .strong()
                                                 .color(TEXT_PRIMARY),
                                         );
                                         ui.horizontal(|ui| {
                                             ui.label(
-                                                RichText::new(format!("{} RPM", fan.rpm))
+                                                RichText::new(format_rpm(fan.rpm))
                                                     .size(11.0)
                                                     .color(TEXT_SECONDARY),
                                             );
@@ -398,7 +395,7 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                                             );
                                         });
                                         ui.add_space(4.0);
-                                        paint_gradient_bar(
+                                        paint_fan_duty_bar(
                                             ui,
                                             fan.target_percent / 100.0,
                                             5.5,
@@ -413,7 +410,6 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                 ui.add_space(8.0);
             }
 
-            // Compact live cooling summary footer inside Cooling card to balance card height cleanly
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 let cpu_t = app
@@ -427,7 +423,7 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                     .map(|t| format!("GPU {t:.0}°C"))
                     .unwrap_or_else(|| "GPU --".into());
                 ui.label(
-                    RichText::new(format!("Auto targets follow {cpu_t} · {gpu_t} smoothly with 2°C hysteresis"))
+                    RichText::new(format!("60 FPS live fan sync · Auto targets follow {cpu_t} · {gpu_t}"))
                         .size(10.5)
                         .color(TEXT_MUTED),
                 );
@@ -458,7 +454,7 @@ fn render_motherboard_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64
         ui.horizontal(|ui| {
             let preview_cfg = app.config.active_profile().motherboard_rgb.clone();
             let (rect, _) = ui.allocate_exact_size(vec2(148.0, 94.0), egui::Sense::hover());
-            paint_motherboard_preview(ui.painter(), rect, &preview_cfg, time, &app.logo_tex);
+            paint_motherboard_preview(ui.painter(), rect, &preview_cfg, time, &app.textures.logo);
 
             ui.add_space(8.0);
             ui.vertical(|ui| {
@@ -528,6 +524,11 @@ fn render_motherboard_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64
 fn render_ram_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
     let detected_count = app.detected_ram_count();
     app.config.active_profile_mut().sync_ram_stick_count(detected_count);
+    if let Some(sel) = app.selected_ram_stick {
+        if sel >= detected_count {
+            app.selected_ram_stick = None;
+        }
+    }
 
     let detected_sticks = app.snapshot.identity.ram_sticks.clone();
     let kit_summary = app.snapshot.identity.ram_kit_summary();
@@ -536,7 +537,6 @@ fn render_ram_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
     let mut enable_live_clicked = false;
 
     card_frame().show(ui, |ui| {
-        // Short crisp header like the mockup — ZERO text collision with Sync/Toggle!
         ui.horizontal(|ui| {
             card_header_title(ui, IconKind::Ram, NEON_PURPLE, "RAM Lighting", 14.5);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -545,20 +545,29 @@ fn render_ram_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                 }
                 let prof = app.config.active_profile_mut();
                 let sync_all = prof.ram_sync_all;
-                let selected = app.selected_ram_stick.min(prof.ram_sticks.len().saturating_sub(1));
-                let power_ref = if sync_all {
-                    &mut prof.ram_rgb.enabled
-                } else {
-                    &mut prof.ram_sticks[selected].enabled
+                let power_ref = match (sync_all, app.selected_ram_stick) {
+                    (false, Some(idx)) => &mut prof.ram_sticks[idx].enabled,
+                    _ => &mut prof.ram_rgb.enabled,
                 };
+                let prev_power = *power_ref;
                 if neon_toggle(ui, power_ref).changed() {
+                    let new_power = !prev_power;
+                    if sync_all || app.selected_ram_stick.is_none() {
+                        prof.ram_rgb.enabled = new_power;
+                        for s in &mut prof.ram_sticks {
+                            s.enabled = new_power;
+                        }
+                    }
                     apply_needed = true;
                 }
                 if ui
                     .checkbox(&mut prof.ram_sync_all, "Sync")
-                    .on_hover_text("Sync all installed sticks or pick each stick individually")
+                    .on_hover_text("Sync all installed sticks or click a stick to edit individually")
                     .changed()
                 {
+                    if prof.ram_sync_all {
+                        app.selected_ram_stick = None;
+                    }
                     apply_needed = true;
                 }
             });
@@ -568,104 +577,135 @@ fn render_ram_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
         let sticks_snapshot = app.config.active_profile().ram_sticks.clone();
         let synced_snapshot = app.config.active_profile().ram_rgb.clone();
         let sync_all = app.config.active_profile().ram_sync_all;
+        let lifts = app.ram_stick_lifts;
 
         ui.horizontal(|ui| {
-            // Studio-lit 3D angled glowing DDR5 RAM preview showing ONLY the installed sticks!
-            if interactive_ram_preview(
+            // Crisp SVG-look 3D DDR5 RAM sticks: click one to highlight, click again to return to normal!
+            let ev = interactive_ram_preview(
                 ui,
-                vec2(148.0, 108.0),
+                vec2(154.0, 112.0),
+                &app.textures,
                 &detected_sticks,
                 &sticks_snapshot,
                 &synced_snapshot,
                 sync_all,
-                &mut app.selected_ram_stick,
+                app.selected_ram_stick,
+                &lifts,
                 time,
-            ) && app.config.active_profile().ram_sync_all
-            {
-                app.config.active_profile_mut().ram_sync_all = false;
-                app.mark_dirty();
-            }
+            );
+            app.handle_ram_preview_event(ev);
 
             ui.add_space(8.0);
             ui.vertical(|ui| {
-                let prof = app.config.active_profile_mut();
-                let stick_count = prof.ram_sticks.len().max(1);
-                if app.selected_ram_stick >= stick_count {
-                    app.selected_ram_stick = 0;
-                }
+                let stick_count = app.config.active_profile().ram_sticks.len().max(1);
 
+                // Clean "All" (Normal) + per-stick toggle pills synced with clicking the 3D SVG sticks!
                 ui.horizontal(|ui| {
-                    if prof.ram_sync_all {
-                        ui.label(
-                            RichText::new(format!("All {stick_count} Sticks Synced"))
-                                .size(11.0)
-                                .strong()
-                                .color(NEON_PURPLE),
-                        );
-                    } else {
-                        for i in 0..stick_count {
-                            let active = app.selected_ram_stick == i;
-                            let slot_lbl = detected_sticks
-                                .get(i)
-                                .map(|d| d.slot_name.clone())
-                                .unwrap_or_else(|| format!("Stick {}", i + 1));
-                            let btn = egui::Button::new(
-                                RichText::new(slot_lbl)
-                                    .size(10.5)
-                                    .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
-                            )
-                            .fill(if active { Color32::from_rgb(38, 30, 82) } else { CARD_BG_ALT })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if active { NEON_CYAN } else { BORDER_SUBTLE },
-                            ))
-                            .corner_radius(CornerRadius::same(7));
-                            if ui.add(btn).clicked() {
-                                app.selected_ram_stick = i;
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let is_normal = app.config.active_profile().ram_sync_all || app.selected_ram_stick.is_none();
+                    let all_btn = egui::Button::new(
+                        RichText::new("All")
+                            .size(10.5)
+                            .color(if is_normal { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                    )
+                    .fill(if is_normal { Color32::from_rgb(46, 32, 92) } else { CARD_BG_ALT })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if is_normal { NEON_PURPLE } else { BORDER_SUBTLE },
+                    ))
+                    .corner_radius(CornerRadius::same(7));
+                    if ui.add(all_btn).on_hover_text("Return both sticks to normal view").clicked() {
+                        app.selected_ram_stick = None;
+                    }
+
+                    for i in 0..stick_count {
+                        let active = !app.config.active_profile().ram_sync_all && app.selected_ram_stick == Some(i);
+                        let slot_lbl = detected_sticks
+                            .get(i)
+                            .map(|d| d.slot_name.clone())
+                            .unwrap_or_else(|| format!("Stick {}", i + 1));
+                        let btn = egui::Button::new(
+                            RichText::new(slot_lbl)
+                                .size(10.5)
+                                .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                        )
+                        .fill(if active { Color32::from_rgb(30, 44, 88) } else { CARD_BG_ALT })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if active { NEON_CYAN } else { BORDER_SUBTLE },
+                        ))
+                        .corner_radius(CornerRadius::same(7));
+                        if ui.add(btn).clicked() {
+                            if active {
+                                app.selected_ram_stick = None;
+                            } else {
+                                app.selected_ram_stick = Some(i);
+                                if app.config.active_profile().ram_sync_all {
+                                    app.config.active_profile_mut().ram_sync_all = false;
+                                    app.mark_dirty();
+                                }
                             }
                         }
                     }
                 });
 
-                let target_zone = if prof.ram_sync_all {
-                    &mut prof.ram_rgb
+                // Edit the highlighted stick, OR edit all sticks cleanly when in Normal ("All") state
+                let editing_all = app.config.active_profile().ram_sync_all || app.selected_ram_stick.is_none();
+                let mut zone_copy = if editing_all {
+                    app.config.active_profile().ram_rgb.clone()
                 } else {
-                    &mut prof.ram_sticks[app.selected_ram_stick]
+                    app.config.active_profile().ram_sticks[app.selected_ram_stick.unwrap()].clone()
                 };
+                let mut zone_changed = false;
 
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Effect").size(11.0).color(TEXT_SECONDARY));
-                    let prev = target_zone.effect;
+                    let prev = zone_copy.effect;
                     egui::ComboBox::from_id_salt("dash_ram_effect")
-                        .selected_text(target_zone.effect.label())
+                        .selected_text(zone_copy.effect.label())
                         .width(120.0)
                         .show_ui(ui, |ui| {
                             for e in RgbEffect::ALL {
-                                ui.selectable_value(&mut target_zone.effect, e, e.label());
+                                ui.selectable_value(&mut zone_copy.effect, e, e.label());
                             }
                         });
-                    if target_zone.effect != prev {
-                        apply_needed = true;
+                    if zone_copy.effect != prev {
+                        zone_changed = true;
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Color").size(11.0).color(TEXT_SECONDARY));
-                    if neon_color_picker_row(ui, target_zone) {
-                        apply_needed = true;
+                    if neon_color_picker_row(ui, &mut zone_copy) {
+                        zone_changed = true;
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Speed").size(11.0).color(TEXT_SECONDARY));
-                    if neon_slider(ui, &mut target_zone.speed, NEON_PURPLE, NEON_PINK).changed() {
-                        apply_needed = true;
+                    if neon_slider(ui, &mut zone_copy.speed, NEON_PURPLE, NEON_PINK).changed() {
+                        zone_changed = true;
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Bright").size(11.0).color(TEXT_SECONDARY));
-                    if neon_slider(ui, &mut target_zone.brightness, NEON_CYAN, NEON_PURPLE).changed() {
-                        apply_needed = true;
+                    if neon_slider(ui, &mut zone_copy.brightness, NEON_CYAN, NEON_PURPLE).changed() {
+                        zone_changed = true;
                     }
                 });
+
+                if zone_changed {
+                    let prof = app.config.active_profile_mut();
+                    if editing_all {
+                        prof.ram_rgb = zone_copy.clone();
+                        for s in &mut prof.ram_sticks {
+                            *s = zone_copy.clone();
+                        }
+                    } else if let Some(idx) = app.selected_ram_stick {
+                        if idx < prof.ram_sticks.len() {
+                            prof.ram_sticks[idx] = zone_copy;
+                        }
+                    }
+                    apply_needed = true;
+                }
             });
         });
 

@@ -8,8 +8,8 @@ use crate::core::rgb::RgbEffect;
 use crate::core::updater::CURRENT_VERSION;
 use crate::ui::charts::{paint_fan_curve_graph, paint_performance_chart, paint_qr_code};
 use crate::ui::logo::{
-    interactive_ram_preview, neon_color_picker_row, neon_slider, neon_toggle, paint_gradient_bar,
-    paint_mini_fan, paint_motherboard_preview, status_pill,
+    format_rpm, interactive_ram_preview, neon_color_picker_row, neon_slider, neon_toggle,
+    paint_fan_duty_bar, paint_motherboard_preview, paint_studio_fan, status_pill,
 };
 use crate::ui::theme::{
     BORDER_SUBTLE, CARD_BG_ALT, NEON_AMBER, NEON_BLUE, NEON_CYAN, NEON_GREEN, NEON_PURPLE,
@@ -19,7 +19,6 @@ use crate::ui::{ChartWindow, TotalControlApp};
 use egui::{Color32, CornerRadius, RichText, Stroke, Ui, vec2};
 
 pub fn render_cooling_page(app: &mut TotalControlApp, ui: &mut Ui) {
-    let time = ui.input(|i| i.time);
     ui.label(RichText::new("Cooling & Smart Auto Fans").size(22.0).strong());
     ui.label(
         RichText::new("Fans automatically ramp up as temperatures rise and spin down quietly as temperatures fall — zero manual setup required.")
@@ -101,19 +100,20 @@ pub fn render_cooling_page(app: &mut TotalControlApp, ui: &mut Ui) {
         } else {
             for f in &fans_snapshot {
                 let mut dirty = false;
+                let angle = app.fan_angle(&f.id);
                 if !app.config.fan_channels.iter().any(|c| c.id == f.id) {
                     app.config.fan_channels.push(FanChannelConfig::default_for(&f.id, &f.label));
                 }
                 if let Some(ch) = app.config.fan_channels.iter_mut().find(|c| c.id == f.id) {
                     ui.horizontal(|ui| {
                         let accent = if f.is_gpu { NEON_BLUE } else { NEON_CYAN };
-                        let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), egui::Sense::hover());
-                        paint_mini_fan(ui.painter(), r, time, f.rpm, f.target_percent, accent);
+                        let (r, _) = ui.allocate_exact_size(vec2(38.0, 38.0), egui::Sense::hover());
+                        paint_studio_fan(ui.painter(), r, &app.textures, angle);
                         ui.allocate_ui(vec2(110.0, 20.0), |ui| {
                             ui.label(RichText::new(&ch.label).strong());
                         });
-                        ui.allocate_ui(vec2(82.0, 20.0), |ui| {
-                            ui.label(RichText::new(format!("{} RPM", f.rpm)).color(TEXT_SECONDARY));
+                        ui.allocate_ui(vec2(88.0, 20.0), |ui| {
+                            ui.label(RichText::new(format_rpm(f.rpm)).color(TEXT_SECONDARY));
                         });
                         if ui.checkbox(&mut ch.manual_override, "Manual").changed() {
                             dirty = true;
@@ -130,7 +130,7 @@ pub fn render_cooling_page(app: &mut TotalControlApp, ui: &mut Ui) {
                                 RichText::new(format!("Auto target {:.0}%", f.target_percent))
                                     .color(accent),
                             );
-                            paint_gradient_bar(ui, f.target_percent / 100.0, 7.0, accent, NEON_PURPLE);
+                            paint_fan_duty_bar(ui, f.target_percent / 100.0, 6.5, accent, NEON_PURPLE);
                         }
                     });
                     ui.add_space(5.0);
@@ -195,6 +195,11 @@ pub fn render_lighting_page(app: &mut TotalControlApp, ui: &mut Ui, is_motherboa
     if !is_motherboard {
         let detected_count = app.detected_ram_count();
         app.config.active_profile_mut().sync_ram_stick_count(detected_count);
+        if let Some(sel) = app.selected_ram_stick {
+            if sel >= detected_count {
+                app.selected_ram_stick = None;
+            }
+        }
     }
 
     let mut changed = false;
@@ -203,42 +208,42 @@ pub fn render_lighting_page(app: &mut TotalControlApp, ui: &mut Ui, is_motherboa
             if is_motherboard {
                 let preview_cfg = app.config.active_profile().motherboard_rgb.clone();
                 let (rect, _) = ui.allocate_exact_size(vec2(260.0, 180.0), egui::Sense::hover());
-                paint_motherboard_preview(ui.painter(), rect, &preview_cfg, time, &app.logo_tex);
+                paint_motherboard_preview(ui.painter(), rect, &preview_cfg, time, &app.textures.logo);
             } else {
                 let sticks_snapshot = app.config.active_profile().ram_sticks.clone();
                 let synced_snapshot = app.config.active_profile().ram_rgb.clone();
                 let sync_all = app.config.active_profile().ram_sync_all;
-                if interactive_ram_preview(
+                let lifts = app.ram_stick_lifts;
+                let ev = interactive_ram_preview(
                     ui,
-                    vec2(260.0, 190.0),
+                    vec2(276.0, 194.0),
+                    &app.textures,
                     &detected_sticks,
                     &sticks_snapshot,
                     &synced_snapshot,
                     sync_all,
-                    &mut app.selected_ram_stick,
+                    app.selected_ram_stick,
+                    &lifts,
                     time,
-                ) && app.config.active_profile().ram_sync_all
-                {
-                    app.config.active_profile_mut().ram_sync_all = false;
-                    changed = true;
-                }
+                );
+                app.handle_ram_preview_event(ev);
             }
 
             ui.add_space(16.0);
             ui.vertical(|ui| {
                 if !is_motherboard {
-                    let prof = app.config.active_profile_mut();
-                    let stick_count = prof.ram_sticks.len().max(1);
-                    if app.selected_ram_stick >= stick_count {
-                        app.selected_ram_stick = 0;
-                    }
+                    let stick_count = app.config.active_profile().ram_sticks.len().max(1);
 
                     ui.horizontal(|ui| {
+                        let sync_ref = &mut app.config.active_profile_mut().ram_sync_all;
                         if ui
-                            .checkbox(&mut prof.ram_sync_all, "Sync All Sticks")
-                            .on_hover_text("Uncheck to color each installed RAM stick individually")
+                            .checkbox(sync_ref, "Sync All Sticks")
+                            .on_hover_text("Uncheck or click a stick to highlight & color each stick individually")
                             .changed()
                         {
+                            if *sync_ref {
+                                app.selected_ram_stick = None;
+                            }
                             changed = true;
                         }
                         ui.add_space(8.0);
@@ -250,51 +255,73 @@ pub fn render_lighting_page(app: &mut TotalControlApp, ui: &mut Ui, is_motherboa
                     });
                     ui.add_space(6.0);
 
-                    if !prof.ram_sync_all {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("Selected Stick:").size(12.5).color(TEXT_SECONDARY));
-                            for i in 0..prof.ram_sticks.len() {
-                                let active = app.selected_ram_stick == i;
-                                let label = detected_sticks
-                                    .get(i)
-                                    .map(|d| format!("Stick {} · {} ({} GB)", i + 1, d.slot_name, d.capacity_gb))
-                                    .unwrap_or_else(|| format!("Stick {}", i + 1));
-                                let btn = egui::Button::new(
-                                    RichText::new(label)
-                                        .size(12.0)
-                                        .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
-                                )
-                                .fill(if active { Color32::from_rgb(38, 30, 82) } else { CARD_BG_ALT })
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if active { NEON_CYAN } else { BORDER_SUBTLE },
-                                ))
-                                .corner_radius(CornerRadius::same(8));
-                                if ui.add(btn).clicked() {
-                                    app.selected_ram_stick = i;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Focus:").size(12.5).color(TEXT_SECONDARY));
+                        let is_normal = app.config.active_profile().ram_sync_all || app.selected_ram_stick.is_none();
+                        let all_btn = egui::Button::new(
+                            RichText::new("All (Normal)")
+                                .size(12.0)
+                                .color(if is_normal { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                        )
+                        .fill(if is_normal { Color32::from_rgb(46, 32, 92) } else { CARD_BG_ALT })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if is_normal { NEON_PURPLE } else { BORDER_SUBTLE },
+                        ))
+                        .corner_radius(CornerRadius::same(8));
+                        if ui.add(all_btn).clicked() {
+                            app.selected_ram_stick = None;
+                        }
+
+                        for i in 0..stick_count {
+                            let active = !app.config.active_profile().ram_sync_all && app.selected_ram_stick == Some(i);
+                            let label = detected_sticks
+                                .get(i)
+                                .map(|d| format!("Stick {} · {} ({} GB)", i + 1, d.slot_name, d.capacity_gb))
+                                .unwrap_or_else(|| format!("Stick {}", i + 1));
+                            let btn = egui::Button::new(
+                                RichText::new(label)
+                                    .size(12.0)
+                                    .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                            )
+                            .fill(if active { Color32::from_rgb(30, 44, 88) } else { CARD_BG_ALT })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if active { NEON_CYAN } else { BORDER_SUBTLE },
+                            ))
+                            .corner_radius(CornerRadius::same(8));
+                            if ui.add(btn).clicked() {
+                                if active {
+                                    app.selected_ram_stick = None;
+                                } else {
+                                    app.selected_ram_stick = Some(i);
+                                    if app.config.active_profile().ram_sync_all {
+                                        app.config.active_profile_mut().ram_sync_all = false;
+                                        changed = true;
+                                    }
                                 }
                             }
-                        });
-                        ui.add_space(6.0);
-                    }
+                        }
+                    });
+                    ui.add_space(6.0);
                 }
 
-                let zone = if is_motherboard {
-                    &mut app.config.active_profile_mut().motherboard_rgb
+                let editing_all_ram = !is_motherboard
+                    && (app.config.active_profile().ram_sync_all || app.selected_ram_stick.is_none());
+                let mut zone_copy = if is_motherboard {
+                    app.config.active_profile().motherboard_rgb.clone()
+                } else if editing_all_ram {
+                    app.config.active_profile().ram_rgb.clone()
                 } else {
-                    let prof = app.config.active_profile_mut();
-                    if prof.ram_sync_all {
-                        &mut prof.ram_rgb
-                    } else {
-                        let idx = app.selected_ram_stick.min(prof.ram_sticks.len().saturating_sub(1));
-                        &mut prof.ram_sticks[idx]
-                    }
+                    let idx = app.selected_ram_stick.unwrap_or(0);
+                    app.config.active_profile().ram_sticks[idx].clone()
                 };
+                let mut zone_changed = false;
 
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Power").size(13.5).strong());
-                    if neon_toggle(ui, &mut zone.enabled).changed() {
-                        changed = true;
+                    if neon_toggle(ui, &mut zone_copy.enabled).changed() {
+                        zone_changed = true;
                     }
                 });
                 ui.add_space(6.0);
@@ -316,46 +343,63 @@ pub fn render_lighting_page(app: &mut TotalControlApp, ui: &mut Ui, is_motherboa
 
                 ui.horizontal(|ui| {
                     ui.label("Effect:");
-                    let prev = zone.effect;
+                    let prev = zone_copy.effect;
                     egui::ComboBox::from_id_salt("rgb_page_effect")
-                        .selected_text(zone.effect.label())
+                        .selected_text(zone_copy.effect.label())
                         .width(180.0)
                         .show_ui(ui, |ui| {
                             for e in RgbEffect::ALL {
-                                ui.selectable_value(&mut zone.effect, e, e.label());
+                                ui.selectable_value(&mut zone_copy.effect, e, e.label());
                             }
                         });
-                    if zone.effect != prev {
-                        changed = true;
+                    if zone_copy.effect != prev {
+                        zone_changed = true;
                     }
                 });
 
                 ui.horizontal(|ui| {
                     ui.label("Primary Color:");
-                    if neon_color_picker_row(ui, zone) {
-                        changed = true;
+                    if neon_color_picker_row(ui, &mut zone_copy) {
+                        zone_changed = true;
                     }
                 });
 
                 ui.horizontal(|ui| {
                     ui.label("Secondary:");
-                    if ui.color_edit_button_srgb(&mut zone.color2).changed() {
-                        changed = true;
+                    if ui.color_edit_button_srgb(&mut zone_copy.color2).changed() {
+                        zone_changed = true;
                     }
                 });
 
                 ui.horizontal(|ui| {
                     ui.label("Speed:");
-                    if neon_slider(ui, &mut zone.speed, NEON_PURPLE, crate::ui::theme::NEON_PINK).changed() {
-                        changed = true;
+                    if neon_slider(ui, &mut zone_copy.speed, NEON_PURPLE, crate::ui::theme::NEON_PINK).changed() {
+                        zone_changed = true;
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.label("Brightness:");
-                    if neon_slider(ui, &mut zone.brightness, NEON_CYAN, NEON_PURPLE).changed() {
-                        changed = true;
+                    if neon_slider(ui, &mut zone_copy.brightness, NEON_CYAN, NEON_PURPLE).changed() {
+                        zone_changed = true;
                     }
                 });
+
+                if zone_changed {
+                    let prof = app.config.active_profile_mut();
+                    if is_motherboard {
+                        prof.motherboard_rgb = zone_copy;
+                    } else if editing_all_ram {
+                        prof.ram_rgb = zone_copy.clone();
+                        for s in &mut prof.ram_sticks {
+                            *s = zone_copy.clone();
+                        }
+                    } else if let Some(idx) = app.selected_ram_stick {
+                        if idx < prof.ram_sticks.len() {
+                            prof.ram_sticks[idx] = zone_copy;
+                        }
+                    }
+                    changed = true;
+                }
             });
         });
 

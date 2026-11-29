@@ -1,6 +1,6 @@
-//! Embedded owner Total Control logo, silky mesh aurora waves, animated multi-fan turbines,
-//! studio-lit dark-glass MSI motherboard preview, 3D vertex-shaded clickable DDR5 RAM sticks,
-//! glowing phone bezel, custom neon sliders, and color controls matching the owner's mockup.
+//! Embedded owner Total Control logo, studio-grade supersampled 60 FPS GPU-rotated neon fans,
+//! clickable animated SVG-look 3D DDR5 RAM sticks, silky mesh aurora waves, dark-glass MSI
+//! motherboard preview, glowing phone bezel, and custom neon sliders.
 
 use crate::core::hardware::DetectedRamStick;
 use crate::core::rgb::{RgbEffect, ZoneLightingConfig};
@@ -9,9 +9,53 @@ use crate::ui::theme::{
     self, BORDER_SUBTLE, NEON_BLUE, NEON_CYAN, NEON_GREEN, NEON_PINK, NEON_PURPLE, TEXT_MUTED,
     TEXT_PRIMARY, TEXT_SECONDARY, TRACK_BG, lerp_color, rainbow_at,
 };
-use egui::{Color32, CornerRadius, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureHandle, Vec2, pos2, vec2};
+use egui::{
+    Color32, CornerRadius, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureHandle, Vec2, pos2, vec2,
+};
 
 const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../assets/logo.png");
+const FAN_RING_PNG_BYTES: &[u8] = include_bytes!("../../assets/fan_ring.png");
+const FAN_BLADES_PNG_BYTES: &[u8] = include_bytes!("../../assets/fan_blades.png");
+const RAM_BODY_PNG_BYTES: &[u8] = include_bytes!("../../assets/ram_stick_body.png");
+const RAM_DIFFUSER_PNG_BYTES: &[u8] = include_bytes!("../../assets/ram_stick_diffuser.png");
+const RAM_GLOW_PNG_BYTES: &[u8] = include_bytes!("../../assets/ram_stick_glow.png");
+const RAM_OUTLINE_PNG_BYTES: &[u8] = include_bytes!("../../assets/ram_stick_outline.png");
+
+/// GPU-uploaded supersampled textures loaded once at startup.
+pub struct UiTextures {
+    pub logo: TextureHandle,
+    pub fan_ring: TextureHandle,
+    pub fan_blades: TextureHandle,
+    pub ram_body: TextureHandle,
+    pub ram_diffuser: TextureHandle,
+    pub ram_glow: TextureHandle,
+    pub ram_outline: TextureHandle,
+}
+
+fn load_png_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> TextureHandle {
+    let color_image = if let Ok(img) = image::load_from_memory(bytes) {
+        let rgba = img.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+    } else {
+        egui::ColorImage::new([16, 16], Color32::TRANSPARENT)
+    };
+    ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR)
+}
+
+impl UiTextures {
+    pub fn load(ctx: &egui::Context) -> Self {
+        Self {
+            logo: load_png_texture(ctx, "tc_logo", LOGO_PNG_BYTES),
+            fan_ring: load_png_texture(ctx, "tc_fan_ring", FAN_RING_PNG_BYTES),
+            fan_blades: load_png_texture(ctx, "tc_fan_blades", FAN_BLADES_PNG_BYTES),
+            ram_body: load_png_texture(ctx, "tc_ram_body", RAM_BODY_PNG_BYTES),
+            ram_diffuser: load_png_texture(ctx, "tc_ram_diffuser", RAM_DIFFUSER_PNG_BYTES),
+            ram_glow: load_png_texture(ctx, "tc_ram_glow", RAM_GLOW_PNG_BYTES),
+            ram_outline: load_png_texture(ctx, "tc_ram_outline", RAM_OUTLINE_PNG_BYTES),
+        }
+    }
+}
 
 /// Decodes the owner's embedded PNG logo into a crisp 64x64 RGBA window/taskbar icon.
 pub fn build_window_icon() -> egui::IconData {
@@ -30,18 +74,6 @@ pub fn build_window_icon() -> egui::IconData {
         width: 32,
         height: 32,
     }
-}
-
-/// Loads the owner's embedded PNG logo as a smooth GPU texture for headers and icons.
-pub fn load_logo_texture(ctx: &egui::Context) -> TextureHandle {
-    let color_image = if let Ok(img) = image::load_from_memory(LOGO_PNG_BYTES) {
-        let rgba = img.to_rgba8();
-        let size = [rgba.width() as usize, rgba.height() as usize];
-        egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
-    } else {
-        egui::ColorImage::new([32, 32], Color32::TRANSPARENT)
-    };
-    ctx.load_texture("total_control_logo", color_image, egui::TextureOptions::LINEAR)
 }
 
 /// Paints the owner's logo texture inside `rect` with a soft neon halo behind it.
@@ -64,8 +96,72 @@ pub fn paint_logo_image(painter: &Painter, rect: Rect, tex: &TextureHandle, with
     );
 }
 
+/// Computes smooth visual angular velocity (radians/sec) from real RPM for silky 60 FPS fan spinning
+/// without temporal wagon-wheel strobing.
+pub fn fan_angular_velocity_rad_s(rpm: u32) -> f32 {
+    if rpm == 0 {
+        0.0
+    } else {
+        // Maps ~600..3000 RPM smoothly into ~2.8..9.2 rad/s so faster fans visibly spin faster at 60 FPS!
+        (1.6 + (rpm as f32 / 340.0)).clamp(2.2, 9.6)
+    }
+}
+
+/// Renders a studio-grade mockup-style neon fan (`fan_ring.png` + GPU-rotated `fan_blades.png`)
+/// spinning smoothly at 60 FPS using hardware bilinear texture filtering.
+pub fn paint_studio_fan(painter: &Painter, rect: Rect, tex: &UiTextures, angle_rad: f32) {
+    let uv_full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    // 1. Luminous emerald-cyan-blue-purple glowing ring + dark recessed fan chamber
+    painter.image(tex.fan_ring.id(), rect, uv_full, Color32::WHITE);
+
+    // 2. GPU-rotated 7-blade sculpted metallic turbine + glossy center motor hub
+    let center = rect.center();
+    let half = rect.width().min(rect.height()) * 0.5;
+    let (sin_a, cos_a) = angle_rad.sin_cos();
+
+    let rot = |lx: f32, ly: f32| -> Pos2 {
+        pos2(
+            center.x + lx * cos_a - ly * sin_a,
+            center.y + lx * sin_a + ly * cos_a,
+        )
+    };
+
+    let mut mesh = Mesh::with_texture(tex.fan_blades.id());
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rot(-half, -half),
+        uv: pos2(0.0, 0.0),
+        color: Color32::WHITE,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rot(half, -half),
+        uv: pos2(1.0, 0.0),
+        color: Color32::WHITE,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rot(half, half),
+        uv: pos2(1.0, 1.0),
+        color: Color32::WHITE,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: rot(-half, half),
+        uv: pos2(0.0, 1.0),
+        color: Color32::WHITE,
+    });
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Formats RPM with thousands separator (e.g. `2404` -> `"2,404 RPM"`).
+pub fn format_rpm(rpm: u32) -> String {
+    if rpm >= 1000 {
+        format!("{},{:03} RPM", rpm / 1000, rpm % 1000)
+    } else {
+        format!("{rpm} RPM")
+    }
+}
+
 /// Paints a smooth, feathered translucent gradient ribbon along `pts` using a vertex-colored `Mesh`.
-/// Centerline has `colors[i]`; top and bottom edges taper smoothly to alpha 0 (zero jagged lines!).
 fn paint_feathered_ribbon(
     painter: &Painter,
     pts: &[Pos2],
@@ -97,10 +193,8 @@ fn paint_feathered_ribbon(
     for i in 0..(n - 1) {
         let a = (i * 3) as u32;
         let b = ((i + 1) * 3) as u32;
-        // Top half strip
         mesh.add_triangle(a, a + 1, b + 1);
         mesh.add_triangle(a, b + 1, b);
-        // Bottom half strip
         mesh.add_triangle(a + 1, a + 2, b + 2);
         mesh.add_triangle(a + 1, b + 2, b + 1);
     }
@@ -142,8 +236,7 @@ fn aurora_palette(t: f32) -> Color32 {
     }
 }
 
-/// Paints a silky multi-layer neon aurora wave sweeping across the center-right of the hero banner,
-/// strictly clipped inside `rect` — matching the luminous emerald-cyan-blue-purple-pink wave in the mockup.
+/// Paints a silky multi-layer neon aurora wave sweeping across the center-right of the hero banner.
 pub fn paint_header_ribbon(painter: &Painter, rect: Rect, time: f64) {
     let clipped = painter.with_clip_rect(rect);
     let steps = 48usize;
@@ -182,8 +275,7 @@ pub fn paint_header_ribbon(painter: &Painter, rect: Rect, time: f64) {
     }
 }
 
-/// Paints the silky translucent neon aurora wave in the bottom-left corner of the sidebar,
-/// fading smoothly behind the footer without overlapping text harshly.
+/// Paints the silky translucent neon aurora wave in the bottom-left corner of the sidebar.
 pub fn paint_sidebar_aurora(painter: &Painter, rect: Rect, time: f64) {
     let clipped = painter.with_clip_rect(rect);
     let steps = 32usize;
@@ -219,84 +311,6 @@ pub fn paint_sidebar_aurora(painter: &Painter, rect: Rect, time: f64) {
         }
         paint_feathered_ribbon(&clipped, &pts, &hws, &cols);
     }
-}
-
-/// Draws an individual animated neon fan turbine spinning proportionally to its live RPM.
-pub fn paint_mini_fan(
-    painter: &Painter,
-    rect: Rect,
-    time: f64,
-    rpm: u32,
-    duty_pct: f32,
-    accent: Color32,
-) {
-    let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.44;
-
-    // Soft layered neon halo behind outer ring
-    painter.circle_filled(
-        c,
-        r * 1.10,
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 14),
-    );
-    painter.circle_filled(
-        c,
-        r * 1.00,
-        Color32::from_rgba_unmultiplied(NEON_PURPLE.r(), NEON_PURPLE.g(), NEON_PURPLE.b(), 14),
-    );
-
-    // Background dark track ring
-    painter.circle_stroke(c, r, Stroke::new(3.2_f32, Color32::from_rgb(24, 30, 56)));
-
-    // Glowing cyan-to-purple gradient ring around the outer fan shroud
-    let segs = 32usize;
-    let active_segs = ((duty_pct.clamp(0.0, 100.0) / 100.0) * segs as f32).round() as usize;
-    let start_ang = -std::f32::consts::FRAC_PI_2;
-    for i in 0..active_segs.max(2) {
-        let f0 = i as f32 / segs as f32;
-        let f1 = (i + 1) as f32 / segs as f32;
-        let a0 = start_ang + f0 * std::f32::consts::TAU;
-        let a1 = start_ang + f1 * std::f32::consts::TAU;
-        let p0 = pos2(c.x + a0.cos() * r, c.y + a0.sin() * r);
-        let p1 = pos2(c.x + a1.cos() * r, c.y + a1.sin() * r);
-        let col = lerp_color(accent, NEON_PURPLE, f0);
-        painter.line_segment(
-            [p0, p1],
-            Stroke::new(5.6_f32, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 34)),
-        );
-        painter.line_segment([p0, p1], Stroke::new(3.0_f32, col));
-    }
-
-    // Inner dark recessed fan housing
-    painter.circle_filled(c, r * 0.80, Color32::from_rgb(10, 14, 28));
-
-    // Spinning sculpted metallic turbine blades
-    let speed = if rpm == 0 {
-        0.0
-    } else {
-        1.15 + ((rpm as f32) / 560.0).clamp(0.35, 6.4)
-    };
-    let rot = (time as f32) * speed;
-    let blade_count = 7;
-    for i in 0..blade_count {
-        let ang = rot + (i as f32 / blade_count as f32) * std::f32::consts::TAU;
-        let base_a = pos2(c.x + ang.cos() * (r * 0.22), c.y + ang.sin() * (r * 0.22));
-        let mid = pos2(
-            c.x + (ang + 0.44).cos() * (r * 0.50),
-            c.y + (ang + 0.44).sin() * (r * 0.50),
-        );
-        let tip = pos2(c.x + (ang + 0.14).cos() * (r * 0.74), c.y + (ang + 0.14).sin() * (r * 0.74));
-        let col = lerp_color(
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 195),
-            Color32::from_rgb(76, 62, 146),
-            0.35 + 0.45 * (i as f32 / blade_count as f32),
-        );
-        painter.add(Shape::convex_polygon(vec![base_a, mid, tip], col, Stroke::NONE));
-    }
-
-    // Center brushed dark hub with crisp rim highlight
-    painter.circle_filled(c, r * 0.24, Color32::from_rgb(20, 26, 48));
-    painter.circle_stroke(c, r * 0.24, Stroke::new(1.3_f32, accent));
 }
 
 /// Applies a user-picked RGB color to a lighting zone, automatically switching
@@ -363,9 +377,7 @@ fn scale_c32(c: Color32, f: f32) -> Color32 {
     )
 }
 
-/// Studio-lit dark-metallic MSI PRO B760M-A motherboard scene matching the owner's mockup:
-/// strictly clipped inside its rounded frame, with vertex-shaded metallic VRM armor, feathered
-/// diagonal neon RGB diffuser bloom, recessed dark PCB cavity, and glowing Total Control CPU block.
+/// Studio-lit dark-metallic MSI PRO B760M-A motherboard scene matching the owner's mockup.
 pub fn paint_motherboard_preview(
     painter: &Painter,
     rect: Rect,
@@ -375,7 +387,6 @@ pub fn paint_motherboard_preview(
 ) {
     let clipped = painter.with_clip_rect(rect);
 
-    // Deep obsidian studio backdrop gradient
     paint_shaded_quad(
         &clipped,
         rect.left_top(),
@@ -396,7 +407,6 @@ pub fn paint_motherboard_preview(
     let c_vrm_bot = live_zone_color(cfg, 0.72, time);
     let c_cpu = live_zone_color(cfg, 0.48, time);
 
-    // Subtle brushed aluminum heatsink slabs & dark vertical PCB channels
     let vrm_slab = Rect::from_min_max(p(0.06, 0.06), p(0.39, 0.94));
     paint_shaded_quad(
         &clipped,
@@ -416,7 +426,6 @@ pub fn paint_motherboard_preview(
         egui::StrokeKind::Inside,
     );
 
-    // Top VRM metallic armor block
     let top_slab = Rect::from_min_max(p(0.42, 0.06), p(0.82, 0.22));
     paint_shaded_quad(
         &clipped,
@@ -430,7 +439,6 @@ pub fn paint_motherboard_preview(
         Color32::from_rgb(16, 20, 36),
     );
 
-    // Recessed vertical structural metallic ribs
     for gx in [0.13, 0.43, 0.79, 0.85, 0.91] {
         clipped.line_segment(
             [p(gx, 0.08), p(gx, 0.92)],
@@ -438,7 +446,6 @@ pub fn paint_motherboard_preview(
         );
     }
 
-    // Feathered diagonal neon VRM light channel (just like the angled neon VRM bar in the mockup!)
     let n_pts = 14usize;
     let mut ribbon_pts = Vec::with_capacity(n_pts);
     let mut bloom_hw = Vec::with_capacity(n_pts);
@@ -464,13 +471,14 @@ pub fn paint_motherboard_preview(
     paint_feathered_ribbon(&clipped, &ribbon_pts, &bloom_hw, &bloom_cols);
     paint_feathered_ribbon(&clipped, &ribbon_pts, &core_hw, &core_cols);
 
-    // Subtle colored specular edge bounce on the left armor bevel
     clipped.line_segment(
         [p(0.11, 0.14), p(0.11, 0.84)],
-        Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(c_vrm_top.r(), c_vrm_top.g(), c_vrm_top.b(), 95)),
+        Stroke::new(
+            1.2_f32,
+            Color32::from_rgba_unmultiplied(c_vrm_top.r(), c_vrm_top.g(), c_vrm_top.b(), 95),
+        ),
     );
 
-    // Center dark-glass CPU cooler block with softly glowing Total Control logo
     let block = Rect::from_min_max(p(0.45, 0.25), p(0.77, 0.82));
     paint_shaded_quad(
         &clipped,
@@ -486,12 +494,14 @@ pub fn paint_motherboard_preview(
     clipped.rect_stroke(
         block,
         CornerRadius::same(6),
-        Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(c_cpu.r(), c_cpu.g(), c_cpu.b(), 150)),
+        Stroke::new(
+            1.2_f32,
+            Color32::from_rgba_unmultiplied(c_cpu.r(), c_cpu.g(), c_cpu.b(), 150),
+        ),
         egui::StrokeKind::Inside,
     );
     paint_logo_image(&clipped, block.shrink(6.0), logo_tex, true);
 
-    // Soft glowing right-edge metallic reflections (representing adjacent DIMM light spill)
     for (idx, fx) in [0.85_f32, 0.92].iter().enumerate() {
         let rc = live_zone_color(cfg, 0.65 + idx as f32 * 0.22, time);
         let pts = [p(*fx, 0.14), p(*fx, 0.86)];
@@ -506,7 +516,6 @@ pub fn paint_motherboard_preview(
         );
     }
 
-    // Crisp outer glass bezel border
     painter.rect_stroke(
         rect,
         CornerRadius::same(10),
@@ -515,25 +524,40 @@ pub fn paint_motherboard_preview(
     );
 }
 
-/// Studio-lit 3D isometric angled glowing DDR5 RAM preview closely matching the owner's mockup!
-/// Shows ONLY the exact sticks detected by the motherboard SMBIOS (e.g. 2 sticks: DIMMA2 & DIMMB2 —
-/// zero fake sticks, zero empty dummy slots, zero clipped text over the artwork, zero glow bleed!).
-/// Clicking any 3D stick selects it with a crisp pulsing rim + sweeping diffuser light pulse.
+/// Interactive result returned by `interactive_ram_preview`:
+/// - `ClickStick(i)` -> toggle highlight on stick `i` (clicking the already-highlighted stick returns to normal!)
+/// - `ClearSelection` -> clicked empty studio background -> return to normal!
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RamPreviewEvent {
+    None,
+    ToggleStick(usize),
+    ClearSelection,
+}
+
+/// Crisp SVG-look 3D DDR5 RAM selector using 2x-supersampled layered GPU textures:
+/// - Shows ONLY the motherboard's detected sticks (e.g. 2 sticks: `DIMMA2` & `DIMMB2`).
+/// - Click a stick -> smoothly lifts & highlights ONLY that stick with a glowing cyan SVG outline.
+/// - Click the same stick again (or empty space) -> smoothly glides back to normal.
+/// - Click the other stick -> switches highlight smoothly to that stick!
+/// - Live 10-zone horizontal UV tinting across each stick's 3D acrylic diffuser at 60 FPS!
+#[allow(clippy::too_many_arguments)]
 pub fn interactive_ram_preview(
     ui: &mut egui::Ui,
     size: Vec2,
+    tex: &UiTextures,
     detected_sticks: &[DetectedRamStick],
     sticks: &[ZoneLightingConfig],
     synced_cfg: &ZoneLightingConfig,
     sync_all: bool,
-    selected_stick: &mut usize,
+    selected_stick: Option<usize>,
+    stick_lifts: &[f32; 4],
     time: f64,
-) -> bool {
+) -> RamPreviewEvent {
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let outer_painter = ui.painter();
     let clipped = outer_painter.with_clip_rect(rect);
 
-    // Deep obsidian studio chamber gradient (zero harsh circles!)
+    // Deep obsidian studio backdrop
     paint_shaded_quad(
         &clipped,
         rect.left_top(),
@@ -547,247 +571,168 @@ pub fn interactive_ram_preview(
     );
 
     let count = sticks.len().clamp(1, 4);
-    if *selected_stick >= count {
-        *selected_stick = 0;
-    }
-
     let w = rect.width();
     let h = rect.height();
-    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+    let aspect = 440.0_f32 / 180.0_f32;
 
-    struct StickGeom {
-        idx: usize,
-        p0: Pos2, // top-left of diffuser ridge
-        p1: Pos2, // top-right of diffuser ridge
-        body_h: f32,
-        diff_h: f32,
-        hit_poly: [Pos2; 4],
-    }
+    // Fit crisp SVG stick sprites cleanly inside the studio box for 1, 2, 3, or 4 detected sticks
+    let stick_w = (w * 0.94).min(h * 1.45);
+    let stick_h = stick_w / aspect;
+    let total_span_y = match count {
+        1 => 0.0,
+        2 => (h - stick_h - 14.0).clamp(24.0, stick_h * 0.86),
+        3 => (h - stick_h - 10.0).clamp(32.0, stick_h * 1.15),
+        _ => (h - stick_h - 8.0).clamp(36.0, stick_h * 1.35),
+    };
+    let start_y = rect.center().y - (stick_h + total_span_y) * 0.5;
+    let start_x = rect.center().x - stick_w * 0.5 - (count.saturating_sub(1) as f32) * 3.5;
 
-    let mut geoms = Vec::with_capacity(count);
-    let tilt_dy = -(h * 0.28); // bold dramatic upward-right 3D perspective angle like the mockup!
-    let x_start_base = rect.left() + w * 0.12;
-    let x_len = w * 0.74;
-    let body_h = match count {
-        1 => h * 0.30,
-        2 => h * 0.24,
-        3 => h * 0.18,
-        _ => h * 0.14,
-    };
-    let diff_h = match count {
-        1 => (h * 0.11).clamp(7.0, 14.0),
-        2 => (h * 0.095).clamp(6.0, 12.0),
-        _ => (h * 0.075).clamp(5.0, 9.5),
-    };
+    let mut stick_rects = Vec::with_capacity(count);
+    let mut hit_polys = Vec::with_capacity(count);
 
     for idx in 0..count {
         let frac = if count == 1 {
-            0.5
+            0.0
         } else {
             idx as f32 / (count - 1) as f32
         };
-        let x0 = x_start_base + frac * (w * 0.09);
-        let y_top_band = rect.top() + h * 0.37;
-        let y_bot_band = rect.top() + h * 0.69;
-        let y0 = if count == 1 {
-            rect.top() + h * 0.54
-        } else {
-            y_top_band + frac * (y_bot_band - y_top_band)
-        };
-        let p0 = pos2(x0, y0);
-        let p1 = pos2((x0 + x_len).min(rect.right() - 8.0), y0 + tilt_dy);
+        let lift = stick_lifts.get(idx).copied().unwrap_or(0.0);
+        let lift_px = lift * (h * 0.045).clamp(3.5, 6.5);
+        let x = start_x + frac * ((count - 1) as f32 * 7.0);
+        let y = start_y + frac * total_span_y - lift_px;
+        let r = Rect::from_min_size(pos2(x, y), vec2(stick_w, stick_h));
 
-        let hit_poly = [
-            pos2(p0.x - 5.0, p0.y - diff_h * 1.1),
-            pos2(p1.x + 5.0, p1.y - diff_h * 1.1),
-            pos2(p1.x + 5.0, p1.y + body_h + 3.0),
-            pos2(p0.x - 5.0, p0.y + body_h + 3.0),
+        // Accurate angled silhouette quad inside the 440x180 sprite (u: 0.10..0.88, tilted upward-right)
+        let poly = [
+            pos2(r.left() + r.width() * 0.09, r.top() + r.height() * 0.44),
+            pos2(r.left() + r.width() * 0.88, r.top() + r.height() * 0.14),
+            pos2(r.left() + r.width() * 0.88, r.top() + r.height() * 0.58),
+            pos2(r.left() + r.width() * 0.09, r.top() + r.height() * 0.88),
         ];
-        geoms.push(StickGeom {
-            idx,
-            p0,
-            p1,
-            body_h,
-            diff_h,
-            hit_poly,
-        });
+        stick_rects.push(r);
+        hit_polys.push(poly);
     }
 
-    // Hit-test front-to-back so foreground stick wins overlap cleanly
+    // Hit-test front-to-back so the foreground stick wins cleanly
+    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
     let mut hovered_idx: Option<usize> = None;
     if let Some(pt) = pointer_pos {
-        for g in geoms.iter().rev() {
-            if point_in_quad(pt, &g.hit_poly) {
-                hovered_idx = Some(g.idx);
+        for idx in (0..count).rev() {
+            if point_in_quad(pt, &hit_polys[idx]) {
+                hovered_idx = Some(idx);
                 break;
             }
         }
     }
 
-    let mut selection_changed = false;
-    if resp.clicked() {
-        if let Some(hidx) = hovered_idx {
-            *selected_stick = hidx;
-            selection_changed = true;
-        }
-    }
     if hovered_idx.is_some() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    // Paint sticks back-to-front with smooth vertex-shaded metal + feathered neon diffuser bloom!
-    for g in &geoms {
-        let cfg = if sync_all { synced_cfg } else { &sticks[g.idx] };
-        let is_selected = !sync_all && *selected_stick == g.idx;
-        let is_hovered = hovered_idx == Some(g.idx);
-        let pulse = 0.5 + 0.5 * ((time as f32) * 4.8).sin();
-
-        let p0 = g.p0;
-        let p1 = g.p1;
-        let d_top0 = pos2(p0.x, p0.y - g.diff_h * 0.55);
-        let d_top1 = pos2(p1.x, p1.y - g.diff_h * 0.55);
-        let d_bot0 = pos2(p0.x, p0.y + g.diff_h * 0.45);
-        let d_bot1 = pos2(p1.x, p1.y + g.diff_h * 0.45);
-        let b0 = pos2(p0.x, p0.y + g.body_h);
-        let b1 = pos2(p1.x, p1.y + g.body_h);
-        let end_dx = 7.5_f32;
-        let end_dy = 3.5_f32;
-
-        let c_left = live_zone_color(cfg, g.idx as f32 * 0.28 + 0.08, time);
-        let c_right = live_zone_color(cfg, g.idx as f32 * 0.28 + 0.88, time);
-
-        // 1. Soft feathered neon diffuser bloom radiating into the dark studio air behind the stick
-        let segs = 12usize;
-        let mut ridge_pts = Vec::with_capacity(segs + 1);
-        let mut bloom_hws = Vec::with_capacity(segs + 1);
-        let mut bloom_cols = Vec::with_capacity(segs + 1);
-        for s in 0..=segs {
-            let u = s as f32 / segs as f32;
-            let pt = pos2(p0.x + (p1.x - p0.x) * u, p0.y + (p1.y - p0.y) * u);
-            let col = live_zone_color(cfg, g.idx as f32 * 0.28 + u * 0.72, time);
-            ridge_pts.push(pt);
-            bloom_hws.push(g.diff_h * 2.5);
-            bloom_cols.push(Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 72));
+    let event = if resp.clicked() {
+        if let Some(hidx) = hovered_idx {
+            RamPreviewEvent::ToggleStick(hidx)
+        } else if selected_stick.is_some() {
+            RamPreviewEvent::ClearSelection
+        } else {
+            RamPreviewEvent::None
         }
-        paint_feathered_ribbon(&clipped, &ridge_pts, &bloom_hws, &bloom_cols);
+    } else {
+        RamPreviewEvent::None
+    };
 
-        // 2. 3D Brushed Dark-Anodized Metallic Heatspreader Side Face (smooth vertex-shaded gradient!)
-        let top_sheen_l = lerp_color(Color32::from_rgb(24, 30, 52), c_left, 0.22);
-        let top_sheen_r = lerp_color(Color32::from_rgb(20, 26, 46), c_right, 0.22);
-        paint_shaded_quad(
-            &clipped,
-            d_bot0,
-            d_bot1,
-            b1,
-            b0,
-            top_sheen_l,
-            top_sheen_r,
-            Color32::from_rgb(9, 12, 24),
-            Color32::from_rgb(12, 16, 30),
+    let any_selected = !sync_all && selected_stick.is_some();
+    let uv_full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let pulse = 0.5 + 0.5 * ((time as f32) * 4.5).sin();
+
+    // Render sticks back-to-front using layered crisp SVG textures!
+    for idx in 0..count {
+        let r = stick_rects[idx];
+        let cfg = if sync_all { synced_cfg } else { &sticks[idx] };
+        let is_selected = !sync_all && selected_stick == Some(idx);
+        let is_hovered = hovered_idx == Some(idx);
+        let lift = stick_lifts.get(idx).copied().unwrap_or(0.0);
+
+        // Dim non-selected sticks slightly when another stick is focused so the highlighted one pops!
+        let focus_dim = if any_selected && !is_selected {
+            0.70_f32
+        } else {
+            1.0_f32
+        };
+
+        // 1. Real Gaussian-blurred live RGB bloom behind/around the diffuser
+        let glow_col = live_zone_color(cfg, idx as f32 * 0.30 + 0.5, time);
+        let glow_alpha = ((if is_selected { 225.0 } else { 175.0 }) * focus_dim) as u8;
+        clipped.image(
+            tex.ram_glow.id(),
+            r,
+            uv_full,
+            Color32::from_rgba_unmultiplied(glow_col.r(), glow_col.g(), glow_col.b(), glow_alpha),
         );
 
-        // 3D front-left beveled end-cap for authentic physical depth
-        paint_shaded_quad(
-            &clipped,
-            pos2(d_top0.x - end_dx, d_top0.y + end_dy),
-            d_top0,
-            b0,
-            pos2(b0.x - end_dx, b0.y + end_dy),
-            lerp_color(Color32::from_rgb(26, 32, 54), c_left, 0.35),
-            Color32::from_rgb(14, 18, 34),
-            Color32::from_rgb(7, 10, 20),
-            Color32::from_rgb(10, 14, 26),
-        );
+        // 2. Crisp glowing SVG selection outline when highlighted (or gentle hover outline)
+        if lift > 0.02 || is_selected {
+            let rim_rgb = lerp_color(NEON_CYAN, Color32::from_rgb(210, 245, 255), pulse * 0.45);
+            let alpha = (245.0 * lift.max(if is_selected { 0.85 } else { 0.0 })) as u8;
+            clipped.image(
+                tex.ram_outline.id(),
+                r,
+                uv_full,
+                Color32::from_rgba_unmultiplied(rim_rgb.r(), rim_rgb.g(), rim_rgb.b(), alpha),
+            );
+        } else if is_hovered {
+            clipped.image(
+                tex.ram_outline.id(),
+                r,
+                uv_full,
+                Color32::from_rgba_unmultiplied(195, 225, 255, 130),
+            );
+        }
 
-        // Subtle metallic contour groove + sculpted TeamGroup Delta diagonal notch on heatspreader
-        let groove_a = pos2(d_bot0.x + (d_bot1.x - d_bot0.x) * 0.08, d_bot0.y + (d_bot1.y - d_bot0.y) * 0.08 + g.body_h * 0.36);
-        let groove_b = pos2(d_bot0.x + (d_bot1.x - d_bot0.x) * 0.92, d_bot0.y + (d_bot1.y - d_bot0.y) * 0.92 + g.body_h * 0.36);
-        clipped.line_segment(
-            [groove_a, groove_b],
-            Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(150, 170, 220, 42)),
-        );
-        // Subtle metallic edge stroke
-        clipped.add(Shape::line(
-            vec![d_bot0, b0, b1, d_bot1],
-            Stroke::new(1.0_f32, Color32::from_rgb(46, 58, 96)),
-        ));
+        // 3. Crisp SVG dark metallic heatspreader + gold DDR5 pins
+        let body_tint = if any_selected && !is_selected {
+            Color32::from_rgba_unmultiplied(185, 190, 210, 215)
+        } else {
+            Color32::WHITE
+        };
+        clipped.image(tex.ram_body.id(), r, uv_full, body_tint);
 
-        // 3. Glossy Acrylic Top Diffuser Bar (smooth vertex-colored segments + luminous white-hot top edge!)
+        // 4. Live 10-zone horizontally tinted 3D acrylic RGB diffuser bar!
+        let segs = 10usize;
         for s in 0..segs {
             let u0 = s as f32 / segs as f32;
             let u1 = (s + 1) as f32 / segs as f32;
-            let tl = pos2(d_top0.x + (d_top1.x - d_top0.x) * u0, d_top0.y + (d_top1.y - d_top0.y) * u0);
-            let tr = pos2(d_top0.x + (d_top1.x - d_top0.x) * u1, d_top0.y + (d_top1.y - d_top0.y) * u1);
-            let bl = pos2(d_bot0.x + (d_bot1.x - d_bot0.x) * u0, d_bot0.y + (d_bot1.y - d_bot0.y) * u0);
-            let br = pos2(d_bot0.x + (d_bot1.x - d_bot0.x) * u1, d_bot0.y + (d_bot1.y - d_bot0.y) * u1);
-
-            let c0 = live_zone_color(cfg, g.idx as f32 * 0.28 + u0 * 0.72, time);
-            let c1 = live_zone_color(cfg, g.idx as f32 * 0.28 + u1 * 0.72, time);
-            let hot0 = lerp_color(c0, Color32::WHITE, 0.55);
-            let hot1 = lerp_color(c1, Color32::WHITE, 0.55);
-
-            paint_shaded_quad(&clipped, tl, tr, br, bl, hot0, hot1, c1, c0);
-        }
-
-        // 4. Crisp animated selection highlight rim + traveling specular wave along the selected 3D stick!
-        if is_selected {
-            let rim = lerp_color(NEON_CYAN, NEON_PINK, pulse);
-            let outline = vec![
-                pos2(d_top0.x - end_dx, d_top0.y + end_dy),
-                d_top0,
-                d_top1,
-                b1,
-                b0,
-                pos2(b0.x - end_dx, b0.y + end_dy),
-                pos2(d_top0.x - end_dx, d_top0.y + end_dy),
-            ];
-            clipped.add(Shape::line(outline, Stroke::new(1.7_f32, rim)));
-
-            let sweep = ((time as f32) * 0.90).rem_euclid(1.0);
-            let u0 = (sweep - 0.12).clamp(0.0, 1.0);
-            let u1 = (sweep + 0.12).clamp(0.0, 1.0);
-            let sa = pos2(p0.x + (p1.x - p0.x) * u0, p0.y + (p1.y - p0.y) * u0);
-            let sb = pos2(p0.x + (p1.x - p0.x) * u1, p0.y + (p1.y - p0.y) * u1);
-            paint_feathered_ribbon(
-                &clipped,
-                &[sa, sb],
-                &[g.diff_h * 0.55, g.diff_h * 0.55],
-                &[
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 235),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 235),
-                ],
+            let x0 = r.left() + r.width() * u0;
+            let x1 = r.left() + r.width() * u1;
+            let seg_rect = Rect::from_min_max(pos2(x0, r.top()), pos2(x1, r.bottom()));
+            let seg_uv = Rect::from_min_max(pos2(u0, 0.0), pos2(u1, 1.0));
+            let c = scale_c32(
+                live_zone_color(cfg, idx as f32 * 0.28 + ((u0 + u1) * 0.5) * 0.72, time),
+                focus_dim,
             );
-        } else if is_hovered {
-            let outline = vec![
-                pos2(d_top0.x - end_dx, d_top0.y + end_dy),
-                d_top0,
-                d_top1,
-                b1,
-                b0,
-                pos2(b0.x - end_dx, b0.y + end_dy),
-                pos2(d_top0.x - end_dx, d_top0.y + end_dy),
-            ];
-            clipped.add(Shape::line(
-                outline,
-                Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(210, 230, 255, 160)),
-            ));
+            clipped.image(tex.ram_diffuser.id(), seg_rect, seg_uv, c);
         }
 
-        // Tiny unobtrusive slot label tucked cleanly inside the right lower metallic corner
+        // Tiny clean slot indicator badge tucked unobtrusively at the right edge of the stick
         let slot_tag = detected_sticks
-            .get(g.idx)
-            .map(|d| short_badge_label(&d.slot_name, g.idx))
-            .unwrap_or_else(|| format!("S{}", g.idx + 1));
+            .get(idx)
+            .map(|d| short_badge_label(&d.slot_name, idx))
+            .unwrap_or_else(|| format!("S{}", idx + 1));
         clipped.text(
-            pos2(b1.x - 4.0, b1.y - g.body_h * 0.28),
-            egui::Align2::RIGHT_CENTER,
+            pos2(r.left() + r.width() * 0.90, r.top() + r.height() * 0.42),
+            egui::Align2::LEFT_CENTER,
             slot_tag,
-            egui::FontId::proportional(if h > 140.0 { 11.0 } else { 9.0 }),
-            if is_selected { NEON_CYAN } else { Color32::from_rgb(132, 148, 190) },
+            egui::FontId::proportional(if h > 140.0 { 11.0 } else { 9.5 }),
+            if is_selected {
+                NEON_CYAN
+            } else if any_selected {
+                TEXT_MUTED
+            } else {
+                TEXT_SECONDARY
+            },
         );
     }
 
-    // Crisp outer glass bezel border
     outer_painter.rect_stroke(
         rect,
         CornerRadius::same(10),
@@ -795,7 +740,7 @@ pub fn interactive_ram_preview(
         egui::StrokeKind::Inside,
     );
 
-    selection_changed
+    event
 }
 
 fn short_badge_label(slot_name: &str, idx: usize) -> String {
@@ -832,7 +777,6 @@ fn point_in_quad(pt: Pos2, poly: &[Pos2; 4]) -> bool {
 /// Paints a smooth cyan-to-purple-to-pink glowing gradient smartphone bezel around `rect`!
 pub fn paint_phone_bezel_glow(painter: &Painter, rect: Rect) {
     let r = 22.0_f32;
-    // Build perimeter points clockwise starting from top-left rounded corner
     let mut pts = Vec::with_capacity(64);
     let corners = [
         (pos2(rect.left() + r, rect.top() + r), std::f32::consts::PI, std::f32::consts::FRAC_PI_2 * 3.0),
@@ -868,14 +812,13 @@ pub fn paint_phone_bezel_glow(painter: &Painter, rect: Rect) {
     }
 }
 
-/// Sleek tilted mini smartphone illustration tucked beside "Phone Monitoring" (like the mockup!).
+/// Sleek tilted mini smartphone illustration tucked beside "Phone Monitoring".
 pub fn paint_mini_phone_graphic(painter: &Painter, rect: Rect) {
     let clipped = painter.with_clip_rect(rect);
     let w = rect.width();
     let h = rect.height();
     let p = |fx: f32, fy: f32| pos2(rect.left() + w * fx, rect.top() + h * fy);
 
-    // Tilted mini screen quad
     let tl = p(0.28, 0.08);
     let tr = p(0.88, 0.18);
     let br = p(0.72, 0.92);
@@ -897,7 +840,6 @@ pub fn paint_mini_phone_graphic(painter: &Painter, rect: Rect) {
         Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(168, 85, 247, 190)),
     ));
 
-    // Tiny glowing chart bars on mini phone screen
     let bar_cols = [NEON_CYAN, NEON_BLUE, NEON_PURPLE, NEON_PINK];
     for (idx, &col) in bar_cols.iter().enumerate() {
         let fy = 0.32 + idx as f32 * 0.13;
@@ -909,7 +851,7 @@ pub fn paint_mini_phone_graphic(painter: &Painter, rect: Rect) {
     }
 }
 
-/// Sleek neon purple-to-pink slider with a glowing white circular thumb matching the mockup!
+/// Sleek neon slider with a glowing white circular thumb matching the mockup!
 pub fn neon_slider(
     ui: &mut egui::Ui,
     value: &mut u8,
@@ -1025,7 +967,7 @@ pub fn neon_color_picker_row(ui: &mut egui::Ui, zone: &mut ZoneLightingConfig) -
     changed
 }
 
-/// Draws a sleek horizontal gradient progress bar matching the mockup's CPU/GPU/RAM/Fan bars.
+/// Draws a sleek horizontal gradient progress bar with optional glowing white tip knob (like the mockup's fan bars!).
 pub fn paint_gradient_bar(
     ui: &mut egui::Ui,
     fraction: f32,
@@ -1033,13 +975,40 @@ pub fn paint_gradient_bar(
     left_col: Color32,
     right_col: Color32,
 ) {
+    paint_gradient_bar_impl(ui, fraction, height, left_col, right_col, false);
+}
+
+pub fn paint_fan_duty_bar(
+    ui: &mut egui::Ui,
+    fraction: f32,
+    height: f32,
+    left_col: Color32,
+    right_col: Color32,
+) {
+    paint_gradient_bar_impl(ui, fraction, height, left_col, right_col, true);
+}
+
+fn paint_gradient_bar_impl(
+    ui: &mut egui::Ui,
+    fraction: f32,
+    height: f32,
+    left_col: Color32,
+    right_col: Color32,
+    with_knob: bool,
+) {
     let width = ui.available_width().max(36.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    let alloc_h = if with_knob { height.max(12.0) } else { height };
+    let (alloc_rect, _) = ui.allocate_exact_size(Vec2::new(width, alloc_h), egui::Sense::hover());
+    let rect = Rect::from_min_max(
+        pos2(alloc_rect.left(), alloc_rect.center().y - height * 0.5),
+        pos2(alloc_rect.right(), alloc_rect.center().y + height * 0.5),
+    );
     let painter = ui.painter();
     let r = CornerRadius::same((height * 0.5) as u8);
     painter.rect_filled(rect, r, TRACK_BG);
 
-    let fill_w = (rect.width() * fraction.clamp(0.0, 1.0)).max(0.0);
+    let clamped = fraction.clamp(0.0, 1.0);
+    let fill_w = (rect.width() * clamped).max(0.0);
     if fill_w > 1.0 {
         let segs = 12;
         for i in 0..segs {
@@ -1053,9 +1022,20 @@ pub fn paint_gradient_bar(
             painter.rect_filled(seg_rect, rad, col);
         }
     }
+
+    if with_knob {
+        let knob_x = (rect.left() + fill_w).clamp(rect.left() + 4.5, rect.right() - 4.5);
+        let c = pos2(knob_x, rect.center().y);
+        painter.circle_filled(
+            c,
+            6.5,
+            Color32::from_rgba_unmultiplied(right_col.r(), right_col.g(), right_col.b(), 65),
+        );
+        painter.circle_filled(c, 4.4, Color32::WHITE);
+    }
 }
 
-/// Renders a purple neon toggle pill switch like the Motherboard/RAM switches in the mockup.
+/// Renders a purple neon toggle pill switch.
 pub fn neon_toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     let desired = vec2(38.0, 20.0);
     let (rect, mut resp) = ui.allocate_exact_size(desired, egui::Sense::click());
@@ -1077,7 +1057,7 @@ pub fn neon_toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     resp
 }
 
-/// Paints a crisp status circle dot (zero Unicode font boxes).
+/// Paints a crisp status circle dot.
 pub fn paint_status_dot(ui: &mut egui::Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(vec2(9.0, 12.0), egui::Sense::hover());
     ui.painter().circle_filled(rect.center(), 3.4, color);
@@ -1105,7 +1085,7 @@ pub fn card_header_title(ui: &mut egui::Ui, icon: IconKind, icon_col: Color32, t
     });
 }
 
-/// Draws a sleek feature row with a left vector icon + green checkmark circle on the right (matching mockup!).
+/// Draws a sleek feature row with a left vector icon + green checkmark circle on the right.
 pub fn phone_feature_row(
     ui: &mut egui::Ui,
     icon: IconKind,
@@ -1157,5 +1137,20 @@ mod tests {
         let c_on = live_zone_color(&zone, 0.2, 0.1);
         assert_eq!(c_on.r(), 0, "Flashing must stay pure cyan-blue, never rainbow");
         assert!(c_on.b() > c_on.r());
+    }
+
+    #[test]
+    fn embedded_studio_textures_decode_cleanly_and_rpm_formats() {
+        assert!(image::load_from_memory(FAN_RING_PNG_BYTES).is_ok());
+        assert!(image::load_from_memory(FAN_BLADES_PNG_BYTES).is_ok());
+        assert!(image::load_from_memory(RAM_BODY_PNG_BYTES).is_ok());
+        assert!(image::load_from_memory(RAM_DIFFUSER_PNG_BYTES).is_ok());
+        assert!(image::load_from_memory(RAM_GLOW_PNG_BYTES).is_ok());
+        assert!(image::load_from_memory(RAM_OUTLINE_PNG_BYTES).is_ok());
+
+        assert_eq!(fan_angular_velocity_rad_s(0), 0.0);
+        assert!(fan_angular_velocity_rad_s(2400) > fan_angular_velocity_rad_s(1100));
+        assert_eq!(format_rpm(2404), "2,404 RPM");
+        assert_eq!(format_rpm(850), "850 RPM");
     }
 }
