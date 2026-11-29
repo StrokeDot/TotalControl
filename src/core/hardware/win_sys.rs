@@ -516,6 +516,7 @@ pub fn detect_smbios_hardware() -> (ChassisKind, Vec<DetectedRamStick>) {
 
 /// Reads physically installed RAM modules directly from the motherboard's SMBIOS table
 /// (pure Win32 `GetSystemFirmwareTable(RSMB)`, instant, no admin or subprocess needed).
+#[allow(dead_code)]
 pub fn detect_installed_ram_sticks() -> Vec<DetectedRamStick> {
     detect_smbios_hardware().1
 }

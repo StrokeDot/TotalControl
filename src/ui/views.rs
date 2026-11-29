@@ -1238,27 +1238,64 @@ fn render_single_driver_card(app: &mut TotalControlApp, ui: &mut Ui, item: &Driv
                     });
 
                 ui.add_space(8.0);
-                // Row 4: Clean actions
+                // Row 4: Clean actions (one-click managed Update Now + rollback backup + optional link)
                 ui.horizontal(|ui| {
+                    let is_installing_this = app.installing_driver == Some(item.kind);
+                    let any_installing = app.installing_driver.is_some();
+                    let can_auto_install = is_update
+                        && (item.catalog_update_id.is_some()
+                            || (item.kind == UpdateKind::Gpu
+                                && item
+                                    .download_url
+                                    .as_deref()
+                                    .map(|u| u.to_ascii_lowercase().ends_with(".exe"))
+                                    .unwrap_or(false)));
+
+                    if can_auto_install {
+                        let lbl = if is_installing_this {
+                            "Updating..."
+                        } else {
+                            "Update Now"
+                        };
+                        let upd_btn = egui::Button::new(
+                            RichText::new(lbl).size(11.5).strong().color(TEXT_PRIMARY),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 68))
+                        .stroke(Stroke::new(1.1_f32, NEON_AMBER))
+                        .corner_radius(CornerRadius::same(7));
+                        if ui
+                            .add_enabled(!any_installing, upd_btn)
+                            .on_hover_text(
+                                "Automatically backs up your current driver, downloads the official signed update, and installs it",
+                            )
+                            .clicked()
+                        {
+                            app.start_driver_install(item.clone());
+                        }
+                    }
+
                     if let Some(url) = &item.download_url {
-                        let btn_txt = if is_update {
+                        let btn_txt = if can_auto_install {
+                            "Catalog"
+                        } else if is_update {
                             "Get Update"
                         } else {
                             "Official Link"
                         };
+                        let highlight = is_update && !can_auto_install;
                         let btn = egui::Button::new(
                             RichText::new(btn_txt)
                                 .size(11.5)
-                                .color(if is_update { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                                .color(if highlight { TEXT_PRIMARY } else { TEXT_SECONDARY }),
                         )
-                        .fill(if is_update {
+                        .fill(if highlight {
                             Color32::from_rgba_unmultiplied(245, 158, 11, 52)
                         } else {
                             CARD_BG_ALT
                         })
                         .stroke(Stroke::new(
                             1.0_f32,
-                            if is_update { NEON_AMBER } else { BORDER_SUBTLE },
+                            if highlight { NEON_AMBER } else { BORDER_SUBTLE },
                         ))
                         .corner_radius(CornerRadius::same(7));
                         if ui.add(btn).clicked() {

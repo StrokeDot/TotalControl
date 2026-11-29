@@ -191,7 +191,7 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
     let frame_resp = card_frame().show(ui, |ui| {
         ui.columns(5, |cols| {
             // 1. System Chassis Card (auto-detects High Tower Desktop vs Laptop!)
-            cols[0].horizontal_centered(|ui| {
+            cols[0].horizontal(|ui| {
                 if s.identity.chassis == crate::core::hardware::ChassisKind::Laptop {
                     let (lap_rect, _) = ui.allocate_exact_size(vec2(56.0, 52.0), egui::Sense::hover());
                     crate::ui::icons::paint_laptop(ui.painter(), lap_rect);

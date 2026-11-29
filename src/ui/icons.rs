@@ -38,53 +38,108 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
 
     match kind {
         IconKind::Home => {
-            // Roof
-            painter.line_segment([p(-0.40, -0.02), p(0.0, -0.38)], stroke);
-            painter.line_segment([p(0.0, -0.38), p(0.40, -0.02)], stroke);
-            // House walls
-            let body = Rect::from_min_max(p(-0.28, -0.02), p(0.28, 0.36));
-            painter.rect_stroke(body, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
+            // Modern 2x2 Bento / Command Dashboard Grid (asymmetric pro dashboard tiles)
+            let fill_soft = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 52);
+            let st = Stroke::new((s * 0.10).clamp(1.2, 1.8), color);
+            let tl = Rect::from_min_max(p(-0.40, -0.40), p(-0.05, 0.04));
+            let bl = Rect::from_min_max(p(-0.40, 0.14), p(-0.05, 0.40));
+            let tr = Rect::from_min_max(p(0.05, -0.40), p(0.40, -0.14));
+            let br = Rect::from_min_max(p(0.05, -0.04), p(0.40, 0.40));
+            painter.rect_filled(tl, CornerRadius::same(2), fill_soft);
+            painter.rect_stroke(tl, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            painter.rect_filled(bl, CornerRadius::same(2), color);
+            painter.rect_filled(tr, CornerRadius::same(2), color);
+            painter.rect_filled(br, CornerRadius::same(2), fill_soft);
+            painter.rect_stroke(br, CornerRadius::same(2), st, egui::StrokeKind::Inside);
         }
         IconKind::Fan => {
-            painter.circle_stroke(c, s * 0.40, Stroke::new(1.3_f32, color));
-            for i in 0..4 {
-                let a = (i as f32) * std::f32::consts::FRAC_PI_2 + 0.35;
-                let tip = pos2(c.x + a.cos() * s * 0.30, c.y + a.sin() * s * 0.30);
-                let side = pos2(c.x + (a + 0.55).cos() * s * 0.22, c.y + (a + 0.55).sin() * s * 0.22);
-                painter.add(Shape::convex_polygon(vec![c, side, tip], color, Stroke::NONE));
+            // Sleek 5-blade swept turbine impeller inside a glowing shroud ring
+            let ring_r = s * 0.43;
+            painter.circle_filled(
+                c,
+                ring_r,
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 22),
+            );
+            painter.circle_stroke(c, ring_r, Stroke::new((s * 0.095).clamp(1.2, 1.8), color));
+            for i in 0..5 {
+                let a = (i as f32) * (std::f32::consts::TAU / 5.0) - 0.3;
+                let inner = pos2(c.x + a.cos() * s * 0.11, c.y + a.sin() * s * 0.11);
+                let mid = pos2(c.x + (a + 0.42).cos() * s * 0.25, c.y + (a + 0.42).sin() * s * 0.25);
+                let tip = pos2(c.x + (a + 0.12).cos() * s * 0.36, c.y + (a + 0.12).sin() * s * 0.36);
+                let lead = pos2(c.x + (a - 0.18).cos() * s * 0.24, c.y + (a - 0.18).sin() * s * 0.24);
+                painter.add(Shape::convex_polygon(vec![inner, lead, tip, mid], color, Stroke::NONE));
             }
-            painter.circle_filled(c, s * 0.10, Color32::from_rgb(12, 15, 29));
+            painter.circle_filled(c, s * 0.12, Color32::from_rgb(13, 17, 32));
+            painter.circle_stroke(c, s * 0.12, Stroke::new(1.1_f32, color));
+            painter.circle_filled(c, s * 0.05, color);
         }
         IconKind::Light => {
-            painter.circle_stroke(p(0.0, -0.06), s * 0.24, stroke);
-            painter.line_segment([p(-0.12, 0.26), p(0.12, 0.26)], stroke);
-            painter.line_segment([p(-0.08, 0.36), p(0.08, 0.36)], stroke);
+            // Sculpted glowing lightbulb with filament spark, screw base, and subtle neon rays
+            let bulb_c = p(0.0, -0.09);
+            let bulb_r = s * 0.24;
+            painter.circle_filled(
+                bulb_c,
+                bulb_r,
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 44),
+            );
+            painter.circle_stroke(bulb_c, bulb_r, Stroke::new((s * 0.095).clamp(1.2, 1.8), color));
+            // Inner glowing filament V
+            painter.line_segment([p(-0.08, -0.10), p(0.0, -0.02)], Stroke::new(1.2_f32, color));
+            painter.line_segment([p(0.0, -0.02), p(0.08, -0.10)], Stroke::new(1.2_f32, color));
+            // Neck & screw base
+            let base = Rect::from_min_max(p(-0.11, 0.14), p(0.11, 0.26));
+            painter.rect_filled(base, CornerRadius::same(1), color);
+            painter.line_segment([p(-0.09, 0.33), p(0.09, 0.33)], Stroke::new(1.5_f32, color));
+            // 5 crisp light rays around upper arc
             for i in 0..5 {
-                let a = -std::f32::consts::PI * 0.85 + (i as f32) * (std::f32::consts::PI * 0.425);
-                let p0 = pos2(c.x + a.cos() * s * 0.34, c.y - s * 0.06 + a.sin() * s * 0.34);
-                let p1 = pos2(c.x + a.cos() * s * 0.44, c.y - s * 0.06 + a.sin() * s * 0.44);
+                let a = -std::f32::consts::PI * 0.88 + (i as f32) * (std::f32::consts::PI * 0.44);
+                let p0 = pos2(bulb_c.x + a.cos() * s * 0.33, bulb_c.y + a.sin() * s * 0.33);
+                let p1 = pos2(bulb_c.x + a.cos() * s * 0.43, bulb_c.y + a.sin() * s * 0.43);
                 painter.line_segment([p0, p1], Stroke::new(1.3_f32, color));
             }
         }
         IconKind::Motherboard => {
-            let chip = Rect::from_min_max(p(-0.28, -0.28), p(0.28, 0.28));
-            painter.rect_stroke(chip, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
-            painter.rect_filled(chip.shrink(s * 0.14), CornerRadius::same(1), color);
-            for d in [-0.14, 0.14] {
-                painter.line_segment([p(d, -0.28), p(d, -0.42)], stroke);
-                painter.line_segment([p(d, 0.28), p(d, 0.42)], stroke);
-                painter.line_segment([p(-0.28, d), p(-0.42, d)], stroke);
-                painter.line_segment([p(0.28, d), p(0.42, d)], stroke);
-            }
+            // Real miniature ATX Motherboard PCB: CPU socket, 2 RAM slots, PCIe slot, chipset
+            let pcb = Rect::from_min_max(p(-0.40, -0.40), p(0.40, 0.40));
+            painter.rect_filled(
+                pcb,
+                CornerRadius::same(2),
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26),
+            );
+            painter.rect_stroke(pcb, CornerRadius::same(2), Stroke::new((s * 0.095).clamp(1.2, 1.7), color), egui::StrokeKind::Inside);
+            // Top-left CPU socket square
+            let sock = Rect::from_min_max(p(-0.26, -0.26), p(0.02, 0.02));
+            painter.rect_stroke(sock, CornerRadius::same(1), Stroke::new(1.2_f32, color), egui::StrokeKind::Inside);
+            painter.rect_filled(sock.shrink(s * 0.06), CornerRadius::same(1), color);
+            // Top-right 2 vertical RAM slots
+            painter.line_segment([p(0.15, -0.26), p(0.15, 0.04)], Stroke::new(1.5_f32, color));
+            painter.line_segment([p(0.27, -0.26), p(0.27, 0.04)], Stroke::new(1.5_f32, color));
+            // Bottom-left horizontal PCIe x16 slot
+            painter.line_segment([p(-0.27, 0.22), p(0.06, 0.22)], Stroke::new(2.0_f32, color));
+            // Bottom-right chipset square
+            let pch = Rect::from_min_max(p(0.15, 0.14), p(0.30, 0.29));
+            painter.rect_filled(pch, CornerRadius::same(1), color);
         }
         IconKind::Ram => {
-            let body = Rect::from_min_max(p(-0.40, -0.22), p(0.40, 0.20));
-            painter.rect_stroke(body, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
-            for x in [-0.24, -0.08, 0.08, 0.24] {
-                let sq = Rect::from_center_size(p(x, -0.02), vec2(s * 0.10, s * 0.16));
-                painter.rect_filled(sq, CornerRadius::same(1), color);
-                painter.line_segment([p(x, 0.20), p(x, 0.34)], stroke);
+            // Crisp miniature horizontal RAM stick with glowing top bar, 3 DRAM chips, gold pins + notch
+            let body = Rect::from_min_max(p(-0.44, -0.22), p(0.44, 0.16));
+            painter.rect_filled(
+                body,
+                CornerRadius::same(2),
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 34),
+            );
+            painter.rect_stroke(body, CornerRadius::same(2), Stroke::new((s * 0.095).clamp(1.2, 1.7), color), egui::StrokeKind::Inside);
+            // Bright top diffuser accent
+            painter.line_segment([p(-0.36, -0.22), p(0.36, -0.22)], Stroke::new(1.8_f32, color));
+            // 3 distinct DRAM IC packages
+            for x in [-0.24_f32, 0.0, 0.24] {
+                let chip = Rect::from_center_size(p(x, -0.02), vec2(s * 0.15, s * 0.18));
+                painter.rect_filled(chip, CornerRadius::same(1), color);
             }
+            // Bottom edge connector pins split by keying notch
+            let pin_y = 0.25;
+            painter.line_segment([p(-0.38, pin_y), p(-0.05, pin_y)], Stroke::new(1.8_f32, Color32::from_rgb(234, 179, 8)));
+            painter.line_segment([p(0.08, pin_y), p(0.38, pin_y)], Stroke::new(1.8_f32, Color32::from_rgb(234, 179, 8)));
         }
         IconKind::Cpu => {
             let die = Rect::from_min_max(p(-0.26, -0.26), p(0.26, 0.26));
@@ -111,23 +166,51 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
             }
         }
         IconKind::Phone => {
-            let body = Rect::from_min_max(p(-0.24, -0.38), p(0.24, 0.38));
-            painter.rect_stroke(body, CornerRadius::same(3), stroke, egui::StrokeKind::Middle);
-            painter.line_segment([p(-0.08, 0.28), p(0.08, 0.28)], stroke);
+            // Sleek modern smartphone with Dynamic Island pill, live pulse waveform, and home indicator
+            let body = Rect::from_min_max(p(-0.27, -0.43), p(0.27, 0.43));
+            painter.rect_filled(
+                body,
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28),
+            );
+            painter.rect_stroke(body, CornerRadius::same(4), Stroke::new((s * 0.095).clamp(1.2, 1.8), color), egui::StrokeKind::Inside);
+            // Top speaker / Dynamic Island pill
+            painter.line_segment([p(-0.08, -0.32), p(0.08, -0.32)], Stroke::new(1.5_f32, color));
+            // Live telemetry pulse line on screen
+            let pulse = vec![
+                p(-0.18, 0.02),
+                p(-0.08, 0.02),
+                p(-0.02, -0.14),
+                p(0.06, 0.12),
+                p(0.12, 0.02),
+                p(0.18, 0.02),
+            ];
+            painter.add(Shape::line(pulse, Stroke::new(1.3_f32, color)));
+            // Bottom home indicator bar
+            painter.line_segment([p(-0.10, 0.32), p(0.10, 0.32)], Stroke::new(1.5_f32, color));
         }
         IconKind::Shield => {
-            let pts = vec![
-                p(0.0, -0.40),
-                p(0.34, -0.24),
-                p(0.30, 0.10),
-                p(0.0, 0.40),
-                p(-0.30, 0.10),
-                p(-0.34, -0.24),
-                p(0.0, -0.40),
+            // Sleek filled double-layered Security & Update Shield with crisp bold check emblem
+            let fill_pts = vec![
+                p(0.0, -0.43),
+                p(0.36, -0.26),
+                p(0.32, 0.10),
+                p(0.0, 0.43),
+                p(-0.32, 0.10),
+                p(-0.36, -0.26),
             ];
-            painter.add(Shape::line(pts, stroke));
-            painter.line_segment([p(-0.12, 0.0), p(-0.02, 0.12)], stroke);
-            painter.line_segment([p(-0.02, 0.12), p(0.16, -0.10)], stroke);
+            painter.add(Shape::convex_polygon(
+                fill_pts.clone(),
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 38),
+                Stroke::NONE,
+            ));
+            let mut outline = fill_pts;
+            outline.push(p(0.0, -0.43));
+            painter.add(Shape::line(outline, Stroke::new((s * 0.10).clamp(1.3, 1.9), color)));
+            // Bold inner check emblem
+            let ck = Stroke::new((s * 0.115).clamp(1.5, 2.2), color);
+            painter.line_segment([p(-0.15, 0.01), p(-0.03, 0.14)], ck);
+            painter.line_segment([p(-0.03, 0.14), p(0.18, -0.12)], ck);
         }
         IconKind::Profiles => {
             // 3 stacked neon diamond layers

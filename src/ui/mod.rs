@@ -7,7 +7,7 @@ pub mod views;
 
 use crate::core::autostart;
 use crate::core::config::AppConfig;
-use crate::core::driver_checker::{self, DriverAuditReport};
+use crate::core::driver_checker::{self, DriverAuditReport, DriverInstallResult, DriverItem, UpdateKind};
 use crate::core::hardware::{HardwareManager, HardwareSnapshot};
 use crate::core::phone_server::PhoneServer;
 use crate::core::rgb::RgbManager;
@@ -90,6 +90,8 @@ pub struct TotalControlApp {
     pub driver_report: DriverAuditReport,
     pub driver_check_rx: Option<Receiver<DriverAuditReport>>,
     pub checking_drivers: bool,
+    pub installing_driver: Option<UpdateKind>,
+    pub driver_install_rx: Option<Receiver<(UpdateKind, Result<DriverInstallResult, String>)>>,
     pub show_bios_guide: bool,
     pub app_update: Option<Result<UpdateInfo, String>>,
     pub app_update_rx: Option<Receiver<Result<UpdateInfo, String>>>,
@@ -176,6 +178,8 @@ impl TotalControlApp {
             driver_report,
             driver_check_rx: None,
             checking_drivers: false,
+            installing_driver: None,
+            driver_install_rx: None,
             show_bios_guide: false,
             app_update: None,
             app_update_rx: None,
@@ -413,6 +417,24 @@ impl TotalControlApp {
         });
     }
 
+    pub fn start_driver_install(&mut self, item: DriverItem) {
+        if self.installing_driver.is_some() {
+            return;
+        }
+        let kind = item.kind;
+        self.installing_driver = Some(kind);
+        self.notify(format!(
+            "Backing up current driver & downloading official {} update...",
+            kind.label()
+        ));
+        let (tx, rx) = mpsc::channel();
+        self.driver_install_rx = Some(rx);
+        thread::spawn(move || {
+            let res = driver_checker::install_driver_update(&item);
+            let _ = tx.send((kind, res));
+        });
+    }
+
     pub fn start_app_update_check(&mut self) {
         if self.checking_app_update {
             return;
@@ -491,6 +513,24 @@ impl TotalControlApp {
                 self.driver_check_rx = None;
             }
         }
+        if let Some(rx) = &self.driver_install_rx {
+            if let Ok((_kind, res)) = rx.try_recv() {
+                self.installing_driver = None;
+                self.driver_install_rx = None;
+                match res {
+                    Ok(done) => {
+                        if let Some(bak) = done.backup_dir {
+                            self.driver_report.last_backup_dir = Some(bak);
+                        }
+                        self.notify(done.summary);
+                        self.start_driver_scan(true);
+                    }
+                    Err(e) => {
+                        self.notify(format!("Driver update note: {e}"));
+                    }
+                }
+            }
+        }
         if let Some(rx) = &self.app_update_rx {
             if let Ok(res) = rx.try_recv() {
                 self.app_update = Some(res);
@@ -560,7 +600,7 @@ impl eframe::App for TotalControlApp {
             any_fan_spinning,
             ram_animating,
             self.pending_ram_rgb_apply || self.pending_mb_rgb_apply,
-            self.checking_drivers || self.checking_app_update,
+            self.checking_drivers || self.checking_app_update || self.installing_driver.is_some(),
         );
         ctx.request_repaint_after(repaint_after);
 

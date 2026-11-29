@@ -12,7 +12,7 @@ fn main() {
             res.set_manifest(
                 r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.8.2.0" processorArchitecture="*" name="StrokeDot.TotalControl" type="win32"/>
+  <assemblyIdentity version="0.8.3.0" processorArchitecture="*" name="StrokeDot.TotalControl" type="win32"/>
   <description>Total Control — Unified PC Cooling, RGB, Monitoring and Driver Checker</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>

@@ -105,8 +105,19 @@ pub struct DriverItem {
     /// Where the latest version check came from (e.g. `MSI Official`, `NVIDIA Official`, `Microsoft WHQL`).
     pub source_name: String,
     pub download_url: Option<String>,
+    #[serde(default)]
+    pub catalog_update_id: Option<String>,
     pub release_notes: Option<String>,
     pub status: UpdateStatus,
+}
+
+#[derive(Debug, Clone)]
+pub struct DriverInstallResult {
+    pub kind: UpdateKind,
+    pub version: String,
+    pub backup_dir: Option<PathBuf>,
+    pub needs_reboot: bool,
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -399,6 +410,7 @@ pub fn scan_installed_drivers(board_model: &str, bios_version: &str, bios_date: 
         latest_size_mb: None,
         source_name: if is_msi { "MSI Official".into() } else { "UEFI / Manufacturer".into() },
         download_url: Some(MSI_SUPPORT_URL.to_string()),
+        catalog_update_id: None,
         release_notes: Some("Always update BIOS safely using a FAT32 USB drive and M-Flash inside BIOS — never flash BIOS from Windows.".into()),
         status: UpdateStatus::NotChecked,
     }];
@@ -452,6 +464,7 @@ pub fn scan_installed_drivers(board_model: &str, bios_version: &str, bios_date: 
                 latest_size_mb: None,
                 source_name: (*source).to_string(),
                 download_url: Some(default_url),
+                catalog_update_id: None,
                 release_notes: None,
                 status: UpdateStatus::NotChecked,
             });
@@ -749,6 +762,9 @@ pub fn check_all_online_updates(report: &mut DriverAuditReport) {
                         if let Some(url) = info.download_url {
                             item.download_url = Some(url);
                         }
+                        if info.catalog_update_id.is_some() {
+                            item.catalog_update_id = info.catalog_update_id;
+                        }
                         item.status = if newer {
                             UpdateStatus::UpdateAvailable
                         } else {
@@ -808,6 +824,7 @@ fn check_generic_oem_bios_catalog(
             date: None,
             size_mb: None,
             download_url: Some(support_url.to_string()),
+            catalog_update_id: None,
             notes: Some(format!("Check {support_label} for official BIOS releases.")),
         });
     };
@@ -824,6 +841,7 @@ fn check_generic_oem_bios_catalog(
             date: None,
             size_mb: None,
             download_url: Some(support_url.to_string()),
+            catalog_update_id: None,
             notes: Some(format!(
                 "No newer Windows Update UEFI firmware capsule found. Check {support_label} for manual {vendor_brand} BIOS downloads."
             )),
@@ -837,6 +855,7 @@ struct OnlineVersionInfo {
     date: Option<String>,
     size_mb: Option<f32>,
     download_url: Option<String>,
+    catalog_update_id: Option<String>,
     notes: Option<String>,
 }
 
@@ -928,6 +947,7 @@ fn check_msi_bios_cdn(board_code: &str, installed_bios: &str) -> Result<OnlineVe
         date: latest_date,
         size_mb: latest_size_mb,
         download_url: latest_url,
+        catalog_update_id: None,
         notes,
     })
 }
@@ -961,6 +981,7 @@ fn check_nvidia_official_api() -> Result<OnlineVersionInfo, String> {
         date,
         size_mb: None,
         download_url,
+        catalog_update_id: None,
         notes: None,
     })
 }
@@ -981,9 +1002,24 @@ fn check_ms_update_catalog(hwid_query: &str) -> Result<OnlineVersionInfo, String
         .ok_or_else(|| "No matching WHQL driver rows found".to_string())
 }
 
+/// Extracts the 36-char Microsoft Update Catalog GUID from `<tr id="<GUID>_R0">`.
+fn extract_row_update_id(row: &str) -> Option<String> {
+    let id_pos = row.find("id=\"")?;
+    let rest = &row[id_pos + 4..];
+    let end_q = rest.find('"')?;
+    let attr = &rest[..end_q];
+    let r_pos = attr.rfind("_R")?;
+    let guid = &attr[..r_pos];
+    if guid.len() >= 3 && guid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        Some(guid.to_string())
+    } else {
+        None
+    }
+}
+
 /// Pure parser for Microsoft Update Catalog search result HTML tables.
 fn parse_ms_catalog_best_version(html: &str, search_url: &str) -> Option<OnlineVersionInfo> {
-    let mut best: Option<(String, String)> = None;
+    let mut best: Option<(String, String, Option<String>)> = None;
     let mut pos = 0usize;
 
     while let Some(tr_rel) = html[pos..].find("<tr") {
@@ -999,6 +1035,7 @@ fn parse_ms_catalog_best_version(html: &str, search_url: &str) -> Option<OnlineV
         if !row.contains("_R") {
             continue;
         }
+        let row_uid = extract_row_update_id(row);
 
         // Extract plain-text <td> cells
         let mut cells = Vec::new();
@@ -1038,21 +1075,208 @@ fn parse_ms_catalog_best_version(html: &str, search_url: &str) -> Option<OnlineV
         if let Some(ver) = candidate_ver {
             let take = match &best {
                 None => true,
-                Some((cur_ver, _)) => is_version_newer(cur_ver, &ver),
+                Some((cur_ver, _, _)) => is_version_newer(cur_ver, &ver),
             };
             if take {
-                best = Some((ver, format_friendly_date(date_raw)));
+                best = Some((ver, format_friendly_date(date_raw), row_uid));
             }
         }
     }
 
-    best.map(|(version, date)| OnlineVersionInfo {
+    best.map(|(version, date, catalog_update_id)| OnlineVersionInfo {
         version,
         date: Some(date),
         size_mb: None,
         download_url: Some(search_url.to_string()),
+        catalog_update_id,
         notes: None,
     })
+}
+
+/// Extracts the official Microsoft Windows Update `.cab` download URL from `DownloadDialog.aspx` HTML.
+pub fn extract_cab_url_from_dialog_html(html: &str) -> Option<String> {
+    let mut pos = 0usize;
+    while let Some(rel) = html[pos..].find("http") {
+        let start = pos + rel;
+        let rest = &html[start..];
+        let end = rest
+            .find(|c: char| matches!(c, '\'' | '"' | ' ' | '\r' | '\n' | '<' | '>'))
+            .unwrap_or(rest.len());
+        let candidate = &rest[..end];
+        let low = candidate.to_ascii_lowercase();
+        if (low.starts_with("https://") || low.starts_with("http://"))
+            && low.ends_with(".cab")
+            && (low.contains("windowsupdate.com") || low.contains("microsoft.com"))
+        {
+            return Some(candidate.replace("http://", "https://"));
+        }
+        pos = start + 4;
+    }
+    None
+}
+
+/// Queries Microsoft Update Catalog's `DownloadDialog.aspx` for the direct signed `.cab` URL.
+fn resolve_ms_catalog_cab_url(update_id: &str) -> Result<String, String> {
+    let payload = format!(
+        r#"[{{"size":0,"languages":"","uidInfo":"{update_id}","updateID":"{update_id}"}}]"#
+    );
+    let agent = http_agent();
+    let html = agent
+        .post("https://www.catalog.update.microsoft.com/DownloadDialog.aspx")
+        .send_form(&[("updateIDs", payload.as_str())])
+        .map_err(|e| format!("Microsoft DownloadDialog request failed: {e}"))?
+        .into_string()
+        .map_err(|e| format!("Microsoft DownloadDialog read failed: {e}"))?;
+
+    extract_cab_url_from_dialog_html(&html)
+        .ok_or_else(|| "Microsoft Catalog did not return a direct .cab download URL.".into())
+}
+
+/// One-click safe driver update:
+/// 1. Exports a rollback backup of the currently installed driver INF first (`pnputil /export-driver`).
+/// 2. Downloads the official signed Microsoft WHQL `.cab` (or official NVIDIA installer `.exe`).
+/// 3. Extracts `.cab` (`expand.exe`) and installs silently via `pnputil /add-driver *.inf /install`.
+pub fn install_driver_update(item: &DriverItem) -> Result<DriverInstallResult, String> {
+    if item.kind == UpdateKind::Bios {
+        return Err("BIOS updates are never flashed from Windows — download the ZIP and use BIOS M-Flash.".into());
+    }
+
+    // 1. Always save a rollback backup before installing any driver!
+    let backup_dir = if let Some(inf) = &item.inf_name {
+        match backup_driver_before_update(inf) {
+            Ok(p) => Some(p),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let target_ver = item
+        .latest_version
+        .clone()
+        .unwrap_or_else(|| "latest".into());
+
+    let dl_root = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("TotalControl")
+        .join("driver-downloads")
+        .join(chrono::Local::now().format("%Y%m%d-%H%M%S").to_string());
+    std::fs::create_dir_all(&dl_root).map_err(|e| format!("create download dir: {e}"))?;
+
+    // 2A. NVIDIA GPU official Game Ready installer download + launch
+    if item.kind == UpdateKind::Gpu {
+        let url = item
+            .download_url
+            .as_deref()
+            .filter(|u| u.to_ascii_lowercase().ends_with(".exe"))
+            .ok_or_else(|| "No direct NVIDIA installer URL available — use Official Link.".to_string())?;
+        let exe_path = dl_root.join(format!("NVIDIA-Driver-{target_ver}.exe"));
+        download_file_to_path(url, &exe_path, 900 * 1024 * 1024)?;
+        let _ = open::that(&exe_path);
+        return Ok(DriverInstallResult {
+            kind: item.kind,
+            version: target_ver.clone(),
+            backup_dir,
+            needs_reboot: false,
+            summary: format!("Downloaded NVIDIA {target_ver} and launched official installer."),
+        });
+    }
+
+    // 2B. Microsoft WHQL Catalog CAB download + extract + pnputil install
+    let update_id = item
+        .catalog_update_id
+        .as_deref()
+        .ok_or_else(|| "Missing Microsoft Update Catalog ID — click 'Check for Updates' first.".to_string())?;
+    let cab_url = resolve_ms_catalog_cab_url(update_id)?;
+    let cab_path = dl_root.join("driver.cab");
+    download_file_to_path(&cab_url, &cab_path, 250 * 1024 * 1024)?;
+
+    let extract_dir = dl_root.join("extracted");
+    std::fs::create_dir_all(&extract_dir).map_err(|e| format!("create extract dir: {e}"))?;
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let exp = Command::new("expand.exe")
+            .args([
+                "-F:*",
+                &cab_path.to_string_lossy(),
+                &extract_dir.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("run expand.exe: {e}"))?;
+        if !exp.status.success() {
+            return Err(format!(
+                "Failed extracting driver CAB: {}",
+                String::from_utf8_lossy(&exp.stderr).trim()
+            ));
+        }
+
+        let inf_glob = extract_dir.join("*.inf");
+        let pnp = Command::new("pnputil.exe")
+            .args(["/add-driver", &inf_glob.to_string_lossy(), "/install"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("run pnputil.exe: {e}"))?;
+        let code = pnp.status.code().unwrap_or(-1);
+        // 0 = installed cleanly, 3010 = installed (reboot required), 259 = already up to date
+        if code != 0 && code != 3010 && code != 259 {
+            let msg = String::from_utf8_lossy(&pnp.stdout).trim().to_string();
+            let err = String::from_utf8_lossy(&pnp.stderr).trim().to_string();
+            let detail = if !err.is_empty() { err } else { msg };
+            return Err(format!("pnputil install failed (code {code}): {detail}"));
+        }
+
+        let needs_reboot = code == 3010;
+        let summary = if needs_reboot {
+            format!(
+                "Installed {} {target_ver} (reboot PC to finish activating).",
+                item.kind.label()
+            )
+        } else {
+            format!("Installed {} {target_ver} cleanly!", item.kind.label())
+        };
+        Ok(DriverInstallResult {
+            kind: item.kind,
+            version: target_ver,
+            backup_dir,
+            needs_reboot,
+            summary,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(DriverInstallResult {
+            kind: item.kind,
+            version: target_ver,
+            backup_dir,
+            needs_reboot: false,
+            summary: "Driver downloaded.".into(),
+        })
+    }
+}
+
+fn download_file_to_path(url: &str, dest: &Path, max_bytes: u64) -> Result<(), String> {
+    use std::io::Read;
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(120))
+        .user_agent("TotalControl/0.8 (Windows NT 10.0; Win64; x64)")
+        .build();
+    let resp = agent
+        .get(url)
+        .call()
+        .map_err(|e| format!("Download failed: {e}"))?;
+    let mut reader = resp.into_reader().take(max_bytes);
+    let mut file = std::fs::File::create(dest).map_err(|e| format!("create file: {e}"))?;
+    let written = std::io::copy(&mut reader, &mut file).map_err(|e| format!("write download: {e}"))?;
+    if written < 1024 {
+        return Err("Downloaded file was unexpectedly small.".into());
+    }
+    Ok(())
 }
 
 fn strip_html_tags(s: &str) -> String {
@@ -1164,6 +1388,17 @@ mod tests {
         "#;
         let best = parse_ms_catalog_best_version(sample, "https://catalog.test").unwrap();
         assert_eq!(best.version, "1125.31.50.603");
+        assert_eq!(best.catalog_update_id.as_deref(), Some("def"));
+
+        let dialog_html = r#"downloadInformation[0].files[0].url = 'https://catalog.s.download.windowsupdate.com/d/msdownload/update/driver/drvs/2026/11/test_123.cab';"#;
+        assert_eq!(
+            extract_cab_url_from_dialog_html(dialog_html).as_deref(),
+            Some("https://catalog.s.download.windowsupdate.com/d/msdownload/update/driver/drvs/2026/11/test_123.cab")
+        );
+        assert_eq!(
+            extract_cab_url_from_dialog_html("https://evil.example.com/fake.cab"),
+            None
+        );
         assert_eq!(best.date.as_deref(), Some("Jun 2, 2026"));
     }
 
