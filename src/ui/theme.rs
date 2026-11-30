@@ -76,6 +76,23 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.spacing.item_spacing = egui::vec2(10.0, 8.0);
     style.spacing.button_padding = egui::vec2(12.0, 6.0);
     style.spacing.slider_width = 160.0;
+    // Sleek non-overlapping dark thin scrollbar (never obscures card/banner right borders)
+    style.spacing.scroll = egui::style::ScrollStyle {
+        floating: false,
+        bar_width: 6.0,
+        handle_min_length: 28.0,
+        bar_inner_margin: 4.0,
+        bar_outer_margin: 2.0,
+        floating_width: 4.0,
+        floating_allocated_width: 0.0,
+        foreground_color: true,
+        dormant_background_opacity: 0.0,
+        active_background_opacity: 0.14,
+        interact_background_opacity: 0.28,
+        dormant_handle_opacity: 0.18,
+        active_handle_opacity: 0.42,
+        interact_handle_opacity: 0.70,
+    };
     ctx.set_style(style);
 }
 

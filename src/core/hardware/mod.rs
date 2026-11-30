@@ -154,6 +154,7 @@ impl SystemIdentity {
         }
     }
 
+    #[allow(dead_code)]
     pub fn ram_form_factor(&self) -> RamFormFactor {
         if self.ram_sticks.iter().any(|s| s.is_sodimm) {
             RamFormFactor::SoDimm
@@ -225,6 +226,7 @@ impl SystemIdentity {
     }
 
     /// Short compact CPU name for the top strip (e.g. `"i7-14700KF"`, `"Ryzen 7 7800X3D"`, `"i7-12700H"`).
+    #[allow(dead_code)]
     pub fn short_cpu_label(&self) -> String {
         let cleaned = self
             .cpu_name
@@ -289,6 +291,7 @@ impl SystemIdentity {
         }
     }
 
+    #[allow(dead_code)]
     pub fn short_hardware_subtitle(&self) -> String {
         format!("{} · {}", self.short_board_label(), self.short_cpu_label())
     }

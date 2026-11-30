@@ -171,9 +171,11 @@ pub fn paint_windows_badge(painter: &Painter, rect: Rect) {
     }
 }
 
-/// Paints a smooth horizontal cyan-to-violet-to-magenta luminous border around the top hardware banner.
+/// Paints a sleek, cool-steel & ice-cyan luminous border around the top hardware banner
+/// (cleanly inset so the soft halo never clips at scroll/panel edges).
 pub fn paint_banner_gradient_border(painter: &Painter, rect: Rect) {
-    let r = 14.0_f32;
+    let rect = rect.shrink(1.0);
+    let r = 13.5_f32;
     let pts_per_corner = 6usize;
     let mut ring: Vec<Pos2> = Vec::with_capacity(pts_per_corner * 4 + 8);
     let corners = [
@@ -193,24 +195,26 @@ pub fn paint_banner_gradient_border(painter: &Painter, rect: Rect) {
     let w = rect.width().max(1.0);
     let grad_col = |x: f32| -> Color32 {
         let t = ((x - rect.left()) / w).clamp(0.0, 1.0);
-        if t < 0.38 {
-            lerp_color(NEON_CYAN, NEON_BLUE, t / 0.38)
+        let steel_blue = Color32::from_rgb(76, 128, 224);
+        let slate_silver = Color32::from_rgb(122, 146, 198);
+        if t < 0.35 {
+            lerp_color(NEON_CYAN, NEON_BLUE, t / 0.35)
         } else if t < 0.72 {
-            lerp_color(NEON_BLUE, NEON_PURPLE, (t - 0.38) / 0.34)
+            lerp_color(NEON_BLUE, steel_blue, (t - 0.35) / 0.37)
         } else {
-            lerp_color(NEON_PURPLE, Color32::from_rgb(217, 70, 239), (t - 0.72) / 0.28)
+            lerp_color(steel_blue, slate_silver, (t - 0.72) / 0.28)
         }
     };
 
-    // Subtle soft outer halo + crisp 1.45px luminous rim
+    // Subtle soft outer halo + crisp 1.35px metallic-cyan rim
     for seg in ring.windows(2) {
         let mid_x = (seg[0].x + seg[1].x) * 0.5;
         let col = grad_col(mid_x);
         painter.line_segment(
             [seg[0], seg[1]],
-            Stroke::new(4.2_f32, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 26)),
+            Stroke::new(3.4_f32, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 20)),
         );
-        painter.line_segment([seg[0], seg[1]], Stroke::new(1.45_f32, col));
+        painter.line_segment([seg[0], seg[1]], Stroke::new(1.35_f32, col));
     }
 }
 
@@ -242,9 +246,35 @@ pub fn fan_angular_velocity_rad_s(rpm: u32) -> f32 {
     }
 }
 
+/// Computes the smooth spin-up speed multiplier and wake shimmer intensity (`0.0..=1.0`)
+/// over `0.90s` right after restoring Total Control from minimized or the System Tray.
+/// Returns `(speed_multiplier, wake_pulse)`.
+pub fn wake_spin_factor(elapsed_secs: f32) -> (f32, f32) {
+    const WAKE_DURATION: f32 = 0.90;
+    if elapsed_secs <= 0.0 {
+        return (0.0, 1.0);
+    }
+    if elapsed_secs >= WAKE_DURATION {
+        return (1.0, 0.0);
+    }
+    let t = (elapsed_secs / WAKE_DURATION).clamp(0.0, 1.0);
+    // Smoothstep ease-in-out spool-up from 0% -> 100% live RPM speed
+    let speed_mult = t * t * (3.0 - 2.0 * t);
+    // Crisp decaying wake halo pulse
+    let wake_pulse = (1.0 - t).powf(1.55);
+    (speed_mult, wake_pulse)
+}
+
 /// Renders a studio-grade mockup-style neon fan (`fan_ring.png` + GPU-rotated `fan_blades.png`)
 /// spinning smoothly at 60 FPS using hardware bilinear texture filtering.
-pub fn paint_studio_fan(painter: &Painter, rect: Rect, tex: &UiTextures, angle_rad: f32) {
+/// When `wake_pulse > 0.0`, renders a subtle expanding ice-cyan wake-up ring as the fan spools up.
+pub fn paint_studio_fan(
+    painter: &Painter,
+    rect: Rect,
+    tex: &UiTextures,
+    angle_rad: f32,
+    wake_pulse: f32,
+) {
     let uv_full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     // 1. Luminous emerald-cyan-blue-purple glowing ring + dark recessed fan chamber
     painter.image(tex.fan_ring.id(), rect, uv_full, Color32::WHITE);
@@ -285,6 +315,28 @@ pub fn paint_studio_fan(painter: &Painter, rect: Rect, tex: &UiTextures, angle_r
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
     painter.add(Shape::mesh(mesh));
+
+    // 3. Subtle expanding ice-cyan wake ring & center hub flash when restoring from minimize/tray
+    if wake_pulse > 0.01 {
+        let p = wake_pulse.clamp(0.0, 1.0);
+        let expand = 1.0 - p;
+        let ring_r = half * (0.68 + 0.34 * expand);
+        let ring_alpha = (p * 185.0).round() as u8;
+        painter.circle_stroke(
+            center,
+            ring_r,
+            Stroke::new(
+                1.2 + p * 1.4,
+                Color32::from_rgba_unmultiplied(56, 212, 248, ring_alpha),
+            ),
+        );
+        let hub_alpha = (p * 95.0).round() as u8;
+        painter.circle_filled(
+            center,
+            half * (0.24 + 0.08 * p),
+            Color32::from_rgba_unmultiplied(186, 236, 255, hub_alpha),
+        );
+    }
 }
 
 /// Ultra-lightweight 1 Hz radial fan gauge for Low-GPU / Lite Mode (ideal for older laptops).
@@ -1143,17 +1195,31 @@ fn paint_gradient_bar_impl(
 
     let clamped = fraction.clamp(0.0, 1.0);
     let fill_w = (rect.width() * clamped).max(0.0);
-    if fill_w > 1.0 {
-        let segs = 12;
-        for i in 0..segs {
-            let t0 = i as f32 / segs as f32;
-            let t1 = (i + 1) as f32 / segs as f32;
-            let x0 = rect.left() + fill_w * t0;
-            let x1 = rect.left() + fill_w * t1;
-            let seg_rect = Rect::from_min_max(pos2(x0, rect.top()), pos2(x1, rect.bottom()));
-            let col = lerp_color(left_col, right_col, (t0 + t1) * 0.5);
-            let rad = if i == 0 || i == segs - 1 { r } else { CornerRadius::ZERO };
-            painter.rect_filled(seg_rect, rad, col);
+    if fill_w > 0.8 {
+        let cap_r = height * 0.5;
+        if fill_w <= height {
+            let pill = Rect::from_min_max(rect.min, pos2(rect.left() + fill_w.max(height), rect.bottom()));
+            painter.rect_filled(pill, r, left_col);
+        } else {
+            // Razor-smooth pill gradient: left round cap + continuous vertex-shaded quad + right round cap
+            let end_col = lerp_color(left_col, right_col, clamped.max(0.15));
+            let lx = rect.left() + cap_r;
+            let rx = (rect.left() + fill_w - cap_r).max(lx);
+            painter.circle_filled(pos2(lx, rect.center().y), cap_r, left_col);
+            painter.circle_filled(pos2(rx, rect.center().y), cap_r, end_col);
+            if rx > lx {
+                paint_shaded_quad(
+                    painter,
+                    pos2(lx, rect.top()),
+                    pos2(rx, rect.top()),
+                    pos2(rx, rect.bottom()),
+                    pos2(lx, rect.bottom()),
+                    left_col,
+                    end_col,
+                    end_col,
+                    left_col,
+                );
+            }
         }
     }
 
@@ -1319,5 +1385,12 @@ mod tests {
         );
         assert_eq!(format_rpm(2404), "2,404 RPM");
         assert_eq!(format_rpm(850), "850 RPM");
+
+        let (s0, p0) = wake_spin_factor(0.0);
+        let (sm, pm) = wake_spin_factor(0.45);
+        let (s1, p1) = wake_spin_factor(0.95);
+        assert_eq!((s0, p0), (0.0, 1.0));
+        assert!(sm > 0.3 && sm < 0.7 && pm > 0.1 && pm < 0.7);
+        assert_eq!((s1, p1), (1.0, 0.0));
     }
 }

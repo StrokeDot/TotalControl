@@ -199,6 +199,7 @@ pub fn render_cooling_page(app: &mut TotalControlApp, ui: &mut Ui) {
             for f in &fans_snapshot {
                 let mut dirty = false;
                 let angle = app.fan_angle(&f.id);
+                let wake_pulse = app.wake_pulse();
                 if !app.config.fan_channels.iter().any(|c| c.id == f.id) {
                     app.config.fan_channels.push(FanChannelConfig::default_for(&f.id, &f.label));
                 }
@@ -209,7 +210,7 @@ pub fn render_cooling_page(app: &mut TotalControlApp, ui: &mut Ui) {
                         if app.config.low_gpu_mode {
                             paint_lite_fan_gauge(ui.painter(), r, f.current_percent, f.rpm, accent);
                         } else {
-                            paint_studio_fan(ui.painter(), r, &app.textures, angle);
+                            paint_studio_fan(ui.painter(), r, &app.textures, angle, wake_pulse);
                         }
                         ui.allocate_ui(vec2(110.0, 20.0), |ui| {
                             ui.label(RichText::new(&ch.label).strong());

@@ -90,6 +90,10 @@ pub struct TotalControlApp {
     pub ram_stick_lifts: [f32; 4],
     /// Smooth 60 FPS dt-integrated rotation angles (radians) per detected fan ID.
     pub fan_angles: HashMap<String, f32>,
+    /// Tracks whether the window was minimized or hidden to tray on the previous frame.
+    was_window_sleeping: bool,
+    /// Starts a smooth ~900ms fan spin-up & wake shimmer whenever un-minimized / restored from tray.
+    wake_anim_start: Option<Instant>,
     pub chart_window: ChartWindow,
     pub focused_metric: Option<charts::MetricSeries>,
     pub driver_report: DriverAuditReport,
@@ -190,6 +194,8 @@ impl TotalControlApp {
             selected_ram_stick: None,
             ram_stick_lifts: [0.0; 4],
             fan_angles: HashMap::new(),
+            was_window_sleeping: start_minimized,
+            wake_anim_start: None,
             chart_window: ChartWindow::OneMin,
             focused_metric: None,
             driver_report,
@@ -254,6 +260,7 @@ impl TotalControlApp {
                 TrayCommand::ShowWindow => {
                     self.hidden_to_tray = false;
                     self.tray.set_hidden(false);
+                    self.trigger_wake_animation();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -279,6 +286,26 @@ impl TotalControlApp {
 
     pub fn fan_angle(&self, fan_id: &str) -> f32 {
         self.fan_angles.get(fan_id).copied().unwrap_or(0.0)
+    }
+
+    /// Triggers a smooth ~900ms fan spin-up & glass settle animation when restoring from minimized/tray.
+    pub fn trigger_wake_animation(&mut self) {
+        if !self.config.low_gpu_mode {
+            let now = Instant::now();
+            self.wake_anim_start = Some(now);
+            self.page_transition_start = Some(now);
+        }
+    }
+
+    /// Returns decaying `0.0..=1.0` fan wake-up shimmer pulse right after un-minimizing.
+    pub fn wake_pulse(&self) -> f32 {
+        if self.config.low_gpu_mode {
+            return 0.0;
+        }
+        let Some(start) = self.wake_anim_start else {
+            return 0.0;
+        };
+        logo::wake_spin_factor(start.elapsed().as_secs_f32()).1
     }
 
     /// Handles clicking a 3D SVG RAM stick or background:
@@ -326,10 +353,29 @@ impl TotalControlApp {
             }
         }
 
+        // Smooth 900ms fan spin-up right after restoring from minimized or System Tray
+        let mut wake_animating = false;
+        let wake_speed_mult = if self.config.low_gpu_mode {
+            self.wake_anim_start = None;
+            1.0
+        } else if let Some(start) = self.wake_anim_start {
+            let elapsed = start.elapsed().as_secs_f32();
+            let (mult, pulse) = logo::wake_spin_factor(elapsed);
+            if pulse <= 0.001 && mult >= 0.999 {
+                self.wake_anim_start = None;
+                1.0
+            } else {
+                wake_animating = true;
+                mult
+            }
+        } else {
+            1.0
+        };
+
         // Smooth dt-integrated rotation only when a fan-bearing page is actively focused & not in Low-GPU mode
         if animate_fans && !self.config.low_gpu_mode {
             for f in &self.snapshot.fans {
-                let omega = logo::fan_angular_velocity_rad_s(f.rpm);
+                let omega = logo::fan_angular_velocity_rad_s(f.rpm) * wake_speed_mult;
                 let entry = self.fan_angles.entry(f.id.clone()).or_insert(0.0);
                 *entry = (*entry + omega * dt).rem_euclid(std::f32::consts::TAU);
             }
@@ -385,7 +431,7 @@ impl TotalControlApp {
             }
         }
 
-        (ram_animating, tab_animating)
+        (ram_animating, tab_animating || wake_animating)
     }
 
     /// Returns cubic ease-out progress `0.0..=1.0` for the current tab switch (`1.0` when settled).
@@ -661,6 +707,7 @@ impl eframe::App for TotalControlApp {
         self.poll_background_tasks();
 
         if self.hidden_to_tray {
+            self.was_window_sleeping = true;
             // Near-zero GPU/CPU while hidden in the System Tray (1 Hz wake for fans & Phone Monitor).
             ctx.request_repaint_after(Duration::from_secs(1));
             return;
@@ -670,6 +717,13 @@ impl eframe::App for TotalControlApp {
             let vp = i.viewport();
             (vp.minimized.unwrap_or(false), vp.focused.unwrap_or(true))
         });
+        if minimized {
+            self.was_window_sleeping = true;
+        } else if self.was_window_sleeping {
+            // Window was just restored from taskbar minimize or System Tray -> play crisp fan spin-up!
+            self.was_window_sleeping = false;
+            self.trigger_wake_animation();
+        }
         let animate_fans = !minimized
             && focused
             && !self.config.low_gpu_mode
@@ -736,30 +790,31 @@ impl eframe::App for TotalControlApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Settings button with vector gear icon
-                        if top_icon_button(ui, IconKind::Settings, Some("Settings"), theme::TEXT_PRIMARY) {
-                            self.page = NavPage::Settings;
-                        }
-                        ui.add_space(4.0);
-
-                        // Alert bell with count badge
-                        let conflict_count = self.snapshot.conflicts.summary().len();
-                        let alert_count = self.snapshot.active_alerts.len() + conflict_count;
-                        let bell_col = if alert_count > 0 { theme::NEON_AMBER } else { theme::TEXT_SECONDARY };
-                        let count_lbl = if alert_count > 0 {
-                            Some(alert_count.to_string())
-                        } else {
-                            None
-                        };
-                        if top_icon_button(ui, IconKind::Bell, count_lbl.as_deref(), bell_col) {
-                            self.page = NavPage::Settings;
-                        }
-                        ui.add_space(6.0);
-
                         if self.config.enable_fan_control {
                             logo::status_pill(ui, "Auto Cooling Active", theme::NEON_GREEN);
                         } else {
                             logo::status_pill(ui, "Safe Monitor Mode", theme::NEON_CYAN);
+                        }
+
+                        // Only show a plain-text alert pill if a real conflict or high-temp alert is active
+                        let conflict_count = self.snapshot.conflicts.summary().len();
+                        let alert_count = self.snapshot.active_alerts.len() + conflict_count;
+                        if alert_count > 0 {
+                            ui.add_space(6.0);
+                            let label = if alert_count == 1 {
+                                "1 Alert".to_string()
+                            } else {
+                                format!("{alert_count} Alerts")
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new(label).size(11.0).color(theme::NEON_AMBER).strong(),
+                            )
+                            .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 28))
+                            .stroke(Stroke::new(1.0_f32, theme::NEON_AMBER))
+                            .corner_radius(CornerRadius::same(10));
+                            if ui.add(btn).clicked() {
+                                self.page = NavPage::Settings;
+                            }
                         }
                     });
                 });
@@ -874,43 +929,6 @@ fn build_sleep_rgb_snapshot(
         ram_sticks: prof.ram_sticks.clone(),
         ram_sync_all: prof.ram_sync_all,
     }
-}
-
-fn top_icon_button(ui: &mut egui::Ui, icon: IconKind, label: Option<&str>, color: Color32) -> bool {
-    let w = if let Some(t) = label {
-        34.0 + (t.len() as f32) * 7.2
-    } else {
-        32.0
-    };
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), egui::Sense::click());
-    let painter = ui.painter();
-    let bg = if resp.hovered() {
-        Color32::from_rgb(36, 42, 74)
-    } else {
-        theme::CARD_BG_ALT
-    };
-    painter.rect_filled(rect, CornerRadius::same(8), bg);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0_f32, if resp.hovered() { theme::NEON_PURPLE } else { theme::BORDER_SUBTLE }),
-        egui::StrokeKind::Inside,
-    );
-    let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + 15.0, rect.center().y),
-        vec2(15.0, 15.0),
-    );
-    paint_icon(painter, icon_rect, icon, color);
-    if let Some(t) = label {
-        painter.text(
-            egui::pos2(rect.left() + 27.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            t,
-            egui::FontId::proportional(12.0),
-            color,
-        );
-    }
-    resp.clicked()
 }
 
 fn paint_active_sidebar_pill(painter: &egui::Painter, rect: egui::Rect) {
