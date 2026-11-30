@@ -199,6 +199,50 @@ pub fn paint_studio_fan(painter: &Painter, rect: Rect, tex: &UiTextures, angle_r
     painter.add(Shape::mesh(mesh));
 }
 
+/// Ultra-lightweight 1 Hz radial fan gauge for Low-GPU / Lite Mode (ideal for older laptops).
+/// Shows exact duty % as a smooth static arc around a crisp dark dial with zero 60 FPS GPU rotation.
+pub fn paint_lite_fan_gauge(painter: &Painter, rect: Rect, duty_pct: f32, rpm: u32, accent: Color32) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.45;
+    let frac = (duty_pct / 100.0).clamp(0.0, 1.0);
+
+    // Recessed dark metallic dial plate
+    painter.circle_filled(c, r, Color32::from_rgb(12, 16, 30));
+    painter.circle_stroke(c, r, Stroke::new(1.0_f32, Color32::from_rgb(38, 48, 80)));
+
+    // Subtle track ring
+    let arc_r = r - 3.0;
+    painter.circle_stroke(c, arc_r, Stroke::new(3.0_f32, Color32::from_rgb(24, 31, 56)));
+
+    // Smooth radial duty arc starting from 12 o'clock clockwise
+    if frac > 0.01 && rpm > 0 {
+        let segs = ((frac * 32.0).ceil() as usize).max(4);
+        let start_a = -std::f32::consts::FRAC_PI_2;
+        let span = frac * std::f32::consts::TAU;
+        let mut pts = Vec::with_capacity(segs + 1);
+        for i in 0..=segs {
+            let a = start_a + (i as f32 / segs as f32) * span;
+            pts.push(pos2(c.x + a.cos() * arc_r, c.y + a.sin() * arc_r));
+        }
+        painter.add(Shape::line(pts, Stroke::new(3.1_f32, accent)));
+    }
+
+    // Crisp centered percentage readout (or "0%" when stopped)
+    let font_sz = (r * 0.56).clamp(9.0, 13.0);
+    let label = if rpm == 0 && frac <= 0.01 {
+        "OFF".to_string()
+    } else {
+        format!("{:.0}%", duty_pct.clamp(0.0, 100.0))
+    };
+    painter.text(
+        c,
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(font_sz),
+        if rpm > 0 { TEXT_PRIMARY } else { TEXT_MUTED },
+    );
+}
+
 /// Formats RPM with thousands separator (e.g. `2404` -> `"2,404 RPM"`).
 pub fn format_rpm(rpm: u32) -> String {
     if rpm >= 1000 {

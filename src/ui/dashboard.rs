@@ -10,9 +10,9 @@ use crate::ui::charts::paint_performance_chart;
 use crate::ui::icons::{IconKind, paint_icon};
 use crate::ui::logo::{
     card_header_title, format_rpm, interactive_ram_preview, neon_color_picker_row, neon_slider,
-    neon_toggle, paint_fan_duty_bar, paint_gradient_bar, paint_header_ribbon, paint_logo_image,
-    paint_mini_phone_graphic, paint_motherboard_preview, paint_phone_bezel_glow, paint_status_dot,
-    paint_studio_fan, phone_feature_row, status_pill,
+    neon_toggle, paint_fan_duty_bar, paint_gradient_bar, paint_header_ribbon, paint_lite_fan_gauge,
+    paint_logo_image, paint_mini_phone_graphic, paint_motherboard_preview, paint_phone_bezel_glow,
+    paint_status_dot, paint_studio_fan, phone_feature_row, status_pill,
 };
 use crate::ui::theme::{
     self, BORDER_GLOW_CYAN, BORDER_SUBTLE, CARD_BG_ALT, NEON_AMBER, NEON_BLUE,
@@ -459,10 +459,21 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
                                 ui.set_min_height(70.0);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    // Studio-grade 60 FPS mockup fan rotating proportionally to real RPM
+                                    // Studio 60 FPS rotating fan OR crisp 1 Hz radial gauge in Low-GPU / Lite Mode
                                     let (wheel_rect, _) =
                                         ui.allocate_exact_size(vec2(50.0, 50.0), egui::Sense::hover());
-                                    paint_studio_fan(ui.painter(), wheel_rect, &app.textures, angle);
+                                    if app.config.low_gpu_mode {
+                                        let gauge_col = if fan.is_gpu { NEON_BLUE } else { NEON_CYAN };
+                                        paint_lite_fan_gauge(
+                                            ui.painter(),
+                                            wheel_rect,
+                                            fan.current_percent,
+                                            fan.rpm,
+                                            gauge_col,
+                                        );
+                                    } else {
+                                        paint_studio_fan(ui.painter(), wheel_rect, &app.textures, angle);
+                                    }
 
                                     ui.vertical(|ui| {
                                         ui.add_space(1.0);
@@ -1071,7 +1082,7 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
                                 p.rect_stroke(
                                     rect,
                                     CornerRadius::same(10),
-                                    Stroke::new(if is_focused { 1.35 } else { 1.0 }, border_col),
+                                    Stroke::new(if is_focused { 1.35_f32 } else { 1.0_f32 }, border_col),
                                     egui::StrokeKind::Inside,
                                 );
 

@@ -254,6 +254,10 @@ pub struct AppConfig {
     pub alerts: AlertSettings,
     pub start_with_windows: bool,
     pub minimize_to_tray: bool,
+    /// Laptop / Low-GPU Lite Mode: replaces 60 FPS rotating fans & tab transitions with crisp
+    /// 1 Hz static radial gauges so older laptops stay near ~0% GPU even while the window is open.
+    #[serde(default)]
+    pub low_gpu_mode: bool,
 }
 
 impl Default for AppConfig {
@@ -277,6 +281,7 @@ impl Default for AppConfig {
             alerts: AlertSettings::default(),
             start_with_windows: false,
             minimize_to_tray: true,
+            low_gpu_mode: false,
         }
     }
 }

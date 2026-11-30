@@ -9,6 +9,7 @@ pub const CARD_BG: Color32 = Color32::from_rgb(18, 22, 42);
 pub const CARD_BG_ALT: Color32 = Color32::from_rgb(23, 28, 52);
 pub const PHONE_BG: Color32 = Color32::from_rgb(15, 19, 38);
 pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(38, 45, 80);
+#[allow(dead_code)]
 pub const BORDER_GLOW_PURPLE: Color32 = Color32::from_rgb(124, 58, 237);
 pub const BORDER_GLOW_CYAN: Color32 = Color32::from_rgb(34, 211, 238);
 

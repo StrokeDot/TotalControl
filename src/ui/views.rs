@@ -10,7 +10,7 @@ use crate::ui::charts::{paint_fan_curve_graph, paint_performance_chart, paint_qr
 use crate::ui::icons::{IconKind, paint_icon};
 use crate::ui::logo::{
     format_rpm, interactive_ram_preview, neon_color_picker_row, neon_slider, neon_toggle,
-    paint_fan_duty_bar, paint_motherboard_preview, paint_studio_fan, status_pill,
+    paint_fan_duty_bar, paint_lite_fan_gauge, paint_motherboard_preview, paint_studio_fan, status_pill,
 };
 use crate::ui::theme::{
     BORDER_SUBTLE, CARD_BG, CARD_BG_ALT, NEON_AMBER, NEON_BLUE, NEON_CYAN, NEON_GREEN, NEON_PINK,
@@ -206,7 +206,11 @@ pub fn render_cooling_page(app: &mut TotalControlApp, ui: &mut Ui) {
                     ui.horizontal(|ui| {
                         let accent = if f.is_gpu { NEON_BLUE } else { NEON_CYAN };
                         let (r, _) = ui.allocate_exact_size(vec2(38.0, 38.0), egui::Sense::hover());
-                        paint_studio_fan(ui.painter(), r, &app.textures, angle);
+                        if app.config.low_gpu_mode {
+                            paint_lite_fan_gauge(ui.painter(), r, f.current_percent, f.rpm, accent);
+                        } else {
+                            paint_studio_fan(ui.painter(), r, &app.textures, angle);
+                        }
                         ui.allocate_ui(vec2(110.0, 20.0), |ui| {
                             ui.label(RichText::new(&ch.label).strong());
                         });
@@ -1549,8 +1553,29 @@ pub fn render_settings_page(app: &mut TotalControlApp, ui: &mut Ui) {
                     app.notify("Close button [X] will now completely exit Total Control.");
                 }
             }
-            ui.label(RichText::new("Hide to System Tray when clicking Close [X] (use tray right-click → Quit to exit)").strong());
+            ui.label(RichText::new("Hide to System Tray when clicking Close [X] (use tray right-click -> Quit to exit)").strong());
         });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if neon_toggle(ui, &mut app.config.low_gpu_mode).changed() {
+                app.mark_dirty();
+                if app.config.low_gpu_mode {
+                    app.notify("Low-GPU / Lite Mode ENABLED — fans now use a static 1 Hz radial gauge (~0% GPU).");
+                } else {
+                    app.notify("Low-GPU / Lite Mode DISABLED — full rotating fans & smooth tab transitions active.");
+                }
+            }
+            ui.label(
+                RichText::new("Low-GPU / Lite Mode (static radial fan gauge, 1 Hz UI — ideal for older laptops)")
+                    .strong(),
+            );
+        });
+        ui.label(
+            RichText::new("Auto-Sleep is always active: animations pause automatically to ~0% GPU whenever minimized, hidden to tray, or unfocused.")
+                .size(11.5)
+                .color(TEXT_MUTED),
+        );
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {

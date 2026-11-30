@@ -78,6 +78,10 @@ pub struct TotalControlApp {
     pub snapshot: HardwareSnapshot,
     pub textures: logo::UiTextures,
     pub page: NavPage,
+    last_rendered_page: NavPage,
+    page_transition_start: Option<Instant>,
+    sidebar_pill_y: Option<f32>,
+    sidebar_pill_rect: Option<egui::Rect>,
     pub lighting_expanded: bool,
     pub selected_mb_header: crate::core::rgb::msi_hid::MsiHeaderTarget,
     /// `None` = normal / unselected resting state; `Some(i)` = stick `i` highlighted & focused!
@@ -177,6 +181,10 @@ impl TotalControlApp {
             snapshot,
             textures,
             page: NavPage::Dashboard,
+            last_rendered_page: NavPage::Dashboard,
+            page_transition_start: None,
+            sidebar_pill_y: None,
+            sidebar_pill_rect: None,
             lighting_expanded: true,
             selected_mb_header: crate::core::rgb::msi_hid::MsiHeaderTarget::AllHeaders,
             selected_ram_stick: None,
@@ -303,13 +311,23 @@ impl TotalControlApp {
         }
     }
 
-    fn advance_animations(&mut self, animate_fans: bool) -> bool {
+    fn advance_animations(&mut self, animate_fans: bool) -> (bool, bool) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.0, 0.05);
         self.last_frame = now;
 
-        // Smooth dt-integrated rotation only when a fan-bearing page is actively focused
-        if animate_fans {
+        // Detect any page change (sidebar, topbar, or dashboard button) and launch smooth 180ms transition
+        if self.page != self.last_rendered_page {
+            self.last_rendered_page = self.page;
+            if self.config.low_gpu_mode {
+                self.page_transition_start = None;
+            } else {
+                self.page_transition_start = Some(now);
+            }
+        }
+
+        // Smooth dt-integrated rotation only when a fan-bearing page is actively focused & not in Low-GPU mode
+        if animate_fans && !self.config.low_gpu_mode {
             for f in &self.snapshot.fans {
                 let omega = logo::fan_angular_velocity_rad_s(f.rpm);
                 let entry = self.fan_angles.entry(f.id.clone()).or_insert(0.0);
@@ -319,7 +337,7 @@ impl TotalControlApp {
 
         // Smooth spring-like highlight lift/return animation for each RAM stick
         let sync_all = self.config.active_profile().ram_sync_all;
-        let speed = (dt * 12.0).clamp(0.0, 1.0);
+        let speed = if self.config.low_gpu_mode { 1.0 } else { (dt * 12.0).clamp(0.0, 1.0) };
         let mut ram_animating = false;
         for (i, lift) in self.ram_stick_lifts.iter_mut().enumerate() {
             let target = if !sync_all && self.selected_ram_stick == Some(i) {
@@ -338,7 +356,48 @@ impl TotalControlApp {
                 *lift = target;
             }
         }
-        ram_animating
+
+        // Smooth sidebar active-pill vertical glide + 180ms tab content fade-in
+        let mut tab_animating = false;
+        if let Some(target_rect) = self.sidebar_pill_rect {
+            if self.config.low_gpu_mode {
+                self.sidebar_pill_y = Some(target_rect.top());
+            } else {
+                let y = self.sidebar_pill_y.get_or_insert(target_rect.top());
+                let diff = target_rect.top() - *y;
+                if diff.abs() >= 0.4 {
+                    *y += diff * (dt * 22.0).clamp(0.0, 1.0);
+                    if (target_rect.top() - *y).abs() < 0.4 {
+                        *y = target_rect.top();
+                    } else {
+                        tab_animating = true;
+                    }
+                } else {
+                    *y = target_rect.top();
+                }
+            }
+        }
+        if let Some(start) = self.page_transition_start {
+            if self.config.low_gpu_mode || start.elapsed() >= Duration::from_millis(185) {
+                self.page_transition_start = None;
+            } else {
+                tab_animating = true;
+            }
+        }
+
+        (ram_animating, tab_animating)
+    }
+
+    /// Returns cubic ease-out progress `0.0..=1.0` for the current tab switch (`1.0` when settled).
+    fn page_transition_ease(&self) -> f32 {
+        if self.config.low_gpu_mode {
+            return 1.0;
+        }
+        let Some(start) = self.page_transition_start else {
+            return 1.0;
+        };
+        let t = (start.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
+        1.0 - (1.0 - t).powi(3)
     }
 
     pub fn detected_ram_count(&self) -> usize {
@@ -613,8 +672,9 @@ impl eframe::App for TotalControlApp {
         });
         let animate_fans = !minimized
             && focused
+            && !self.config.low_gpu_mode
             && matches!(self.page, NavPage::Dashboard | NavPage::Cooling);
-        let ram_animating = self.advance_animations(animate_fans);
+        let (ram_animating, tab_animating) = self.advance_animations(animate_fans);
 
         let any_fan_spinning = self.snapshot.fans.iter().any(|f| f.rpm > 0);
         let repaint_after = choose_repaint_interval(
@@ -623,6 +683,8 @@ impl eframe::App for TotalControlApp {
             self.page,
             any_fan_spinning,
             ram_animating,
+            tab_animating,
+            self.config.low_gpu_mode,
             self.pending_ram_rgb_apply || self.pending_mb_rgb_apply,
             self.checking_drivers || self.checking_app_update || self.installing_driver.is_some(),
         );
@@ -714,12 +776,21 @@ impl eframe::App for TotalControlApp {
                     .inner_margin(Margin::symmetric(10, 14)),
             )
             .show(ctx, |ui| {
-                let time = ui.input(|i| i.time);
+                let time = if self.config.low_gpu_mode { 0.0 } else { ui.input(|i| i.time) };
                 logo::paint_sidebar_aurora(ui.painter(), ui.max_rect(), time);
+                // Paint the smoothly gliding frosted-violet active pill behind sidebar items
+                if let (Some(target_rect), Some(y)) = (self.sidebar_pill_rect, self.sidebar_pill_y) {
+                    let glide_rect = egui::Rect::from_min_size(
+                        egui::pos2(target_rect.left(), y),
+                        target_rect.size(),
+                    );
+                    paint_active_sidebar_pill(ui.painter(), glide_rect);
+                }
                 self.render_sidebar(ui);
             });
 
-        // Main content area
+        // Main content area with silky 180ms tab cross-fade + subtle upward settle
+        let ease = self.page_transition_ease();
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -741,17 +812,38 @@ impl eframe::App for TotalControlApp {
                     }
                 }
 
-                egui::ScrollArea::vertical().show(ui, |ui| match self.page {
-                    NavPage::Dashboard => dashboard::render_dashboard(self, ui),
-                    NavPage::Cooling => views::render_cooling_page(self, ui),
-                    NavPage::LightingMotherboard => views::render_lighting_page(self, ui, true),
-                    NavPage::LightingRam => views::render_lighting_page(self, ui, false),
-                    NavPage::Performance => views::render_performance_page(self, ui),
-                    NavPage::PhoneMonitor => views::render_phone_page(self, ui),
-                    NavPage::DriversAndBios => views::render_drivers_page(self, ui),
-                    NavPage::Profiles => views::render_profiles_page(self, ui),
-                    NavPage::Settings => views::render_settings_page(self, ui),
+                let slide_offset = (1.0 - ease) * 9.0;
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if slide_offset > 0.2 {
+                        ui.add_space(slide_offset);
+                    }
+                    match self.page {
+                        NavPage::Dashboard => dashboard::render_dashboard(self, ui),
+                        NavPage::Cooling => views::render_cooling_page(self, ui),
+                        NavPage::LightingMotherboard => views::render_lighting_page(self, ui, true),
+                        NavPage::LightingRam => views::render_lighting_page(self, ui, false),
+                        NavPage::Performance => views::render_performance_page(self, ui),
+                        NavPage::PhoneMonitor => views::render_phone_page(self, ui),
+                        NavPage::DriversAndBios => views::render_drivers_page(self, ui),
+                        NavPage::Profiles => views::render_profiles_page(self, ui),
+                        NavPage::Settings => views::render_settings_page(self, ui),
+                    }
                 });
+
+                // Subtle dissolving dark veil for buttery smooth tab cross-fade (0% GPU once settled)
+                if ease < 0.995 {
+                    let alpha = ((1.0 - ease) * 200.0).clamp(0.0, 200.0) as u8;
+                    ui.painter().rect_filled(
+                        ui.max_rect(),
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(
+                            theme::BG_DEEP.r(),
+                            theme::BG_DEEP.g(),
+                            theme::BG_DEEP.b(),
+                            alpha,
+                        ),
+                    );
+                }
             });
     }
 
@@ -821,38 +913,50 @@ fn top_icon_button(ui: &mut egui::Ui, icon: IconKind, label: Option<&str>, color
     resp.clicked()
 }
 
+fn paint_active_sidebar_pill(painter: &egui::Painter, rect: egui::Rect) {
+    painter.rect_filled(
+        rect.expand(1.5),
+        CornerRadius::same(11),
+        Color32::from_rgba_unmultiplied(168, 85, 247, 26),
+    );
+    painter.rect_filled(rect, CornerRadius::same(10), Color32::from_rgb(56, 28, 108));
+    let top_sheen = egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.center().y));
+    painter.rect_filled(
+        top_sheen,
+        CornerRadius::same(10),
+        Color32::from_rgba_unmultiplied(192, 132, 252, 22),
+    );
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.1_f32, Color32::from_rgb(176, 108, 255)),
+        egui::StrokeKind::Inside,
+    );
+}
+
 impl TotalControlApp {
     fn nav_item(&mut self, ui: &mut egui::Ui, icon: IconKind, label: &str, page: NavPage, indent: f32) {
         let active = self.page == page;
         let desired = vec2(ui.available_width(), 36.0);
         let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
         if resp.clicked() {
-            self.page = page;
+            if self.page != page {
+                self.page = page;
+                if !self.config.low_gpu_mode {
+                    self.page_transition_start = Some(Instant::now());
+                    self.last_rendered_page = page;
+                    ui.ctx().request_repaint();
+                }
+            }
+            self.sidebar_pill_rect = Some(rect);
         }
         let painter = ui.painter();
         if active {
-            // Luminous frosted-violet active pill with soft halo matching the studio 3D sidebar icons
-            painter.rect_filled(
-                rect.expand(1.5),
-                CornerRadius::same(11),
-                Color32::from_rgba_unmultiplied(168, 85, 247, 26),
-            );
-            painter.rect_filled(rect, CornerRadius::same(10), Color32::from_rgb(56, 28, 108));
-            let top_sheen = egui::Rect::from_min_max(
-                rect.min,
-                egui::pos2(rect.max.x, rect.center().y),
-            );
-            painter.rect_filled(
-                top_sheen,
-                CornerRadius::same(10),
-                Color32::from_rgba_unmultiplied(192, 132, 252, 22),
-            );
-            painter.rect_stroke(
-                rect,
-                CornerRadius::same(10),
-                Stroke::new(1.1_f32, Color32::from_rgb(176, 108, 255)),
-                egui::StrokeKind::Inside,
-            );
+            if self.sidebar_pill_rect.is_none() {
+                self.sidebar_pill_y = Some(rect.top());
+                paint_active_sidebar_pill(painter, rect);
+            }
+            self.sidebar_pill_rect = Some(rect);
         } else if resp.hovered() {
             painter.rect_filled(
                 rect,
@@ -977,6 +1081,8 @@ impl TotalControlApp {
         if self.lighting_expanded {
             self.nav_item(ui, IconKind::Motherboard, "Motherboard", NavPage::LightingMotherboard, 14.0);
             self.nav_item(ui, IconKind::Ram, "RAM (DDR5)", NavPage::LightingRam, 14.0);
+        } else if lighting_active {
+            self.sidebar_pill_rect = Some(hdr_rect);
         }
         ui.add_space(4.0);
         self.nav_item(ui, IconKind::Chart, "Performance", NavPage::Performance, 0.0);
@@ -1009,14 +1115,17 @@ impl TotalControlApp {
     }
 }
 
-/// Adaptive UI repaint cadence so idle/minimized/background states cost near-zero GPU & CPU
-/// while hardware polling, fan curves, and Phone Monitor keep ticking cleanly at 1 Hz.
+/// Adaptive UI repaint cadence so idle/minimized/background states (and Low-GPU Lite Mode)
+/// cost near-zero GPU & CPU while hardware polling, fan curves, and Phone Monitor keep ticking cleanly at 1 Hz.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn choose_repaint_interval(
     minimized: bool,
     focused: bool,
     page: NavPage,
     any_fan_spinning: bool,
     ram_animating: bool,
+    tab_animating: bool,
+    low_gpu_mode: bool,
     pending_rgb: bool,
     checking_background: bool,
 ) -> Duration {
@@ -1026,7 +1135,15 @@ pub(crate) fn choose_repaint_interval(
     if minimized || !focused {
         return Duration::from_secs(1);
     }
-    if ram_animating {
+    if low_gpu_mode {
+        // Laptop / Low-GPU Lite Mode: strictly 1 Hz even while focused (except fast background task poll)
+        return if checking_background {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(1)
+        };
+    }
+    if tab_animating || ram_animating {
         return Duration::from_millis(16);
     }
     if matches!(page, NavPage::Dashboard | NavPage::Cooling) && any_fan_spinning {
@@ -1045,15 +1162,24 @@ mod tests {
     #[test]
     fn adaptive_repaint_drops_to_1hz_when_idle_or_minimized() {
         assert_eq!(
-            choose_repaint_interval(true, false, NavPage::Dashboard, true, false, false, false),
+            choose_repaint_interval(true, false, NavPage::Dashboard, true, false, false, false, false, false),
             Duration::from_secs(1)
         );
         assert_eq!(
-            choose_repaint_interval(false, false, NavPage::Dashboard, true, false, false, false),
+            choose_repaint_interval(false, false, NavPage::Dashboard, true, false, false, false, false, false),
             Duration::from_secs(1)
         );
         assert_eq!(
-            choose_repaint_interval(false, true, NavPage::Settings, true, false, false, false),
+            choose_repaint_interval(false, true, NavPage::Settings, true, false, false, false, false, false),
+            Duration::from_secs(1)
+        );
+        // Low-GPU / Lite Mode stays locked at 1 Hz even when focused on Dashboard or Cooling!
+        assert_eq!(
+            choose_repaint_interval(false, true, NavPage::Dashboard, true, true, true, true, false, false),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            choose_repaint_interval(false, true, NavPage::Cooling, true, false, false, true, false, false),
             Duration::from_secs(1)
         );
     }
@@ -1061,19 +1187,23 @@ mod tests {
     #[test]
     fn adaptive_repaint_stays_smooth_when_focused_on_animated_views() {
         assert_eq!(
-            choose_repaint_interval(false, true, NavPage::Dashboard, true, false, false, false),
+            choose_repaint_interval(false, true, NavPage::Dashboard, true, false, false, false, false, false),
             Duration::from_millis(33)
         );
         assert_eq!(
-            choose_repaint_interval(false, true, NavPage::Cooling, true, false, false, false),
+            choose_repaint_interval(false, true, NavPage::Cooling, true, false, false, false, false, false),
             Duration::from_millis(33)
         );
         assert_eq!(
-            choose_repaint_interval(false, true, NavPage::LightingRam, false, true, false, false),
+            choose_repaint_interval(false, true, NavPage::LightingRam, false, true, false, false, false, false),
             Duration::from_millis(16)
         );
         assert_eq!(
-            choose_repaint_interval(false, false, NavPage::LightingRam, false, false, true, false),
+            choose_repaint_interval(false, true, NavPage::Settings, false, false, true, false, false, false),
+            Duration::from_millis(16)
+        );
+        assert_eq!(
+            choose_repaint_interval(false, false, NavPage::LightingRam, false, false, false, false, true, false),
             Duration::from_millis(140)
         );
     }
