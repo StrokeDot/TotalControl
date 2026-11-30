@@ -764,30 +764,6 @@ impl eframe::App for TotalControlApp {
                             .strong()
                             .color(theme::TEXT_PRIMARY),
                     );
-                    ui.add_space(16.0);
-
-                    let top_links = [
-                        ("PC Control", NavPage::Dashboard),
-                        ("Lighting", NavPage::LightingMotherboard),
-                        ("Cooling", NavPage::Cooling),
-                        ("Monitoring", NavPage::Performance),
-                        ("Mobile", NavPage::PhoneMonitor),
-                        ("Drivers & BIOS", NavPage::DriversAndBios),
-                    ];
-                    for (idx, (label, target)) in top_links.iter().enumerate() {
-                        let active = self.page == *target;
-                        let col = if active { theme::NEON_CYAN } else { theme::TEXT_SECONDARY };
-                        if ui
-                            .add(egui::Button::new(RichText::new(*label).size(12.5).color(col)).frame(false))
-                            .clicked()
-                        {
-                            self.page = *target;
-                        }
-                        if idx + 1 < top_links.len() {
-                            let (dr, _) = ui.allocate_exact_size(vec2(8.0, 12.0), egui::Sense::hover());
-                            ui.painter().circle_filled(dr.center(), 1.5, theme::TEXT_MUTED);
-                        }
-                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.config.enable_fan_control {
