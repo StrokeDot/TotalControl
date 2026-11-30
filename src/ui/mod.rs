@@ -87,6 +87,7 @@ pub struct TotalControlApp {
     /// Smooth 60 FPS dt-integrated rotation angles (radians) per detected fan ID.
     pub fan_angles: HashMap<String, f32>,
     pub chart_window: ChartWindow,
+    pub focused_metric: Option<charts::MetricSeries>,
     pub driver_report: DriverAuditReport,
     pub driver_check_rx: Option<Receiver<DriverAuditReport>>,
     pub checking_drivers: bool,
@@ -182,6 +183,7 @@ impl TotalControlApp {
             ram_stick_lifts: [0.0; 4],
             fan_angles: HashMap::new(),
             chart_window: ChartWindow::OneMin,
+            focused_metric: None,
             driver_report,
             driver_check_rx: None,
             checking_drivers: false,
@@ -822,41 +824,71 @@ fn top_icon_button(ui: &mut egui::Ui, icon: IconKind, label: Option<&str>, color
 impl TotalControlApp {
     fn nav_item(&mut self, ui: &mut egui::Ui, icon: IconKind, label: &str, page: NavPage, indent: f32) {
         let active = self.page == page;
-        let desired = vec2(ui.available_width(), 34.0);
+        let desired = vec2(ui.available_width(), 36.0);
         let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
         if resp.clicked() {
             self.page = page;
         }
         let painter = ui.painter();
         if active {
-            painter.rect_filled(rect, CornerRadius::same(10), theme::NAV_ACTIVE_BG);
+            // Luminous frosted-violet active pill with soft halo matching the studio 3D sidebar icons
+            painter.rect_filled(
+                rect.expand(1.5),
+                CornerRadius::same(11),
+                Color32::from_rgba_unmultiplied(168, 85, 247, 26),
+            );
+            painter.rect_filled(rect, CornerRadius::same(10), Color32::from_rgb(56, 28, 108));
+            let top_sheen = egui::Rect::from_min_max(
+                rect.min,
+                egui::pos2(rect.max.x, rect.center().y),
+            );
+            painter.rect_filled(
+                top_sheen,
+                CornerRadius::same(10),
+                Color32::from_rgba_unmultiplied(192, 132, 252, 22),
+            );
             painter.rect_stroke(
                 rect,
                 CornerRadius::same(10),
-                Stroke::new(1.0_f32, theme::NEON_PURPLE),
+                Stroke::new(1.1_f32, Color32::from_rgb(176, 108, 255)),
                 egui::StrokeKind::Inside,
             );
         } else if resp.hovered() {
             painter.rect_filled(
                 rect,
                 CornerRadius::same(10),
-                Color32::from_rgba_unmultiplied(168, 85, 247, 14),
+                Color32::from_rgba_unmultiplied(168, 85, 247, 18),
             );
         }
 
-        let icon_col = if active {
-            Color32::from_rgb(167, 139, 250)
-        } else {
-            theme::TEXT_SECONDARY
-        };
+        let icon_size = if indent > 0.0 { 20.0 } else { 22.0 };
         let icon_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.left() + 19.0 + indent, rect.center().y),
-            vec2(19.0, 19.0),
+            egui::pos2(rect.left() + 20.0 + indent, rect.center().y),
+            vec2(icon_size, icon_size),
         );
-        paint_icon(painter, icon_rect, icon, icon_col);
+        if let Some(tex) = self.textures.sidebar_icon(icon) {
+            let tint = if active || resp.hovered() {
+                Color32::WHITE
+            } else {
+                Color32::from_rgba_unmultiplied(230, 232, 246, 228)
+            };
+            painter.image(
+                tex.id(),
+                icon_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                tint,
+            );
+        } else {
+            let icon_col = if active {
+                Color32::from_rgb(167, 139, 250)
+            } else {
+                theme::TEXT_SECONDARY
+            };
+            paint_icon(painter, icon_rect, icon, icon_col);
+        }
 
         painter.text(
-            egui::pos2(rect.left() + 36.0 + indent, rect.center().y),
+            egui::pos2(rect.left() + 39.0 + indent, rect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
             egui::FontId::proportional(13.0),
@@ -914,14 +946,22 @@ impl TotalControlApp {
             );
         }
         let hdr_col = if lighting_active { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY };
-        paint_icon(
-            painter,
-            egui::Rect::from_center_size(egui::pos2(hdr_rect.left() + 19.0, hdr_rect.center().y), vec2(19.0, 19.0)),
-            IconKind::Light,
-            if lighting_active { Color32::from_rgb(167, 139, 250) } else { theme::TEXT_SECONDARY },
+        let light_rect = egui::Rect::from_center_size(
+            egui::pos2(hdr_rect.left() + 20.0, hdr_rect.center().y),
+            vec2(22.0, 22.0),
+        );
+        painter.image(
+            self.textures.nav_lighting.id(),
+            light_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            if lighting_active || hdr_resp.hovered() {
+                Color32::WHITE
+            } else {
+                Color32::from_rgba_unmultiplied(230, 232, 246, 228)
+            },
         );
         painter.text(
-            egui::pos2(hdr_rect.left() + 36.0, hdr_rect.center().y),
+            egui::pos2(hdr_rect.left() + 39.0, hdr_rect.center().y),
             egui::Align2::LEFT_CENTER,
             "Lighting",
             egui::FontId::proportional(13.0),

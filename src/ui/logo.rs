@@ -22,6 +22,17 @@ const RAM_DIFFUSER_PNG_BYTES: &[u8] = include_bytes!("../../assets/ram_stick_dif
 const RAM_GLOW_PNG_BYTES: &[u8] = include_bytes!("../../assets/ram_stick_glow.png");
 const RAM_OUTLINE_PNG_BYTES: &[u8] = include_bytes!("../../assets/ram_stick_outline.png");
 
+const NAV_DASHBOARD_PNG: &[u8] = include_bytes!("../../assets/icons/nav_dashboard.png");
+const NAV_COOLING_PNG: &[u8] = include_bytes!("../../assets/icons/nav_cooling.png");
+const NAV_LIGHTING_PNG: &[u8] = include_bytes!("../../assets/icons/nav_lighting.png");
+const NAV_MOTHERBOARD_PNG: &[u8] = include_bytes!("../../assets/icons/nav_motherboard.png");
+const NAV_RAM_PNG: &[u8] = include_bytes!("../../assets/icons/nav_ram.png");
+const NAV_PERFORMANCE_PNG: &[u8] = include_bytes!("../../assets/icons/nav_performance.png");
+const NAV_PHONE_PNG: &[u8] = include_bytes!("../../assets/icons/nav_phone.png");
+const NAV_DRIVERS_PNG: &[u8] = include_bytes!("../../assets/icons/nav_drivers.png");
+const NAV_PROFILES_PNG: &[u8] = include_bytes!("../../assets/icons/nav_profiles.png");
+const NAV_SETTINGS_PNG: &[u8] = include_bytes!("../../assets/icons/nav_settings.png");
+
 /// GPU-uploaded supersampled textures loaded once at startup.
 pub struct UiTextures {
     pub logo: TextureHandle,
@@ -32,6 +43,16 @@ pub struct UiTextures {
     pub ram_diffuser: TextureHandle,
     pub ram_glow: TextureHandle,
     pub ram_outline: TextureHandle,
+    pub nav_dashboard: TextureHandle,
+    pub nav_cooling: TextureHandle,
+    pub nav_lighting: TextureHandle,
+    pub nav_motherboard: TextureHandle,
+    pub nav_ram: TextureHandle,
+    pub nav_performance: TextureHandle,
+    pub nav_phone: TextureHandle,
+    pub nav_drivers: TextureHandle,
+    pub nav_profiles: TextureHandle,
+    pub nav_settings: TextureHandle,
 }
 
 fn load_png_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> TextureHandle {
@@ -56,6 +77,32 @@ impl UiTextures {
             ram_diffuser: load_png_texture(ctx, "tc_ram_diffuser", RAM_DIFFUSER_PNG_BYTES),
             ram_glow: load_png_texture(ctx, "tc_ram_glow", RAM_GLOW_PNG_BYTES),
             ram_outline: load_png_texture(ctx, "tc_ram_outline", RAM_OUTLINE_PNG_BYTES),
+            nav_dashboard: load_png_texture(ctx, "tc_nav_dashboard", NAV_DASHBOARD_PNG),
+            nav_cooling: load_png_texture(ctx, "tc_nav_cooling", NAV_COOLING_PNG),
+            nav_lighting: load_png_texture(ctx, "tc_nav_lighting", NAV_LIGHTING_PNG),
+            nav_motherboard: load_png_texture(ctx, "tc_nav_motherboard", NAV_MOTHERBOARD_PNG),
+            nav_ram: load_png_texture(ctx, "tc_nav_ram", NAV_RAM_PNG),
+            nav_performance: load_png_texture(ctx, "tc_nav_performance", NAV_PERFORMANCE_PNG),
+            nav_phone: load_png_texture(ctx, "tc_nav_phone", NAV_PHONE_PNG),
+            nav_drivers: load_png_texture(ctx, "tc_nav_drivers", NAV_DRIVERS_PNG),
+            nav_profiles: load_png_texture(ctx, "tc_nav_profiles", NAV_PROFILES_PNG),
+            nav_settings: load_png_texture(ctx, "tc_nav_settings", NAV_SETTINGS_PNG),
+        }
+    }
+
+    pub fn sidebar_icon(&self, kind: IconKind) -> Option<&TextureHandle> {
+        match kind {
+            IconKind::Home => Some(&self.nav_dashboard),
+            IconKind::Fan => Some(&self.nav_cooling),
+            IconKind::Light => Some(&self.nav_lighting),
+            IconKind::Motherboard => Some(&self.nav_motherboard),
+            IconKind::Ram => Some(&self.nav_ram),
+            IconKind::Chart => Some(&self.nav_performance),
+            IconKind::Phone => Some(&self.nav_phone),
+            IconKind::Shield => Some(&self.nav_drivers),
+            IconKind::Profiles => Some(&self.nav_profiles),
+            IconKind::Settings => Some(&self.nav_settings),
+            _ => None,
         }
     }
 }
@@ -1103,6 +1150,21 @@ mod tests {
         assert!(image::load_from_memory(RAM_DIFFUSER_PNG_BYTES).is_ok());
         assert!(image::load_from_memory(RAM_GLOW_PNG_BYTES).is_ok());
         assert!(image::load_from_memory(RAM_OUTLINE_PNG_BYTES).is_ok());
+        for bytes in [
+            NAV_DASHBOARD_PNG,
+            NAV_COOLING_PNG,
+            NAV_LIGHTING_PNG,
+            NAV_MOTHERBOARD_PNG,
+            NAV_RAM_PNG,
+            NAV_PERFORMANCE_PNG,
+            NAV_PHONE_PNG,
+            NAV_DRIVERS_PNG,
+            NAV_PROFILES_PNG,
+            NAV_SETTINGS_PNG,
+        ] {
+            let im = image::load_from_memory(bytes).expect("decode sidebar studio icon");
+            assert_eq!((im.width(), im.height()), (64, 64));
+        }
 
         assert_eq!(fan_angular_velocity_rad_s(0), 0.0);
         assert!(

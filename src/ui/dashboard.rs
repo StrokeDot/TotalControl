@@ -15,7 +15,7 @@ use crate::ui::logo::{
     paint_studio_fan, phone_feature_row, status_pill,
 };
 use crate::ui::theme::{
-    self, BORDER_GLOW_CYAN, BORDER_GLOW_PURPLE, BORDER_SUBTLE, CARD_BG_ALT, NEON_AMBER, NEON_BLUE,
+    self, BORDER_GLOW_CYAN, BORDER_SUBTLE, CARD_BG_ALT, NEON_AMBER, NEON_BLUE,
     NEON_CYAN, NEON_GREEN, NEON_PINK, NEON_PURPLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
     card_frame, phone_frame,
 };
@@ -931,9 +931,35 @@ fn render_phone_card(app: &mut TotalControlApp, ui: &mut Ui) {
 }
 
 fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
+    use crate::ui::charts::{MetricSeries, SERIES_CPU, SERIES_GPU, SERIES_RAM, SERIES_VRAM};
+
     card_frame().show(ui, |ui| {
+        // Header: title + focus badge + sleek segmented time-window selector
         ui.horizontal(|ui| {
-            card_header_title(ui, IconKind::Chart, NEON_CYAN, "Live Performance", 14.5);
+            card_header_title(ui, IconKind::Chart, SERIES_CPU, "Live Performance", 14.5);
+            ui.add_space(10.0);
+            if let Some(focus) = app.focused_metric {
+                let clear_btn = egui::Button::new(
+                    RichText::new(format!("Focused: {}  ×", focus.label()))
+                        .size(10.5)
+                        .color(focus.color()),
+                )
+                .fill(Color32::from_rgba_unmultiplied(focus.color().r(), focus.color().g(), focus.color().b(), 22))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(focus.color().r(), focus.color().g(), focus.color().b(), 110)))
+                .corner_radius(CornerRadius::same(7));
+                if ui.add(clear_btn).clicked() {
+                    app.focused_metric = None;
+                }
+            } else {
+                // Compact legend dots so all 4 traces are instantly identifiable at a glance
+                for m in MetricSeries::ALL {
+                    let (dr, _) = ui.allocate_exact_size(vec2(8.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dr.center(), 3.0, m.color());
+                    ui.label(RichText::new(m.label()).size(10.5).color(TEXT_MUTED));
+                    ui.add_space(4.0);
+                }
+            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 for w in ChartWindow::ALL.into_iter().rev() {
                     let active = app.chart_window == w;
@@ -944,7 +970,7 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
                     )
                     .fill(if active { theme::NAV_ACTIVE_BG } else { CARD_BG_ALT })
                     .stroke(Stroke::new(1.0_f32, if active { NEON_PURPLE } else { BORDER_SUBTLE }))
-                    .corner_radius(CornerRadius::same(8));
+                    .corner_radius(CornerRadius::same(7));
                     if ui.add(btn).clicked() {
                         app.chart_window = w;
                     }
@@ -952,68 +978,198 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
             });
         });
 
-        ui.add_space(4.0);
+        ui.add_space(8.0);
         let avail = (ui.available_width() - 2.0).max(520.0);
-        let gap = 10.0_f32;
-        let tiles_w = (avail * 0.34).clamp(280.0, 352.0).floor();
-        let chart_w = (avail - tiles_w - gap).max(220.0).floor();
+        let gap = 12.0_f32;
+        let deck_h = 164.0_f32;
+        let tiles_w = (avail * 0.34).clamp(286.0, 356.0).floor();
+        let chart_w = (avail - tiles_w - gap).max(240.0).floor();
 
         let s = &app.snapshot;
         let pts = app.hw.history.window(app.chart_window.seconds(), 90);
+        let window_secs = app.chart_window.seconds();
+
+        let cpu_pct = s.cpu_usage_pct;
+        let gpu_pct = s.gpu_usage_pct.unwrap_or(0.0);
+        let ram_pct = s.ram_usage_pct;
+        let vram_pct = s.vram_usage_pct();
+
+        let cpu_sub = s.cpu_temp_c.map(|t| format!("{t:.0}°C")).unwrap_or_else(|| "Active".into());
+        let gpu_sub = match (s.gpu_temp_c, s.gpu_power_w) {
+            (Some(t), Some(w)) => format!("{t:.0}°C · {w:.0} W"),
+            (Some(t), None) => format!("{t:.0}°C"),
+            _ => "Active".into(),
+        };
+        let ram_sub = format!("{:.1} / {:.0} GB", s.ram_used_gb, s.ram_total_gb);
+        let vram_sub = match (s.vram_used_mb, s.vram_total_mb) {
+            (Some(u), Some(t)) if t > 0.0 => format!("{:.1} / {:.0} GB", u / 1024.0, t / 1024.0),
+            _ => "Dedicated".into(),
+        };
+
+        let mut clicked_series: Option<MetricSeries> = None;
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            ui.allocate_ui(vec2(chart_w, 78.0), |ui| {
-                paint_performance_chart(ui, &pts, 76.0);
+
+            // Left: tall, crisp smooth-spline telemetry canvas with hover crosshair & time grid
+            ui.allocate_ui(vec2(chart_w, deck_h), |ui| {
+                paint_performance_chart(ui, &pts, deck_h, window_secs, app.focused_metric);
             });
             ui.add_space(gap);
 
-            // 4 equal columns with exact width -> VRAM tile sits cleanly inside the card with ZERO clipping!
+            // Right: refined 2x2 interactive glass metric deck (click any card to solo/focus its curve!)
             ui.allocate_ui_with_layout(
-                vec2(tiles_w, 78.0),
+                vec2(tiles_w, deck_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let metrics = [
-                        ("CPU", format!("{:.0}%", s.cpu_usage_pct), NEON_CYAN),
-                        ("GPU", format!("{:.0}%", s.gpu_usage_pct.unwrap_or(0.0)), NEON_BLUE),
-                        ("RAM", format!("{:.0}%", s.ram_usage_pct), NEON_PURPLE),
-                        ("VRAM", format!("{:.0}%", s.vram_usage_pct()), NEON_PINK),
+                    let row_gap = 8.0_f32;
+                    let col_gap = 8.0_f32;
+                    let tile_h = (deck_h - row_gap) * 0.5;
+                    let tile_w = (tiles_w - col_gap) * 0.5;
+
+                    let cards: [[(MetricSeries, f32, String, Color32); 2]; 2] = [
+                        [
+                            (MetricSeries::Cpu, cpu_pct, cpu_sub, SERIES_CPU),
+                            (MetricSeries::Gpu, gpu_pct, gpu_sub, SERIES_GPU),
+                        ],
+                        [
+                            (MetricSeries::Ram, ram_pct, ram_sub, SERIES_RAM),
+                            (MetricSeries::Vram, vram_pct, vram_sub, SERIES_VRAM),
+                        ],
                     ];
-                    ui.columns(4, |cols| {
-                        for (idx, (title, value, border)) in metrics.into_iter().enumerate() {
-                            egui::Frame::NONE
-                                .fill(Color32::from_rgb(13, 18, 36))
-                                .stroke(Stroke::new(1.4_f32, border))
-                                .corner_radius(CornerRadius::same(11))
-                                .inner_margin(Margin::symmetric(4, 11))
-                                .show(&mut cols[idx], |ui| {
-                                    ui.set_min_height(50.0);
-                                    ui.vertical_centered(|ui| {
-                                        ui.label(RichText::new(title).size(10.5).color(border).strong());
-                                        ui.add_space(3.0);
-                                        ui.label(RichText::new(value).size(17.5).strong().color(TEXT_PRIMARY));
-                                    });
-                                });
+
+                    for (r_idx, row) in cards.iter().enumerate() {
+                        if r_idx > 0 {
+                            ui.add_space(row_gap);
                         }
-                    });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = col_gap;
+                            for (series, pct, sub, accent) in row {
+                                let is_focused = app.focused_metric == Some(*series);
+                                let is_dimmed = app.focused_metric.is_some() && !is_focused;
+                                let (rect, resp) = ui.allocate_exact_size(vec2(tile_w, tile_h), egui::Sense::click());
+                                if resp.clicked() {
+                                    clicked_series = Some(*series);
+                                }
+
+                                let p = ui.painter();
+                                let bg = if is_focused {
+                                    Color32::from_rgb(20, 24, 48)
+                                } else if resp.hovered() {
+                                    Color32::from_rgb(16, 21, 41)
+                                } else {
+                                    Color32::from_rgb(12, 16, 32)
+                                };
+                                let border_col = if is_focused {
+                                    *accent
+                                } else if resp.hovered() {
+                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 130)
+                                } else {
+                                    Color32::from_rgb(32, 40, 68)
+                                };
+                                p.rect_filled(rect, CornerRadius::same(10), bg);
+                                p.rect_stroke(
+                                    rect,
+                                    CornerRadius::same(10),
+                                    Stroke::new(if is_focused { 1.35 } else { 1.0 }, border_col),
+                                    egui::StrokeKind::Inside,
+                                );
+
+                                // Subtle top precision accent rail
+                                let bar_alpha = if is_dimmed { 65 } else { 220 };
+                                p.line_segment(
+                                    [pos2(rect.left() + 10.0, rect.top() + 1.4), pos2(rect.right() - 10.0, rect.top() + 1.4)],
+                                    Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), bar_alpha)),
+                                );
+
+                                // Label (top-left) + live sub-stat (top-right)
+                                p.text(
+                                    pos2(rect.left() + 10.0, rect.top() + 15.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    series.label(),
+                                    egui::FontId::proportional(11.0),
+                                    if is_dimmed { TEXT_MUTED } else { *accent },
+                                );
+                                p.text(
+                                    pos2(rect.right() - 10.0, rect.top() + 15.0),
+                                    egui::Align2::RIGHT_CENTER,
+                                    sub,
+                                    egui::FontId::proportional(9.8),
+                                    TEXT_MUTED,
+                                );
+
+                                // Crisp primary percentage readout
+                                p.text(
+                                    pos2(rect.left() + 10.0, rect.center().y + 5.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    format!("{pct:.0}%"),
+                                    egui::FontId::proportional(20.0),
+                                    if is_dimmed { TEXT_SECONDARY } else { TEXT_PRIMARY },
+                                );
+
+                                // Sleek bottom mini usage rail
+                                let track = egui::Rect::from_min_max(
+                                    pos2(rect.left() + 10.0, rect.bottom() - 11.0),
+                                    pos2(rect.right() - 10.0, rect.bottom() - 7.5),
+                                );
+                                p.rect_filled(track, CornerRadius::same(2), Color32::from_rgb(24, 30, 52));
+                                let frac = (pct / 100.0).clamp(0.0, 1.0);
+                                if frac > 0.01 {
+                                    let fill = egui::Rect::from_min_max(
+                                        track.min,
+                                        pos2(track.left() + (track.width() * frac).max(3.0), track.max.y),
+                                    );
+                                    p.rect_filled(
+                                        fill,
+                                        CornerRadius::same(2),
+                                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), bar_alpha),
+                                    );
+                                }
+                            }
+                        });
+                    }
                 },
             );
         });
 
-        ui.add_space(4.0);
+        if let Some(sel) = clicked_series {
+            app.focused_metric = if app.focused_metric == Some(sel) {
+                None
+            } else {
+                Some(sel)
+            };
+        }
+
+        // Clean integrated telemetry footer strip (subtle slate typography, zero neon pill clutter)
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            status_pill(
-                ui,
-                &format!("Down {:.2} MB/s · Up {:.2} MB/s", s.net_down_mbs, s.net_up_mbs),
-                NEON_CYAN,
+            ui.label(
+                RichText::new(format!(
+                    "Network  ↓ {:.2} MB/s   ↑ {:.2} MB/s",
+                    s.net_down_mbs, s.net_up_mbs
+                ))
+                .size(11.0)
+                .color(TEXT_SECONDARY),
             );
             if let Some(pw) = s.gpu_power_w {
-                status_pill(ui, &format!("GPU {pw:.0} W"), BORDER_GLOW_PURPLE);
+                ui.label(RichText::new("  ·  ").size(11.0).color(TEXT_MUTED));
+                ui.label(RichText::new(format!("GPU Power  {pw:.0} W")).size(11.0).color(TEXT_SECONDARY));
             }
             if let Some(vrm) = s.vrm_temp_c {
-                status_pill(ui, &format!("VRM {vrm:.0}°C"), NEON_BLUE);
+                ui.label(RichText::new("  ·  ").size(11.0).color(TEXT_MUTED));
+                ui.label(RichText::new(format!("VRM  {vrm:.0}°C")).size(11.0).color(TEXT_SECONDARY));
             }
+            if let Some(mb) = s.motherboard_temp_c {
+                ui.label(RichText::new("  ·  ").size(11.0).color(TEXT_MUTED));
+                ui.label(RichText::new(format!("Board  {mb:.0}°C")).size(11.0).color(TEXT_SECONDARY));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Click any tile to focus · Hover chart to inspect")
+                        .size(10.0)
+                        .color(TEXT_MUTED),
+                );
+            });
         });
     });
 }

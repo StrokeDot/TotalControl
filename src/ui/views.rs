@@ -558,7 +558,7 @@ pub fn render_performance_page(app: &mut TotalControlApp, ui: &mut Ui) {
         });
         ui.add_space(8.0);
         let pts = app.hw.history.window(app.chart_window.seconds(), 140);
-        paint_performance_chart(ui, &pts, 220.0);
+        paint_performance_chart(ui, &pts, 240.0, app.chart_window.seconds(), app.focused_metric);
     });
 
     ui.add_space(10.0);
