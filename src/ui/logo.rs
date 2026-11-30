@@ -33,6 +33,16 @@ const NAV_DRIVERS_PNG: &[u8] = include_bytes!("../../assets/icons/nav_drivers.pn
 const NAV_PROFILES_PNG: &[u8] = include_bytes!("../../assets/icons/nav_profiles.png");
 const NAV_SETTINGS_PNG: &[u8] = include_bytes!("../../assets/icons/nav_settings.png");
 
+const HW_TOWER_PNG: &[u8] = include_bytes!("../../assets/icons/hw_tower.png");
+const HW_LAPTOP_PNG: &[u8] = include_bytes!("../../assets/icons/hw_laptop.png");
+const HW_CPU_INTEL_PNG: &[u8] = include_bytes!("../../assets/icons/hw_cpu_intel.png");
+const HW_CPU_AMD_PNG: &[u8] = include_bytes!("../../assets/icons/hw_cpu_amd.png");
+const HW_GPU_NVIDIA_PNG: &[u8] = include_bytes!("../../assets/icons/hw_gpu_nvidia.png");
+const HW_GPU_GENERIC_PNG: &[u8] = include_bytes!("../../assets/icons/hw_gpu_generic.png");
+const HW_RAM_DDR5_PNG: &[u8] = include_bytes!("../../assets/icons/hw_ram_ddr5.png");
+const HW_MB_MSI_PNG: &[u8] = include_bytes!("../../assets/icons/hw_mb_msi.png");
+const HW_MB_GENERIC_PNG: &[u8] = include_bytes!("../../assets/icons/hw_mb_generic.png");
+
 /// GPU-uploaded supersampled textures loaded once at startup.
 pub struct UiTextures {
     pub logo: TextureHandle,
@@ -53,6 +63,15 @@ pub struct UiTextures {
     pub nav_drivers: TextureHandle,
     pub nav_profiles: TextureHandle,
     pub nav_settings: TextureHandle,
+    pub hw_tower: TextureHandle,
+    pub hw_laptop: TextureHandle,
+    pub hw_cpu_intel: TextureHandle,
+    pub hw_cpu_amd: TextureHandle,
+    pub hw_gpu_nvidia: TextureHandle,
+    pub hw_gpu_generic: TextureHandle,
+    pub hw_ram_ddr5: TextureHandle,
+    pub hw_mb_msi: TextureHandle,
+    pub hw_mb_generic: TextureHandle,
 }
 
 fn load_png_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> TextureHandle {
@@ -87,6 +106,15 @@ impl UiTextures {
             nav_drivers: load_png_texture(ctx, "tc_nav_drivers", NAV_DRIVERS_PNG),
             nav_profiles: load_png_texture(ctx, "tc_nav_profiles", NAV_PROFILES_PNG),
             nav_settings: load_png_texture(ctx, "tc_nav_settings", NAV_SETTINGS_PNG),
+            hw_tower: load_png_texture(ctx, "tc_hw_tower", HW_TOWER_PNG),
+            hw_laptop: load_png_texture(ctx, "tc_hw_laptop", HW_LAPTOP_PNG),
+            hw_cpu_intel: load_png_texture(ctx, "tc_hw_cpu_intel", HW_CPU_INTEL_PNG),
+            hw_cpu_amd: load_png_texture(ctx, "tc_hw_cpu_amd", HW_CPU_AMD_PNG),
+            hw_gpu_nvidia: load_png_texture(ctx, "tc_hw_gpu_nvidia", HW_GPU_NVIDIA_PNG),
+            hw_gpu_generic: load_png_texture(ctx, "tc_hw_gpu_generic", HW_GPU_GENERIC_PNG),
+            hw_ram_ddr5: load_png_texture(ctx, "tc_hw_ram_ddr5", HW_RAM_DDR5_PNG),
+            hw_mb_msi: load_png_texture(ctx, "tc_hw_mb_msi", HW_MB_MSI_PNG),
+            hw_mb_generic: load_png_texture(ctx, "tc_hw_mb_generic", HW_MB_GENERIC_PNG),
         }
     }
 
@@ -123,6 +151,66 @@ pub fn build_window_icon() -> egui::IconData {
         rgba: vec![0u8; 32 * 32 * 4],
         width: 32,
         height: 32,
+    }
+}
+
+/// Paints a crisp 4-pane Windows 11 badge emblem.
+pub fn paint_windows_badge(painter: &Painter, rect: Rect) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.44;
+    let g = (s * 0.14).max(1.0);
+    let col = Color32::from_rgb(56, 189, 248);
+    let panes = [
+        Rect::from_min_max(pos2(c.x - s, c.y - s), pos2(c.x - g * 0.5, c.y - g * 0.5)),
+        Rect::from_min_max(pos2(c.x + g * 0.5, c.y - s), pos2(c.x + s, c.y - g * 0.5)),
+        Rect::from_min_max(pos2(c.x - s, c.y + g * 0.5), pos2(c.x - g * 0.5, c.y + s)),
+        Rect::from_min_max(pos2(c.x + g * 0.5, c.y + g * 0.5), pos2(c.x + s, c.y + s)),
+    ];
+    for pane in panes {
+        painter.rect_filled(pane, CornerRadius::same(1), col);
+    }
+}
+
+/// Paints a smooth horizontal cyan-to-violet-to-magenta luminous border around the top hardware banner.
+pub fn paint_banner_gradient_border(painter: &Painter, rect: Rect) {
+    let r = 14.0_f32;
+    let pts_per_corner = 6usize;
+    let mut ring: Vec<Pos2> = Vec::with_capacity(pts_per_corner * 4 + 8);
+    let corners = [
+        (pos2(rect.left() + r, rect.top() + r), std::f32::consts::PI, std::f32::consts::PI * 1.5),
+        (pos2(rect.right() - r, rect.top() + r), std::f32::consts::PI * 1.5, std::f32::consts::TAU),
+        (pos2(rect.right() - r, rect.bottom() - r), 0.0, std::f32::consts::FRAC_PI_2),
+        (pos2(rect.left() + r, rect.bottom() - r), std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
+    ];
+    for (cc, a0, a1) in corners {
+        for i in 0..=pts_per_corner {
+            let a = a0 + (a1 - a0) * (i as f32 / pts_per_corner as f32);
+            ring.push(pos2(cc.x + a.cos() * r, cc.y + a.sin() * r));
+        }
+    }
+    ring.push(ring[0]);
+
+    let w = rect.width().max(1.0);
+    let grad_col = |x: f32| -> Color32 {
+        let t = ((x - rect.left()) / w).clamp(0.0, 1.0);
+        if t < 0.38 {
+            lerp_color(NEON_CYAN, NEON_BLUE, t / 0.38)
+        } else if t < 0.72 {
+            lerp_color(NEON_BLUE, NEON_PURPLE, (t - 0.38) / 0.34)
+        } else {
+            lerp_color(NEON_PURPLE, Color32::from_rgb(217, 70, 239), (t - 0.72) / 0.28)
+        }
+    };
+
+    // Subtle soft outer halo + crisp 1.45px luminous rim
+    for seg in ring.windows(2) {
+        let mid_x = (seg[0].x + seg[1].x) * 0.5;
+        let col = grad_col(mid_x);
+        painter.line_segment(
+            [seg[0], seg[1]],
+            Stroke::new(4.2_f32, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 26)),
+        );
+        painter.line_segment([seg[0], seg[1]], Stroke::new(1.45_f32, col));
     }
 }
 
@@ -1208,6 +1296,20 @@ mod tests {
         ] {
             let im = image::load_from_memory(bytes).expect("decode sidebar studio icon");
             assert_eq!((im.width(), im.height()), (64, 64));
+        }
+        for bytes in [
+            HW_TOWER_PNG,
+            HW_LAPTOP_PNG,
+            HW_CPU_INTEL_PNG,
+            HW_CPU_AMD_PNG,
+            HW_GPU_NVIDIA_PNG,
+            HW_GPU_GENERIC_PNG,
+            HW_RAM_DDR5_PNG,
+            HW_MB_MSI_PNG,
+            HW_MB_GENERIC_PNG,
+        ] {
+            let im = image::load_from_memory(bytes).expect("decode hardware 3D banner icon");
+            assert!(im.width() >= 96 && im.height() >= 96);
         }
 
         assert_eq!(fan_angular_velocity_rad_s(0), 0.0);

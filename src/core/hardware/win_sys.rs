@@ -246,11 +246,35 @@ pub fn read_system_identity() -> SystemIdentity {
         if let Some(v) = detect_primary_gpu_name() {
             id.gpu_name = v;
         }
+        id.os_version = detect_windows_version_label();
         let (chassis, sticks) = detect_smbios_hardware();
         id.chassis = chassis;
         id.ram_sticks = sticks;
     }
     id
+}
+
+#[cfg(windows)]
+fn detect_windows_version_label() -> String {
+    let key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let build: u32 = read_reg_string(key, "CurrentBuildNumber")
+        .or_else(|| read_reg_string(key, "CurrentBuild"))
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let major_name = if build >= 22000 {
+        "Windows 11"
+    } else if build > 0 {
+        "Windows 10"
+    } else {
+        "Windows"
+    };
+    let display_ver = read_reg_string(key, "DisplayVersion")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| read_reg_string(key, "ReleaseId").filter(|s| !s.trim().is_empty()));
+    match display_ver {
+        Some(ver) => format!("{major_name} {}", ver.trim()),
+        None => major_name.to_string(),
+    }
 }
 
 /// Cleans SMBIOS device locator strings such as `"Controller0-DIMMA2"` -> `"DIMMA2"`.
@@ -731,6 +755,7 @@ mod tests {
 
         let acer = SystemIdentity {
             computer_name: "WIFE-LAPTOP".into(),
+            os_version: "Windows 11 24H2".into(),
             chassis: ChassisKind::Laptop,
             system_vendor: "Acer".into(),
             system_model: "Nitro AN515-58".into(),

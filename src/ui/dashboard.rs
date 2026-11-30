@@ -10,9 +10,10 @@ use crate::ui::charts::paint_performance_chart;
 use crate::ui::icons::{IconKind, paint_icon};
 use crate::ui::logo::{
     card_header_title, format_rpm, interactive_ram_preview, neon_color_picker_row, neon_slider,
-    neon_toggle, paint_fan_duty_bar, paint_gradient_bar, paint_header_ribbon, paint_lite_fan_gauge,
-    paint_logo_image, paint_mini_phone_graphic, paint_motherboard_preview, paint_phone_bezel_glow,
-    paint_status_dot, paint_studio_fan, phone_feature_row, status_pill,
+    neon_toggle, paint_banner_gradient_border, paint_fan_duty_bar, paint_gradient_bar,
+    paint_header_ribbon, paint_lite_fan_gauge, paint_logo_image, paint_mini_phone_graphic,
+    paint_motherboard_preview, paint_phone_bezel_glow, paint_status_dot, paint_studio_fan,
+    paint_windows_badge, phone_feature_row, status_pill,
 };
 use crate::ui::theme::{
     self, BORDER_GLOW_CYAN, BORDER_SUBTLE, CARD_BG_ALT, NEON_AMBER, NEON_BLUE,
@@ -180,104 +181,206 @@ fn render_hero_banner(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
     });
 }
 
+fn paint_tex_icon(ui: &mut Ui, tex: &egui::TextureHandle, size: egui::Vec2) {
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().image(
+        tex.id(),
+        rect,
+        egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
+fn paint_inline_metric_sep(ui: &mut Ui) {
+    let (r, _) = ui.allocate_exact_size(vec2(10.0, 18.0), egui::Sense::hover());
+    ui.painter().line_segment(
+        [pos2(r.center().x, r.top() + 2.0), pos2(r.center().x, r.bottom() - 2.0)],
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(108, 122, 168, 110)),
+    );
+}
+
 fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
     let s = &app.snapshot;
     let cpu_temp = s.cpu_temp_c.map(|t| format!("{t:.0}°C")).unwrap_or_else(|| "--°C".into());
     let gpu_temp = s.gpu_temp_c.map(|t| format!("{t:.0}°C")).unwrap_or_else(|| "--°C".into());
     let gpu_pct = s.gpu_usage_pct.unwrap_or(0.0);
-    let ram_kit = s.identity.ram_kit_summary();
+    let (ram_line1, ram_line2) = s.identity.ram_kit_banner_lines();
+    let cpu_model = s.identity.clean_cpu_name();
+    let gpu_model = s
+        .gpu_name
+        .as_deref()
+        .filter(|g| !g.trim().is_empty())
+        .unwrap_or(&s.identity.gpu_name)
+        .trim()
+        .to_string();
+    let board_model = s.identity.clean_board_display();
     let mut check_drivers = false;
 
-    let frame_resp = card_frame().show(ui, |ui| {
+    let banner_frame = egui::Frame::NONE
+        .fill(Color32::from_rgb(13, 17, 34))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(14, 12));
+
+    let frame_resp = banner_frame.show(ui, |ui| {
         ui.columns(5, |cols| {
-            // 1. System Chassis Card (auto-detects High Tower Desktop vs Laptop!)
+            // 1. System Chassis (3D Gaming High Tower or 3D Laptop + Name + Online + Windows version)
             cols[0].horizontal(|ui| {
-                if s.identity.chassis == crate::core::hardware::ChassisKind::Laptop {
-                    let (lap_rect, _) = ui.allocate_exact_size(vec2(56.0, 52.0), egui::Sense::hover());
-                    crate::ui::icons::paint_laptop(ui.painter(), lap_rect);
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let chassis_tex = if s.identity.chassis == crate::core::hardware::ChassisKind::Laptop {
+                    &app.textures.hw_laptop
                 } else {
-                    let (tower_rect, _) = ui.allocate_exact_size(vec2(46.0, 66.0), egui::Sense::hover());
-                    crate::ui::icons::paint_pc_tower(ui.painter(), tower_rect);
-                }
-                ui.add_space(6.0);
+                    &app.textures.hw_tower
+                };
+                paint_tex_icon(ui, chassis_tex, vec2(74.0, 74.0));
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(&s.identity.computer_name).size(15.0).strong().color(TEXT_PRIMARY));
-                    ui.horizontal(|ui| {
-                        paint_status_dot(ui, NEON_GREEN);
-                        ui.label(RichText::new("Online").size(11.5).color(NEON_GREEN).strong());
-                    });
+                    ui.add_space(4.0);
                     ui.label(
-                        RichText::new(s.identity.short_hardware_subtitle())
-                            .size(10.0)
-                            .color(TEXT_MUTED),
+                        RichText::new(&s.identity.computer_name)
+                            .size(16.5)
+                            .strong()
+                            .color(TEXT_PRIMARY),
                     );
-                });
-            });
-
-            // 2. CPU (bigger vendor-aware Intel/AMD CPU package!)
-            let cpu_vendor = s.identity.cpu_vendor();
-            let cpu_col = match cpu_vendor {
-                crate::core::hardware::CpuVendor::Amd => Color32::from_rgb(249, 115, 22),
-                _ => NEON_CYAN,
-            };
-            cols[1].vertical(|ui| {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::hover());
-                    crate::ui::icons::paint_cpu_badge(ui.painter(), r, cpu_vendor);
-                    ui.label(RichText::new("CPU").size(12.0).color(TEXT_SECONDARY).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{:.0}%", s.cpu_usage_pct)).size(12.0).color(cpu_col));
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        paint_status_dot(ui, NEON_GREEN);
+                        ui.label(RichText::new("Online").size(12.0).color(NEON_GREEN).strong());
                     });
-                });
-                ui.label(RichText::new(cpu_temp).size(21.0).strong().color(TEXT_PRIMARY));
-                paint_gradient_bar(ui, s.cpu_usage_pct / 100.0, 5.5, NEON_GREEN, cpu_col);
-            });
-
-            // 3. GPU (bigger vendor-aware NVIDIA RTX / Radeon / Arc graphics card!)
-            let gpu_vendor = s.identity.gpu_vendor_from(s.gpu_name.as_deref());
-            let gpu_col = match gpu_vendor {
-                crate::core::hardware::GpuVendor::Nvidia => Color32::from_rgb(118, 185, 0),
-                crate::core::hardware::GpuVendor::Amd => Color32::from_rgb(239, 68, 68),
-                _ => NEON_BLUE,
-            };
-            cols[2].vertical(|ui| {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(42.0, 28.0), egui::Sense::hover());
-                    crate::ui::icons::paint_gpu_card(ui.painter(), r, gpu_vendor);
-                    ui.label(RichText::new("GPU").size(12.0).color(TEXT_SECONDARY).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{gpu_pct:.0}%")).size(12.0).color(gpu_col));
-                    });
-                });
-                ui.label(RichText::new(gpu_temp).size(21.0).strong().color(TEXT_PRIMARY));
-                paint_gradient_bar(ui, gpu_pct / 100.0, 5.5, NEON_CYAN, gpu_col);
-            });
-
-            // 4. RAM (bigger Desktop DIMM vs Laptop SO-DIMM stick!)
-            let ram_ff = s.identity.ram_form_factor();
-            cols[3].vertical(|ui| {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(42.0, 28.0), egui::Sense::hover());
-                    crate::ui::icons::paint_ram_stick(ui.painter(), r, ram_ff);
-                    ui.label(RichText::new("RAM").size(12.0).color(TEXT_SECONDARY).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let (wr, _) = ui.allocate_exact_size(vec2(13.0, 13.0), egui::Sense::hover());
+                        paint_windows_badge(ui.painter(), wr);
                         ui.label(
-                            RichText::new(format!("{:.1} / {:.0} GB", s.ram_used_gb, s.ram_total_gb))
-                                .size(10.5)
-                                .color(TEXT_MUTED),
+                            RichText::new(&s.identity.os_version)
+                                .size(11.0)
+                                .color(TEXT_SECONDARY),
                         );
                     });
                 });
-                ui.label(
-                    RichText::new(format!("{:.0}%", s.ram_usage_pct))
-                        .size(21.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                paint_gradient_bar(ui, s.ram_usage_pct / 100.0, 5.5, NEON_PURPLE, NEON_PINK);
             });
 
-            // 5. MB & BIOS (extra left padding so the column hairline divider never touches icon/text)
+            // 2. CPU (3D Intel/AMD Chip + Model + Temp | Usage % + Cyan bar)
+            let cpu_vendor = s.identity.cpu_vendor();
+            let cpu_tex = match cpu_vendor {
+                crate::core::hardware::CpuVendor::Amd => &app.textures.hw_cpu_amd,
+                _ => &app.textures.hw_cpu_intel,
+            };
+            let cpu_accent = match cpu_vendor {
+                crate::core::hardware::CpuVendor::Amd => Color32::from_rgb(249, 115, 22),
+                _ => NEON_CYAN,
+            };
+            cols[1].horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        paint_tex_icon(ui, cpu_tex, vec2(42.0, 42.0));
+                        ui.vertical(|ui| {
+                            ui.add_space(2.0);
+                            ui.label(RichText::new("CPU").size(13.5).strong().color(TEXT_PRIMARY));
+                            ui.label(RichText::new(&cpu_model).size(10.0).color(TEXT_MUTED));
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.label(RichText::new(&cpu_temp).size(19.0).strong().color(TEXT_PRIMARY));
+                        paint_inline_metric_sep(ui);
+                        ui.label(
+                            RichText::new(format!("{:.0}%", s.cpu_usage_pct))
+                                .size(15.5)
+                                .strong()
+                                .color(cpu_accent),
+                        );
+                    });
+                    ui.add_space(3.0);
+                    paint_gradient_bar(ui, s.cpu_usage_pct / 100.0, 5.5, NEON_CYAN, cpu_accent);
+                });
+            });
+
+            // 3. GPU (3D NVIDIA/Universal Card + Model + Temp | Usage % + Cyan-to-Green bar)
+            let gpu_vendor = s.identity.gpu_vendor_from(s.gpu_name.as_deref());
+            let gpu_tex = match gpu_vendor {
+                crate::core::hardware::GpuVendor::Nvidia => &app.textures.hw_gpu_nvidia,
+                _ => &app.textures.hw_gpu_generic,
+            };
+            let gpu_accent = match gpu_vendor {
+                crate::core::hardware::GpuVendor::Nvidia => Color32::from_rgb(118, 214, 72),
+                crate::core::hardware::GpuVendor::Amd => Color32::from_rgb(239, 68, 68),
+                _ => NEON_BLUE,
+            };
+            let gpu_short = gpu_model
+                .replace("NVIDIA GeForce ", "GeForce ")
+                .replace("AMD Radeon ", "Radeon ");
+            cols[2].horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        paint_tex_icon(ui, gpu_tex, vec2(44.0, 42.0));
+                        ui.vertical(|ui| {
+                            ui.add_space(2.0);
+                            ui.label(RichText::new("GPU").size(13.5).strong().color(TEXT_PRIMARY));
+                            ui.label(RichText::new(&gpu_short).size(10.0).color(TEXT_MUTED));
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.label(RichText::new(&gpu_temp).size(19.0).strong().color(TEXT_PRIMARY));
+                        paint_inline_metric_sep(ui);
+                        ui.label(
+                            RichText::new(format!("{gpu_pct:.0}%"))
+                                .size(15.5)
+                                .strong()
+                                .color(gpu_accent),
+                        );
+                    });
+                    ui.add_space(3.0);
+                    paint_gradient_bar(ui, gpu_pct / 100.0, 5.5, NEON_CYAN, gpu_accent);
+                });
+            });
+
+            // 4. RAM (3D DDR5 Stick + Kit Spec + Usage % | Used/Total GB + Purple-to-Pink bar)
+            cols[3].horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        paint_tex_icon(ui, &app.textures.hw_ram_ddr5, vec2(44.0, 42.0));
+                        ui.vertical(|ui| {
+                            ui.add_space(1.0);
+                            ui.label(RichText::new("RAM").size(13.5).strong().color(TEXT_PRIMARY));
+                            ui.label(
+                                RichText::new(format!("{ram_line1} · {ram_line2}"))
+                                    .size(9.8)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.label(
+                            RichText::new(format!("{:.0}%", s.ram_usage_pct))
+                                .size(19.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        paint_inline_metric_sep(ui);
+                        ui.label(
+                            RichText::new(format!("{:.1} / {:.0} GB", s.ram_used_gb, s.ram_total_gb))
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
+                    ui.add_space(3.0);
+                    paint_gradient_bar(ui, s.ram_usage_pct / 100.0, 5.5, NEON_PURPLE, NEON_PINK);
+                });
+            });
+
+            // 5. Motherboard & BIOS (3D MSI/Universal Board + Model + BIOS version + status + Check pill)
             let updates_n = app.driver_report.updates_available_count();
             let bios_latest = app
                 .driver_report
@@ -287,64 +390,104 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
             let checked_online = app.driver_report.online_checked;
             let fw_blocked = app.driver_report.firewall_blocked;
             let checking_now = app.checking_drivers;
+            let mb_tex = if s.identity.vendor_brand() == "MSI" {
+                &app.textures.hw_mb_msi
+            } else {
+                &app.textures.hw_mb_generic
+            };
 
             cols[4].horizontal(|ui| {
                 ui.add_space(6.0);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(24.0, 28.0), egui::Sense::hover());
-                        paint_icon(
-                            ui.painter(),
-                            r,
-                            IconKind::Shield,
-                            if updates_n > 0 { NEON_AMBER } else { Color32::from_rgb(152, 122, 248) },
-                        );
-                        ui.label(RichText::new("MB & BIOS").size(12.0).color(TEXT_SECONDARY).strong());
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        paint_tex_icon(ui, mb_tex, vec2(42.0, 42.0));
+                        ui.vertical(|ui| {
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new("Motherboard & BIOS")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(RichText::new(&board_model).size(9.8).color(TEXT_MUTED));
+                        });
+                    });
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            let bios_headline = if let Some(ref latest) = bios_latest {
+                                format!("BIOS {} -> {latest}", s.identity.bios_version)
+                            } else {
+                                format!("BIOS {}", s.identity.bios_version)
+                            };
+                            ui.label(
+                                RichText::new(bios_headline)
+                                    .size(13.0)
+                                    .strong()
+                                    .color(if bios_latest.is_some() { NEON_AMBER } else { TEXT_PRIMARY }),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if checking_now {
+                                    ui.label(RichText::new("Checking updates...").size(10.5).color(NEON_CYAN));
+                                } else if fw_blocked {
+                                    ui.label(RichText::new("Allow in firewall").size(10.5).color(NEON_AMBER));
+                                } else if updates_n > 0 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{updates_n} update{}",
+                                            if updates_n == 1 { "" } else { "s" }
+                                        ))
+                                        .size(10.5)
+                                        .color(NEON_AMBER)
+                                        .strong(),
+                                    );
+                                } else if checked_online {
+                                    let (cr, _) = ui.allocate_exact_size(vec2(12.0, 12.0), egui::Sense::hover());
+                                    paint_icon(ui.painter(), cr, IconKind::CheckCircle, NEON_GREEN);
+                                    ui.label(RichText::new("Up to date").size(10.5).color(NEON_GREEN));
+                                } else {
+                                    ui.label(RichText::new("Ready to check").size(10.5).color(TEXT_MUTED));
+                                }
+                            });
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let btn_lbl = if updates_n > 0 { "Updates" } else { "Check" };
-                            if ui.small_button(btn_lbl).clicked() {
+                            let btn = egui::Button::new(
+                                RichText::new(btn_lbl)
+                                    .size(11.5)
+                                    .color(if updates_n > 0 { NEON_AMBER } else { TEXT_PRIMARY }),
+                            )
+                            .fill(Color32::from_rgb(18, 23, 45))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if updates_n > 0 {
+                                    NEON_AMBER
+                                } else {
+                                    Color32::from_rgb(92, 108, 162)
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(12))
+                            .min_size(vec2(56.0, 24.0));
+                            if ui.add(btn).clicked() {
                                 check_drivers = true;
                             }
                         });
                     });
-                    let bios_headline = if let Some(ref latest) = bios_latest {
-                        format!("BIOS {} -> {latest}", s.identity.bios_version)
-                    } else {
-                        format!("BIOS {}", s.identity.bios_version)
-                    };
-                    ui.label(
-                        RichText::new(bios_headline)
-                            .size(16.0)
-                            .strong()
-                            .color(if bios_latest.is_some() { NEON_AMBER } else { TEXT_PRIMARY }),
-                    );
-                    let (sub_txt, sub_col) = if checking_now {
-                        ("Checking MSI, NVIDIA & MS...".to_string(), NEON_CYAN)
-                    } else if fw_blocked {
-                        ("Allow in firewall to check".to_string(), NEON_AMBER)
-                    } else if updates_n > 0 {
-                        (
-                            format!("{updates_n} update{} available · Click to view", if updates_n == 1 { "" } else { "s" }),
-                            NEON_AMBER,
-                        )
-                    } else if checked_online {
-                        (format!("All up to date · {ram_kit}"), NEON_GREEN)
-                    } else {
-                        (format!("PRO B760M-A · {ram_kit}"), NEON_CYAN)
-                    };
-                    ui.label(RichText::new(sub_txt).size(10.0).color(sub_col));
                 });
             });
         });
     });
 
-    // Subtle vertical hairline dividers centered neatly in the gaps between columns
+    // Luminous cyan -> blue -> purple -> magenta outer gradient border + clean column dividers
     let r = frame_resp.response.rect;
+    paint_banner_gradient_border(ui.painter(), r);
     for i in 1..5 {
-        let x = r.left() + 8.0 + (r.width() - 16.0) * (i as f32 / 5.0) - 4.0;
+        let x = r.left() + 10.0 + (r.width() - 20.0) * (i as f32 / 5.0) - 2.0;
         ui.painter().line_segment(
-            [pos2(x, r.top() + 12.0), pos2(x, r.bottom() - 12.0)],
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(72, 86, 138, 85)),
+            [pos2(x, r.top() + 16.0), pos2(x, r.bottom() - 16.0)],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(92, 108, 158, 72)),
         );
     }
 

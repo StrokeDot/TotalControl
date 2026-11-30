@@ -676,6 +676,7 @@ pub fn paint_pc_tower(painter: &Painter, rect: Rect) {
 }
 
 /// Futuristic industrial aluminum laptop illustration (auto-shown on laptops like Acer).
+#[allow(dead_code)]
 pub fn paint_laptop(painter: &Painter, rect: Rect) {
     let w = rect.width() * 0.94;
     let h = (w * 0.76).min(rect.height() * 0.92);
@@ -742,6 +743,7 @@ pub fn paint_laptop(painter: &Painter, rect: Rect) {
 }
 
 /// Precision industrial vendor-aware CPU silicon die badge (matches reference row 2, col 4).
+#[allow(dead_code)]
 pub fn paint_cpu_badge(painter: &Painter, rect: Rect, vendor: CpuVendor) {
     let s = rect.width().min(rect.height());
     let c = rect.center();
@@ -793,6 +795,7 @@ pub fn paint_cpu_badge(painter: &Painter, rect: Rect, vendor: CpuVendor) {
 }
 
 /// Precision industrial GPU graphics card (matches reference row 2, col 3 with brushed titanium depth).
+#[allow(dead_code)]
 pub fn paint_gpu_card(painter: &Painter, rect: Rect, vendor: GpuVendor) {
     let w = rect.width() * 0.94;
     let h = (w * 0.56).min(rect.height() * 0.86);
@@ -858,6 +861,7 @@ pub fn paint_gpu_card(painter: &Painter, rect: Rect, vendor: GpuVendor) {
 }
 
 /// Precision industrial RAM stick (Desktop DDR5 DIMM vs compact Laptop SO-DIMM — matches reference row 1, col 2).
+#[allow(dead_code)]
 pub fn paint_ram_stick(painter: &Painter, rect: Rect, form_factor: RamFormFactor) {
     let c = rect.center();
 

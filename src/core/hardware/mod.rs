@@ -108,6 +108,8 @@ impl DetectedRamStick {
 pub struct SystemIdentity {
     pub computer_name: String,
     #[serde(default)]
+    pub os_version: String,
+    #[serde(default)]
     pub chassis: ChassisKind,
     #[serde(default)]
     pub system_vendor: String,
@@ -291,6 +293,68 @@ impl SystemIdentity {
         format!("{} · {}", self.short_board_label(), self.short_cpu_label())
     }
 
+    /// Clean banner-friendly RAM kit description (e.g. `"64 GB (2 x 32 GB) DDR5-6000"`).
+    pub fn ram_kit_banner_lines(&self) -> (String, String) {
+        if self.ram_sticks.is_empty() {
+            return ("System Memory".into(), "DDR5".into());
+        }
+        let n = self.ram_sticks.len();
+        let first = &self.ram_sticks[0];
+        let total: u32 = self.ram_sticks.iter().map(|s| s.capacity_gb).sum();
+        let uniform = self.ram_sticks.iter().all(|s| s.capacity_gb == first.capacity_gb);
+        let line1 = if uniform && first.capacity_gb > 0 {
+            format!("{total} GB ({n} x {} GB)", first.capacity_gb)
+        } else if total > 0 {
+            format!("{total} GB ({n} Sticks)")
+        } else {
+            format!("{n} Memory Modules")
+        };
+        let line2 = if first.speed_mts > 0 {
+            format!("{}-{}", first.memory_type, first.speed_mts)
+        } else {
+            first.memory_type.clone()
+        };
+        (line1, line2)
+    }
+
+    /// Clean short CPU display name for the top banner (e.g. `"Intel Core i7-14700KF"`).
+    pub fn clean_cpu_name(&self) -> String {
+        let mut s = self.cpu_name.trim().to_string();
+        for tok in ["(R)", "(TM)", " CPU", " Processor"] {
+            s = s.replace(tok, "");
+        }
+        // Collapse repeated spaces & trim "@ X.XXGHz"
+        if let Some(at) = s.find('@') {
+            s.truncate(at);
+        }
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Clean board/laptop model display line for the top banner (e.g. `"MSI PRO B760M-A WIFI"`).
+    pub fn clean_board_display(&self) -> String {
+        if self.chassis == ChassisKind::Laptop && !self.system_model.trim().is_empty() {
+            let brand = self.vendor_brand();
+            let model = self.system_model.trim();
+            if model.to_ascii_uppercase().contains(&brand.to_ascii_uppercase()) || brand == "System" {
+                return model.to_string();
+            }
+            return format!("{brand} {model}");
+        }
+        // Strip trailing `(MS-7D99)` duplicate code for sleeker banner text
+        let raw = self.motherboard_model.trim();
+        let cleaned = if let Some(paren) = raw.find(" (MS-") {
+            raw[..paren].trim()
+        } else {
+            raw
+        };
+        let brand = self.vendor_brand();
+        if brand != "System" && !cleaned.to_ascii_uppercase().contains(&brand.to_ascii_uppercase()) {
+            format!("{brand} {cleaned}")
+        } else {
+            cleaned.to_string()
+        }
+    }
+
     /// Short summary string built directly from the motherboard's SMBIOS memory table.
     pub fn ram_kit_summary(&self) -> String {
         if self.ram_sticks.is_empty() {
@@ -328,6 +392,7 @@ impl Default for SystemIdentity {
     fn default() -> Self {
         Self {
             computer_name: "My PC".into(),
+            os_version: "Windows".into(),
             chassis: ChassisKind::DesktopTower,
             system_vendor: String::new(),
             system_model: String::new(),
