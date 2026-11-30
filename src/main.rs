@@ -6,6 +6,7 @@ mod ui;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    core::logger::init();
     let mut start_minimized = false;
     let mut wait_for_relaunch = false;
     for arg in std::env::args().skip(1) {
@@ -146,13 +147,27 @@ fn main() -> ExitCode {
         ..Default::default()
     };
 
+    core::logger::info(
+        "app",
+        format!(
+            "Launching Total Control v{} (minimized={}, relaunch={})",
+            core::updater::CURRENT_VERSION,
+            start_minimized,
+            wait_for_relaunch
+        ),
+    );
+
     match eframe::run_native(
         "Total Control",
         options,
         Box::new(move |cc| Ok(Box::new(ui::TotalControlApp::new(cc, start_minimized)))),
     ) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            core::logger::info("app", "Total Control exited cleanly");
+            ExitCode::SUCCESS
+        }
         Err(e) => {
+            core::logger::error("app", format!("Failed to launch eframe/Total Control: {e}"));
             eprintln!("Failed to launch Total Control: {e}");
             ExitCode::FAILURE
         }

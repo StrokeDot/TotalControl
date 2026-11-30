@@ -117,6 +117,8 @@ pub struct TotalControlApp {
     pending_ram_rgb_apply: bool,
     pending_mb_rgb_apply: bool,
     config_dirty: bool,
+    last_emergency_logged: bool,
+    last_fan_error_logged: Option<String>,
 }
 
 impl TotalControlApp {
@@ -131,11 +133,28 @@ impl TotalControlApp {
         let mut phone = PhoneServer::new(config.phone_port);
         if config.phone_server_enabled {
             if let Err(e) = phone.start() {
+                crate::core::logger::error("phone", format!("Phone Monitor bind error: {e}"));
                 phone.last_error = Some(e);
             }
         }
 
         let snapshot = hw.poll_and_apply(&config);
+        crate::core::logger::info(
+            "hw",
+            format!(
+                "Initialized: PC='{}' Board='{}' BIOS='{}' Elevated={} PawnIO={} NCT6687D={} NVML={} Fans={} MSI_HID={} RAM_RGB={}",
+                snapshot.identity.computer_name,
+                snapshot.identity.motherboard_model,
+                snapshot.identity.bios_version,
+                snapshot.is_elevated,
+                snapshot.pawnio_available,
+                snapshot.nct6687d_available,
+                snapshot.nvml_available,
+                snapshot.fans.len(),
+                rgb.status.motherboard_detected,
+                rgb.status.ram_modules_detected.len()
+            ),
+        );
         let detected_ram = snapshot.identity.ram_sticks.len().max(1);
         for p in &mut config.profiles {
             p.sync_ram_stick_count(detected_ram);
@@ -219,6 +238,8 @@ impl TotalControlApp {
             pending_ram_rgb_apply: false,
             pending_mb_rgb_apply: false,
             config_dirty: false,
+            last_emergency_logged: false,
+            last_fan_error_logged: None,
         };
 
         // Fast non-blocking background scan + live official catalog check so status is ready immediately
@@ -258,26 +279,31 @@ impl TotalControlApp {
         while let Some(cmd) = self.tray.try_recv() {
             match cmd {
                 TrayCommand::ShowWindow => {
+                    crate::core::logger::info("ui", "Restoring window cleanly on main thread from System Tray");
                     self.hidden_to_tray = false;
                     self.tray.set_hidden(false);
+                    self.was_window_sleeping = false;
                     self.trigger_wake_animation();
+                    // Queued safely for eframe/winit to apply AFTER this dark frame renders (zero re-entrancy / zero white flash)
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    crate::core::tray::restore_main_window_win32();
+                    ctx.request_repaint();
                 }
                 TrayCommand::SetCoolingMode(mode) => {
+                    crate::core::logger::info("tray", format!("Cooling mode changed from tray: {}", mode.label()));
                     self.set_cooling_mode(mode);
                     self.sync_tray_tooltip();
                 }
                 TrayCommand::SystemResumed => {
-                    // Refresh hardware fans & sensors right after Windows wakes from Sleep
+                    crate::core::logger::info("power", "SystemResumed -> refreshing fans & sensors");
                     self.hw.notify_cooling_mode_changed();
                     self.snapshot = self.hw.poll_and_apply(&self.config);
                     self.sync_sleep_rgb();
                     self.sync_tray_tooltip();
                 }
                 TrayCommand::QuitApp => {
+                    crate::core::logger::info("tray", "Quit requested from System Tray");
                     self.request_full_quit(ctx);
                 }
             }
@@ -587,7 +613,10 @@ impl TotalControlApp {
         let cfg = self.config.active_profile().motherboard_rgb.clone();
         match self.rgb.apply_motherboard(&cfg, self.selected_mb_header, save_to_flash) {
             Ok(()) => self.notify("Motherboard RGB updated!"),
-            Err(e) => self.notify(format!("Motherboard RGB: {e}")),
+            Err(e) => {
+                crate::core::logger::warn("rgb", format!("Motherboard RGB apply failed: {e}"));
+                self.notify(format!("Motherboard RGB: {e}"));
+            }
         }
     }
 
@@ -615,7 +644,10 @@ impl TotalControlApp {
                     .clone()
                     .unwrap_or_else(|| "RAM RGB updated!".into()),
             ),
-            Err(e) => self.notify(format!("RAM RGB: {e}")),
+            Err(e) => {
+                crate::core::logger::warn("rgb", format!("RAM RGB apply failed: {e}"));
+                self.notify(format!("RAM RGB: {e}"));
+            }
         }
     }
 
@@ -654,6 +686,7 @@ impl TotalControlApp {
                         self.start_driver_scan(true);
                     }
                     Err(e) => {
+                        crate::core::logger::error("drivers", format!("Driver update error: {e}"));
                         self.notify(format!("Driver update note: {e}"));
                     }
                 }
@@ -661,6 +694,9 @@ impl TotalControlApp {
         }
         if let Some(rx) = &self.app_update_rx {
             if let Ok(res) = rx.try_recv() {
+                if let Err(ref e) = res {
+                    crate::core::logger::warn("updater", format!("Update check failed: {e}"));
+                }
                 self.app_update = Some(res);
                 self.checking_app_update = false;
                 self.app_update_rx = None;
@@ -668,7 +704,51 @@ impl TotalControlApp {
         }
         if self.last_poll.elapsed() >= Duration::from_secs(1) {
             self.last_poll = Instant::now();
+            let poll_t0 = Instant::now();
             self.snapshot = self.hw.poll_and_apply(&self.config);
+            let poll_ms = poll_t0.elapsed().as_millis();
+            if poll_ms >= 500 {
+                crate::core::logger::warn("hw", format!("Slow hardware poll_and_apply took {poll_ms} ms"));
+            }
+
+            // Log Thermal Guard engage/disengage transitions so loud fan ramps are always explained in the log
+            if self.snapshot.emergency_cooling != self.last_emergency_logged {
+                self.last_emergency_logged = self.snapshot.emergency_cooling;
+                if self.snapshot.emergency_cooling {
+                    let fan_summary: Vec<String> = self
+                        .snapshot
+                        .fans
+                        .iter()
+                        .map(|f| format!("{}={}RPM({:.0}%)", f.label, f.rpm, f.current_percent))
+                        .collect();
+                    crate::core::logger::warn(
+                        "thermal",
+                        format!(
+                            "Thermal Guard ENGAGED: CPU={:?}C GPU={:?}C fans=[{}]",
+                            self.snapshot.cpu_temp_c,
+                            self.snapshot.gpu_temp_c,
+                            fan_summary.join(", ")
+                        ),
+                    );
+                } else {
+                    crate::core::logger::info(
+                        "thermal",
+                        format!(
+                            "Thermal Guard disengaged: CPU={:?}C GPU={:?}C",
+                            self.snapshot.cpu_temp_c, self.snapshot.gpu_temp_c
+                        ),
+                    );
+                }
+            }
+
+            // Log fan hardware write errors on change (never spams every second)
+            if self.snapshot.last_fan_error != self.last_fan_error_logged {
+                self.last_fan_error_logged = self.snapshot.last_fan_error.clone();
+                if let Some(ref err) = self.snapshot.last_fan_error {
+                    crate::core::logger::error("fans", format!("Fan control write warning: {err}"));
+                }
+            }
+
             let prof = self.config.active_profile();
             self.phone.update_state(
                 self.snapshot.clone(),
@@ -680,7 +760,9 @@ impl TotalControlApp {
             self.sync_sleep_rgb();
             self.sync_tray_tooltip();
             if self.config_dirty {
-                let _ = self.config.save_default();
+                if let Err(e) = self.config.save_default() {
+                    crate::core::logger::error("config", format!("Failed saving config: {e}"));
+                }
                 self.config_dirty = false;
             }
         }
@@ -688,7 +770,13 @@ impl TotalControlApp {
 }
 
 impl eframe::App for TotalControlApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Guarantee dark navy clear color on every OpenGL frame (never flashes white!)
+        theme::BG_DEEP.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let frame_t0 = Instant::now();
         self.handle_tray_commands(ctx);
 
         // Close button [X] hides Total Control to the System Tray so fans & Phone Monitor stay alive.
@@ -696,6 +784,7 @@ impl eframe::App for TotalControlApp {
             && !self.allow_exit.load(Ordering::SeqCst)
             && self.config.minimize_to_tray
         {
+            crate::core::logger::info("ui", "Close [X] clicked -> hiding window to System Tray");
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.hidden_to_tray = true;
@@ -876,9 +965,21 @@ impl eframe::App for TotalControlApp {
                     );
                 }
             });
+
+        let frame_ms = frame_t0.elapsed().as_millis();
+        if frame_ms >= 500 {
+            crate::core::logger::warn(
+                "ui",
+                format!(
+                    "Slow UI frame detected: {frame_ms} ms (page={:?}, minimized={minimized}, focused={focused})",
+                    self.page
+                ),
+            );
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::core::logger::info("app", "on_exit -> restoring BIOS/GPU fans (if configured) and shutting down");
         if self.config.restore_fans_on_exit && self.config.enable_fan_control {
             self.hw.restore_fans_to_default();
         }

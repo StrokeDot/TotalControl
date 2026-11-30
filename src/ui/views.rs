@@ -1618,7 +1618,21 @@ pub fn render_settings_page(app: &mut TotalControlApp, ui: &mut Ui) {
                     let _ = open::that(dir);
                 }
             }
+            if ui.button("Open Error Log").clicked() {
+                let log_path = crate::core::logger::default_log_path();
+                if log_path.exists() {
+                    let _ = open::that(&log_path);
+                } else if let Some(dir) = log_path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                    let _ = open::that(dir);
+                }
+            }
         });
+        ui.label(
+            RichText::new(format!("Error & diagnostics log: {}", crate::core::logger::default_log_path().display()))
+                .size(11.0)
+                .color(TEXT_MUTED),
+        );
 
         if let Some(res) = app.app_update.clone() {
             ui.add_space(6.0);

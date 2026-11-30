@@ -9,11 +9,28 @@
 //! - Launching a second instance wakes the already-running tray instance instead of opening a duplicate.
 
 use crate::core::engine::CoolingMode;
+use crate::core::logger;
 use crate::core::rgb::SleepRgbController;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const SHOW_DEBOUNCE_MS: u64 = 350;
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Prevents rapid double-click bursts (`WM_LBUTTONUP` + `WM_LBUTTONDBLCLK`) from firing
+/// overlapping window-restore transitions.
+pub(crate) fn should_debounce_show(last_ms: u64, now_ms: u64) -> bool {
+    last_ms > 0 && now_ms.saturating_sub(last_ms) < SHOW_DEBOUNCE_MS
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -150,6 +167,7 @@ struct TrayShared {
     hicon_raw: AtomicIsize,
     tray_hwnd_raw: AtomicIsize,
     power_notify_raw: AtomicIsize,
+    last_show_ms: AtomicU64,
 }
 
 #[cfg(windows)]
@@ -197,6 +215,7 @@ impl SystemTray {
             hicon_raw: AtomicIsize::new(0),
             tray_hwnd_raw: AtomicIsize::new(0),
             power_notify_raw: AtomicIsize::new(0),
+            last_show_ms: AtomicU64::new(0),
         });
 
         #[cfg(windows)]
@@ -346,22 +365,12 @@ fn find_our_main_window(exclude_tray_hwnd: isize) -> Option<windows_sys::Win32::
     }
 }
 
-/// Brings the main Total Control window cleanly to the foreground on Windows (even from hidden tray state).
-pub fn restore_main_window_win32() {
-    #[cfg(windows)]
+/// Grants our process non-blocking Win32 permission to take foreground focus when restoring from tray.
+/// Never calls synchronous `ShowWindow` cross-thread or re-entrantly inside `eframe::update()`.
+#[cfg(windows)]
+fn allow_our_foreground_focus() {
     unsafe {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            BringWindowToTop, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
-        };
-        let tray_raw = get_shared()
-            .map(|s| s.tray_hwnd_raw.load(Ordering::Relaxed))
-            .unwrap_or(0);
-        if let Some(hwnd) = find_our_main_window(tray_raw) {
-            ShowWindow(hwnd, SW_SHOW);
-            ShowWindow(hwnd, SW_RESTORE);
-            BringWindowToTop(hwnd);
-            SetForegroundWindow(hwnd);
-        }
+        windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(std::process::id());
     }
 }
 
@@ -507,24 +516,29 @@ fn dispatch_tray_command(
     tray_hwnd: windows_sys::Win32::Foundation::HWND,
     cmd: TrayCommand,
 ) {
+    if matches!(cmd, TrayCommand::ShowWindow) {
+        let now = now_epoch_ms();
+        let prev = shared.last_show_ms.load(Ordering::Relaxed);
+        if should_debounce_show(prev, now) {
+            return;
+        }
+        shared.last_show_ms.store(now, Ordering::Relaxed);
+        logger::info("tray", "Tray restore requested -> waking main UI thread safely");
+        shared.hidden_flag.store(false, Ordering::SeqCst);
+        allow_our_foreground_focus();
+        if let Ok(tx) = shared.tx.lock() {
+            let _ = tx.send(TrayCommand::ShowWindow);
+        }
+        // Wake winit's owning thread asynchronously; NEVER call synchronous ShowWindow cross-thread!
+        shared.egui_ctx.request_repaint();
+        return;
+    }
+
     if let Ok(tx) = shared.tx.lock() {
         let _ = tx.send(cmd);
     }
     match cmd {
-        TrayCommand::ShowWindow => {
-            shared.hidden_flag.store(false, Ordering::SeqCst);
-            restore_main_window_win32();
-            shared
-                .egui_ctx
-                .send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            shared
-                .egui_ctx
-                .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            shared
-                .egui_ctx
-                .send_viewport_cmd(egui::ViewportCommand::Focus);
-            shared.egui_ctx.request_repaint();
-        }
+        TrayCommand::ShowWindow => {}
         TrayCommand::SetCoolingMode(_) | TrayCommand::SystemResumed => {
             shared.egui_ctx.request_repaint();
         }
@@ -620,12 +634,15 @@ unsafe extern "system" fn tray_wnd_proc(
             WM_POWERBROADCAST => {
                 let event = wparam as u32;
                 if event == PBT_APMSUSPEND {
+                    logger::info("power", "PBT_APMSUSPEND received -> turning off RGB before sleep");
                     // Runs synchronously (~30-60 ms) BEFORE Windows cuts power to S3/S0ix
                     // so DDR5 RAM & Motherboard LEDs turn off reliably.
-                    let _ = shared.sleep_rgb.on_suspend_sync();
+                    let applied = shared.sleep_rgb.on_suspend_sync();
+                    logger::info("power", format!("Sleep RGB blackout completed (applied={applied})"));
                     return 1;
                 }
                 if event == PBT_APMRESUMEAUTOMATIC || event == PBT_APMRESUMESUSPEND {
+                    logger::info("power", format!("Windows wake broadcast (event=0x{event:X}) -> restoring RGB & fans"));
                     shared.sleep_rgb.on_resume_async();
                     dispatch_tray_command(&shared, hwnd, TrayCommand::SystemResumed);
                     return 1;
@@ -769,5 +786,14 @@ mod tests {
         ] {
             assert_eq!(u8_to_mode(mode_to_u8(m)), m);
         }
+    }
+
+    #[test]
+    fn show_debounce_blocks_rapid_double_click_bursts() {
+        assert!(!should_debounce_show(0, 1000));
+        assert!(should_debounce_show(1000, 1050));
+        assert!(should_debounce_show(1000, 1349));
+        assert!(!should_debounce_show(1000, 1350));
+        assert!(!should_debounce_show(1000, 2000));
     }
 }

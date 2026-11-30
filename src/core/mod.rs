@@ -3,6 +3,7 @@ pub mod config;
 pub mod driver_checker;
 pub mod engine;
 pub mod hardware;
+pub mod logger;
 pub mod phone_server;
 pub mod rgb;
 pub mod tray;
