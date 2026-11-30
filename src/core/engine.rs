@@ -2,7 +2,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
 pub const EMERGENCY_CPU_TEMP_C: f32 = 95.0;
+pub const CRITICAL_CPU_TEMP_C: f32 = 99.0;
+pub const EMERGENCY_CPU_RELEASE_C: f32 = 88.0;
+pub const EMERGENCY_CPU_HOLD_SECS: u8 = 6;
+pub const CRITICAL_CPU_HOLD_SECS: u8 = 3;
+pub const EMERGENCY_RELEASE_SECS: u8 = 4;
+
 pub const EMERGENCY_GPU_TEMP_C: f32 = 86.0;
+pub const EMERGENCY_GPU_RELEASE_C: f32 = 80.0;
+pub const EMERGENCY_GPU_HOLD_SECS: u8 = 4;
+
+/// Smooth ramp rate (%/s) when sustained heat activates Thermal Guard (avoids harsh 1-tick slams).
+pub const EMERGENCY_RAMP_STEP_PCT: f32 = 12.0;
+
 pub const DEFAULT_HYSTERESIS_UP: f64 = 2.0;
 pub const DEFAULT_HYSTERESIS_DOWN: f64 = 2.0;
 pub const DEFAULT_RESPONSE_UP: i32 = 1;
@@ -69,9 +81,9 @@ impl CoolingMode {
             CoolingMode::Quiet => "Gentle auto curve — keeps radiator fans calm up to 84°C.",
             CoolingMode::Balanced => "Smooth 8-second averaged everyday auto curve.",
             CoolingMode::Performance => "High-airflow auto curve for heavy gaming & rendering.",
-            CoolingMode::SteadySilent => "Constant Radiator 40% · AIO Pump 72% — zero up-and-down revving (95°C safety guard).",
-            CoolingMode::SteadyBalanced => "Constant Radiator 55% · AIO Pump 82% — steady cool airflow, zero revving (95°C safety guard).",
-            CoolingMode::SteadyCool => "Constant Radiator 72% · AIO Pump 92% — strong steady cooling, zero revving (95°C safety guard).",
+            CoolingMode::SteadySilent => "Constant Radiator 40% · AIO Pump 72% — ignores brief spikes, ramps only on sustained 95°C+ heat.",
+            CoolingMode::SteadyBalanced => "Constant Radiator 55% · AIO Pump 82% — ignores brief spikes, ramps only on sustained 95°C+ heat.",
+            CoolingMode::SteadyCool => "Constant Radiator 72% · AIO Pump 92% — ignores brief spikes, ramps only on sustained 95°C+ heat.",
             CoolingMode::Custom => "Follows your custom curve or per-fan manual sliders.",
         }
     }
@@ -366,6 +378,93 @@ pub fn preset_hysteresis(mode: CoolingMode) -> HysteresisConfig {
     }
 }
 
+/// Sustained-heat thermal guard with hysteresis:
+/// - Brief spikes (< 6s at 95°C+, or < 3s at 99°C+) are ignored so fans stay completely steady.
+/// - Sustained heat (6+ consecutive seconds at 95°C+, or 3+ seconds at 99°C+) latches ON smoothly.
+/// - Once latched, holds steadily until temps cool below 88°C for 4 consecutive seconds (no yo-yo!).
+#[derive(Debug, Clone, Default)]
+pub struct ThermalGuardState {
+    pub hot_streak_secs: u8,
+    pub critical_streak_secs: u8,
+    pub cool_streak_secs: u8,
+    pub latched: bool,
+}
+
+impl ThermalGuardState {
+    pub fn update_cpu(&mut self, cpu_temp_c: Option<f32>) -> bool {
+        let Some(t) = cpu_temp_c else {
+            self.hot_streak_secs = 0;
+            self.critical_streak_secs = 0;
+            self.cool_streak_secs = 0;
+            return self.latched;
+        };
+
+        if t >= EMERGENCY_CPU_TEMP_C {
+            self.hot_streak_secs = self.hot_streak_secs.saturating_add(1);
+            self.cool_streak_secs = 0;
+        } else {
+            self.hot_streak_secs = 0;
+        }
+
+        if t >= CRITICAL_CPU_TEMP_C {
+            self.critical_streak_secs = self.critical_streak_secs.saturating_add(1);
+        } else {
+            self.critical_streak_secs = 0;
+        }
+
+        if !self.latched {
+            if self.hot_streak_secs >= EMERGENCY_CPU_HOLD_SECS
+                || self.critical_streak_secs >= CRITICAL_CPU_HOLD_SECS
+            {
+                self.latched = true;
+                self.cool_streak_secs = 0;
+            }
+        } else if t < EMERGENCY_CPU_RELEASE_C {
+            self.cool_streak_secs = self.cool_streak_secs.saturating_add(1);
+            if self.cool_streak_secs >= EMERGENCY_RELEASE_SECS {
+                self.latched = false;
+                self.cool_streak_secs = 0;
+            }
+        } else {
+            self.cool_streak_secs = 0;
+        }
+
+        self.latched
+    }
+
+    pub fn update_gpu(&mut self, gpu_temp_c: Option<f32>) -> bool {
+        let Some(t) = gpu_temp_c else {
+            self.hot_streak_secs = 0;
+            self.cool_streak_secs = 0;
+            return self.latched;
+        };
+
+        if t >= EMERGENCY_GPU_TEMP_C {
+            self.hot_streak_secs = self.hot_streak_secs.saturating_add(1);
+            self.cool_streak_secs = 0;
+        } else {
+            self.hot_streak_secs = 0;
+        }
+
+        if !self.latched {
+            if self.hot_streak_secs >= EMERGENCY_GPU_HOLD_SECS {
+                self.latched = true;
+                self.cool_streak_secs = 0;
+            }
+        } else if t < EMERGENCY_GPU_RELEASE_C {
+            self.cool_streak_secs = self.cool_streak_secs.saturating_add(1);
+            if self.cool_streak_secs >= EMERGENCY_RELEASE_SECS {
+                self.latched = false;
+                self.cool_streak_secs = 0;
+            }
+        } else {
+            self.cool_streak_secs = 0;
+        }
+
+        self.latched
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ChannelControllerState {
     pub current_percent: f32,
@@ -379,6 +478,10 @@ pub struct ChannelControllerState {
     pub last_mode: Option<CoolingMode>,
     /// Short fast-slew window right after a mode switch so fans drop/rise right away when clicked.
     pub mode_snap_ticks: u8,
+    /// Sustained-heat guard for CPU thermal spikes.
+    pub cpu_guard: ThermalGuardState,
+    /// Sustained-heat guard for GPU thermal spikes.
+    pub gpu_guard: ThermalGuardState,
 }
 
 impl ChannelControllerState {
@@ -392,6 +495,8 @@ impl ChannelControllerState {
             temp_window: VecDeque::with_capacity(10),
             last_mode: None,
             mode_snap_ticks: 0,
+            cpu_guard: ThermalGuardState::default(),
+            gpu_guard: ThermalGuardState::default(),
         }
     }
 
@@ -425,9 +530,11 @@ impl ChannelControllerState {
     ) -> f32 {
         if emergency {
             self.target_percent = 100.0;
-            self.current_percent = 100.0;
+            // Smooth controlled ramp (+12%/s) to 100% on sustained heat instead of a harsh 1-tick slam
+            let next = (self.current_percent + EMERGENCY_RAMP_STEP_PCT).min(100.0);
+            self.current_percent = next;
             self.spin_up_ticks = 0;
-            return 100.0;
+            return next;
         }
 
         let clamped_target = raw_target.clamp(min_pct.min(max_pct), max_pct.clamp(0.0, 100.0));
@@ -508,17 +615,6 @@ impl SmartCoolingEngine {
         start_pct: f32,
         stop_pct: f32,
     ) -> f32 {
-        let cpu_emergency = cpu_temp_c.is_some_and(|t| t >= EMERGENCY_CPU_TEMP_C);
-        let gpu_emergency = gpu_temp_c.is_some_and(|t| t >= EMERGENCY_GPU_TEMP_C);
-        let emergency = if is_gpu_channel {
-            gpu_emergency
-        } else {
-            cpu_emergency || gpu_emergency
-        };
-        if emergency {
-            self.emergency_active = true;
-        }
-
         let hyst_cfg = if mode == CoolingMode::Custom {
             custom_hyst.clone()
         } else {
@@ -531,6 +627,19 @@ impl SmartCoolingEngine {
             .entry(channel_id.to_string())
             .or_insert_with(|| ChannelControllerState::new(initial_pct, hyst_cfg.clone()));
         state.hysteresis.set_config(hyst_cfg);
+
+        // Sustained-heat Thermal Guard: ignores brief spikes (<6s at 95°C+ or <3s at 99°C+),
+        // ramps smoothly when heat stays constant, and holds until cooled below 88°C for 4s.
+        let cpu_emergency = state.cpu_guard.update_cpu(cpu_temp_c);
+        let gpu_emergency = state.gpu_guard.update_gpu(gpu_temp_c);
+        let emergency = if is_gpu_channel {
+            gpu_emergency
+        } else {
+            cpu_emergency || gpu_emergency
+        };
+        if emergency {
+            self.emergency_active = true;
+        }
 
         // If the user switched cooling modes (e.g., Balanced -> Quiet or Steady Silent),
         // immediately clear hysteresis latch and allow a fast 3-tick transition so the change is heard right away!
@@ -809,31 +918,78 @@ mod tests {
     }
 
     #[test]
-    fn thermal_emergency_overrides_manual_low_setting() {
+    fn thermal_emergency_ignores_brief_spikes_and_ramps_on_sustained_heat() {
         let mut eng = SmartCoolingEngine::new();
         let hyst = HysteresisConfig::default();
-        let duty = eng.compute_channel(
-            "nct6687d/1",
-            false,
-            false,
-            CoolingMode::Quiet,
-            &[],
-            &[],
-            &hyst,
-            true,
-            25.0, // user forced manual 25%
-            Some(96.0), // emergency (>= 95C)!
-            Some(50.0),
-            Some(900),
-            20.0,
-            100.0,
-            8.0,
-            6.0,
-            25.0,
-            15.0,
-        );
+
+        // Settle manual low 25% first
+        for _ in 0..8 {
+            eng.compute_channel(
+                "nct6687d/1", false, false, CoolingMode::Quiet, &[], &[], &hyst,
+                true, 25.0, Some(60.0), Some(50.0), Some(900),
+                20.0, 100.0, 8.0, 6.0, 25.0, 15.0,
+            );
+        }
+
+        // Brief 5-second spike at 96C (< 6s threshold) must NOT trigger emergency or rev fans!
+        for _ in 0..5 {
+            let duty = eng.compute_channel(
+                "nct6687d/1", false, false, CoolingMode::Quiet, &[], &[], &hyst,
+                true, 25.0, Some(96.0), Some(50.0), Some(900),
+                20.0, 100.0, 8.0, 6.0, 25.0, 15.0,
+            );
+            assert!((duty - 25.0).abs() < 0.01, "brief 96C spike must stay put at 25%, got {duty}");
+            assert!(!eng.emergency_active);
+        }
+
+        // 6th consecutive second at 96C engages Thermal Guard and smoothly ramps up (+12%/s) to 100%
+        let mut duty = 25.0;
+        for _ in 0..8 {
+            duty = eng.compute_channel(
+                "nct6687d/1", false, false, CoolingMode::Quiet, &[], &[], &hyst,
+                true, 25.0, Some(96.0), Some(50.0), Some(900),
+                20.0, 100.0, 8.0, 6.0, 25.0, 15.0,
+            );
+        }
         assert_eq!(duty, 100.0);
         assert!(eng.emergency_active);
+
+        // Hysteresis hold: bouncing at 91C (above 88C release) stays latched (no yo-yo!)
+        eng.clear_emergency_flag();
+        let held = eng.compute_channel(
+            "nct6687d/1", false, false, CoolingMode::Quiet, &[], &[], &hyst,
+            true, 25.0, Some(91.0), Some(50.0), Some(1900),
+            20.0, 100.0, 8.0, 6.0, 25.0, 15.0,
+        );
+        assert_eq!(held, 100.0);
+        assert!(eng.emergency_active, "must stay latched at 91C until cooled below 88C for 4s");
+
+        // Cooling below 88C for 4 consecutive seconds cleanly releases Thermal Guard
+        let mut released_duty = 100.0;
+        for _ in 0..4 {
+            eng.clear_emergency_flag();
+            released_duty = eng.compute_channel(
+                "nct6687d/1", false, false, CoolingMode::Quiet, &[], &[], &hyst,
+                true, 25.0, Some(82.0), Some(50.0), Some(1900),
+                20.0, 100.0, 8.0, 6.0, 25.0, 15.0,
+            );
+        }
+        assert!(!eng.emergency_active, "must release after 4 consecutive seconds below 88C");
+        assert!(released_duty < 100.0, "must glide smoothly back down after release, got {released_duty}");
+    }
+
+    #[test]
+    fn critical_99c_engages_after_3_seconds_not_on_single_spike() {
+        let mut guard = ThermalGuardState::default();
+        // 1-2 second brief spikes to 100C do not trip
+        assert!(!guard.update_cpu(Some(100.0)));
+        assert!(!guard.update_cpu(Some(99.5)));
+        // Drops back -> streak resets
+        assert!(!guard.update_cpu(Some(85.0)));
+        // 3 consecutive seconds at >= 99C latches ON
+        assert!(!guard.update_cpu(Some(99.0)));
+        assert!(!guard.update_cpu(Some(100.0)));
+        assert!(guard.update_cpu(Some(99.2)));
     }
 
     #[test]
@@ -947,27 +1103,26 @@ mod tests {
             );
         }
 
-        // Thermal emergency (>= 95C) still protects the CPU even in SteadySilent!
-        let emergency_rad = eng.compute_channel(
-            "nct6687d/1",
-            false,
-            false,
-            CoolingMode::SteadySilent,
-            &[],
-            &[],
-            &hyst,
-            false,
-            40.0,
-            Some(96.0),
-            Some(40.0),
-            Some(1050),
-            20.0,
-            100.0,
-            8.0,
-            6.0,
-            25.0,
-            0.0,
-        );
+        // Brief 2-second 96C spike in SteadySilent stays completely calm at 40%
+        for _ in 0..2 {
+            let brief = eng.compute_channel(
+                "nct6687d/1", false, false, CoolingMode::SteadySilent, &[], &[], &hyst,
+                false, 40.0, Some(96.0), Some(40.0), Some(1050),
+                20.0, 100.0, 8.0, 6.0, 25.0, 0.0,
+            );
+            assert!((brief - 40.0).abs() < 0.01, "brief spike must not rev SteadySilent, got {brief}");
+            assert!(!eng.emergency_active);
+        }
+
+        // Sustained 96C heat (6+ consecutive seconds) smoothly ramps SteadySilent up to 100% for protection!
+        let mut emergency_rad = 40.0;
+        for _ in 0..10 {
+            emergency_rad = eng.compute_channel(
+                "nct6687d/1", false, false, CoolingMode::SteadySilent, &[], &[], &hyst,
+                false, 40.0, Some(96.0), Some(40.0), Some(1050),
+                20.0, 100.0, 8.0, 6.0, 25.0, 0.0,
+            );
+        }
         assert_eq!(emergency_rad, 100.0);
         assert!(eng.emergency_active);
     }
