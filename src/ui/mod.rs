@@ -8,7 +8,8 @@ pub mod views;
 use crate::core::autostart;
 use crate::core::config::AppConfig;
 use crate::core::driver_checker::{self, DriverAuditReport, DriverInstallResult, DriverItem, UpdateKind};
-use crate::core::hardware::{HardwareManager, HardwareSnapshot};
+use crate::core::hardware::pawnio::PawnIo;
+use crate::core::hardware::{HardwareManager, HardwareSnapshot, TelemetryHistory, TelemetryPoint};
 use crate::core::phone_server::PhoneServer;
 use crate::core::rgb::{RgbManager, SleepRgbController, SleepRgbSnapshot};
 use crate::core::tray::{SystemTray, TrayCommand};
@@ -18,7 +19,7 @@ use egui::{Color32, CornerRadius, Margin, RichText, Stroke, vec2};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -72,7 +73,15 @@ impl ChartWindow {
 
 pub struct TotalControlApp {
     pub config: AppConfig,
-    pub hw: HardwareManager,
+    hw_shared: Arc<Mutex<HardwareManager>>,
+    pawnio_ref: Option<Arc<PawnIo>>,
+    hw_config_shared: Arc<Mutex<AppConfig>>,
+    hw_latest_snapshot: Arc<Mutex<HardwareSnapshot>>,
+    hw_history: Arc<Mutex<TelemetryHistory>>,
+    hw_mode_changed: Arc<AtomicBool>,
+    hw_wake: Arc<(Mutex<bool>, Condvar)>,
+    hw_stop: Arc<AtomicBool>,
+    hw_thread: Option<thread::JoinHandle<()>>,
     pub rgb: RgbManager,
     pub phone: PhoneServer,
     pub snapshot: HardwareSnapshot,
@@ -92,7 +101,7 @@ pub struct TotalControlApp {
     pub fan_angles: HashMap<String, f32>,
     /// Tracks whether the window was minimized or hidden to tray on the previous frame.
     was_window_sleeping: bool,
-    /// Starts a smooth ~900ms fan spin-up & wake shimmer whenever un-minimized / restored from tray.
+    /// Starts a smooth ~650ms fan spin-up & wake shimmer whenever un-minimized / restored from tray.
     wake_anim_start: Option<Instant>,
     pub chart_window: ChartWindow,
     pub focused_metric: Option<charts::MetricSeries>,
@@ -112,13 +121,10 @@ pub struct TotalControlApp {
     pub sleep_rgb: Arc<SleepRgbController>,
     pub tray: SystemTray,
     last_frame: Instant,
-    last_poll: Instant,
     last_rgb_apply: Instant,
     pending_ram_rgb_apply: bool,
     pending_mb_rgb_apply: bool,
     config_dirty: bool,
-    last_emergency_logged: bool,
-    last_fan_error_logged: Option<String>,
 }
 
 impl TotalControlApp {
@@ -129,7 +135,8 @@ impl TotalControlApp {
         let mut config = AppConfig::load_default();
         config.start_with_windows = autostart::is_autostart_enabled();
         let mut hw = HardwareManager::new();
-        let rgb = RgbManager::new(hw.pawnio());
+        let pawnio_ref = hw.pawnio_arc();
+        let rgb = RgbManager::new(pawnio_ref.as_deref());
         let mut phone = PhoneServer::new(config.phone_port);
         if config.phone_server_enabled {
             if let Err(e) = phone.start() {
@@ -162,7 +169,7 @@ impl TotalControlApp {
         let initial_mode = config.active_profile().cooling_mode;
         let allow_exit = Arc::new(AtomicBool::new(false));
         let initial_sleep_rgb = build_sleep_rgb_snapshot(&config, &rgb, &snapshot);
-        let sleep_rgb = Arc::new(SleepRgbController::new(hw.pawnio_arc(), initial_sleep_rgb));
+        let sleep_rgb = Arc::new(SleepRgbController::new(pawnio_ref.clone(), initial_sleep_rgb));
         let tray = SystemTray::start(
             cc.egui_ctx.clone(),
             initial_mode,
@@ -177,6 +184,154 @@ impl TotalControlApp {
             cc.egui_ctx
                 .send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
+
+        let initial_history = hw.history.clone();
+        let hw_shared = Arc::new(Mutex::new(hw));
+        let hw_config_shared = Arc::new(Mutex::new(config.clone()));
+        let hw_latest_snapshot = Arc::new(Mutex::new(snapshot.clone()));
+        let hw_history = Arc::new(Mutex::new(initial_history));
+        let hw_mode_changed = Arc::new(AtomicBool::new(false));
+        let hw_wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let hw_stop = Arc::new(AtomicBool::new(false));
+
+        // Seed PhoneServer immediately with the initial snapshot
+        {
+            let prof = config.active_profile();
+            phone.update_state(
+                snapshot.clone(),
+                prof.name.clone(),
+                prof.cooling_mode.label().to_string(),
+                prof.motherboard_rgb.clone(),
+                prof.ram_rgb.clone(),
+            );
+        }
+
+        // Dedicated 1 Hz background hardware worker: keeps fan curves, AIO protection, Phone Monitor,
+        // and System Tray tooltip 100% live even while hidden in the System Tray (0% UI GPU)!
+        let hw_thread = {
+            let hw_shared_bg = Arc::clone(&hw_shared);
+            let cfg_bg = Arc::clone(&hw_config_shared);
+            let snap_bg = Arc::clone(&hw_latest_snapshot);
+            let hist_bg = Arc::clone(&hw_history);
+            let mode_changed_bg = Arc::clone(&hw_mode_changed);
+            let wake_bg = Arc::clone(&hw_wake);
+            let stop_bg = Arc::clone(&hw_stop);
+            let phone_bg = Arc::clone(&phone.shared);
+            let tray_status_bg = tray.status_handle();
+            thread::Builder::new()
+                .name("tc-hw-worker".into())
+                .spawn(move || {
+                    let mut last_emergency = false;
+                    let mut last_fan_err: Option<String> = None;
+                    let (ref lock, ref cvar) = *wake_bg;
+                    loop {
+                        {
+                            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            let (mut nudged, _) = cvar
+                                .wait_timeout(guard, Duration::from_secs(1))
+                                .unwrap_or_else(|e| e.into_inner());
+                            *nudged = false;
+                        }
+                        if stop_bg.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let cfg = match cfg_bg.lock() {
+                            Ok(g) => g.clone(),
+                            Err(_) => continue,
+                        };
+                        let poll_t0 = Instant::now();
+                        let snap = {
+                            let mut hw_guard = match hw_shared_bg.lock() {
+                                Ok(g) => g,
+                                Err(_) => continue,
+                            };
+                            if mode_changed_bg.swap(false, Ordering::SeqCst) {
+                                hw_guard.notify_cooling_mode_changed();
+                            }
+                            hw_guard.poll_and_apply(&cfg)
+                        };
+                        let poll_ms = poll_t0.elapsed().as_millis();
+                        if poll_ms >= 500 {
+                            crate::core::logger::warn(
+                                "hw",
+                                format!("Slow hardware poll_and_apply took {poll_ms} ms"),
+                            );
+                        }
+
+                        if snap.emergency_cooling != last_emergency {
+                            last_emergency = snap.emergency_cooling;
+                            if snap.emergency_cooling {
+                                let fans: Vec<String> = snap
+                                    .fans
+                                    .iter()
+                                    .map(|f| format!("{}={}RPM({:.0}%)", f.label, f.rpm, f.current_percent))
+                                    .collect();
+                                crate::core::logger::warn(
+                                    "thermal",
+                                    format!(
+                                        "Thermal Guard ENGAGED: CPU={:?}C GPU={:?}C fans=[{}]",
+                                        snap.cpu_temp_c,
+                                        snap.gpu_temp_c,
+                                        fans.join(", ")
+                                    ),
+                                );
+                            } else {
+                                crate::core::logger::info(
+                                    "thermal",
+                                    format!(
+                                        "Thermal Guard disengaged: CPU={:?}C GPU={:?}C",
+                                        snap.cpu_temp_c, snap.gpu_temp_c
+                                    ),
+                                );
+                            }
+                        }
+
+                        if snap.last_fan_error != last_fan_err {
+                            last_fan_err = snap.last_fan_error.clone();
+                            if let Some(ref err) = snap.last_fan_error {
+                                crate::core::logger::error("fans", format!("Fan control write warning: {err}"));
+                            }
+                        }
+
+                        if let Ok(mut s) = snap_bg.lock() {
+                            *s = snap.clone();
+                        }
+                        if let Ok(mut h) = hist_bg.lock() {
+                            h.push(TelemetryPoint {
+                                cpu_pct: snap.cpu_usage_pct,
+                                gpu_pct: snap.gpu_usage_pct.unwrap_or(0.0),
+                                ram_pct: snap.ram_usage_pct,
+                                vram_pct: snap.vram_usage_pct(),
+                                cpu_temp_c: snap.cpu_temp_c.unwrap_or(0.0),
+                                gpu_temp_c: snap.gpu_temp_c.unwrap_or(0.0),
+                            });
+                        }
+
+                        let prof = cfg.active_profile();
+                        if let Ok(mut p) = phone_bg.lock() {
+                            p.snapshot = snap.clone();
+                            p.active_profile = prof.name.clone();
+                            p.cooling_mode = prof.cooling_mode.label().to_string();
+                            p.motherboard_rgb = prof.motherboard_rgb.clone();
+                            p.ram_rgb = prof.ram_rgb.clone();
+                        }
+                        let cpu = snap
+                            .cpu_temp_c
+                            .map(|t| format!("{t:.0}°C"))
+                            .unwrap_or_else(|| "—".into());
+                        let gpu = snap
+                            .gpu_temp_c
+                            .map(|t| format!("{t:.0}°C"))
+                            .unwrap_or_else(|| "—".into());
+                        let tip = format!(
+                            "Total Control · {} · CPU {cpu} · GPU {gpu}",
+                            prof.cooling_mode.label()
+                        );
+                        tray_status_bg.update_status(prof.cooling_mode, tip);
+                    }
+                })
+                .ok()
+        };
 
         let id = &snapshot.identity;
         let (sup_lbl, sup_url) = id.support_page_info();
@@ -198,7 +353,15 @@ impl TotalControlApp {
 
         let mut app = Self {
             config,
-            hw,
+            hw_shared,
+            pawnio_ref,
+            hw_config_shared,
+            hw_latest_snapshot,
+            hw_history,
+            hw_mode_changed,
+            hw_wake,
+            hw_stop,
+            hw_thread,
             rgb,
             phone,
             snapshot,
@@ -233,18 +396,48 @@ impl TotalControlApp {
             sleep_rgb,
             tray,
             last_frame: Instant::now(),
-            last_poll: Instant::now(),
             last_rgb_apply: Instant::now() - Duration::from_secs(1),
             pending_ram_rgb_apply: false,
             pending_mb_rgb_apply: false,
             config_dirty: false,
-            last_emergency_logged: false,
-            last_fan_error_logged: None,
         };
 
         // Fast non-blocking background scan + live official catalog check so status is ready immediately
         app.start_driver_scan(true);
         app
+    }
+
+    pub fn pawnio_arc(&self) -> Option<Arc<PawnIo>> {
+        self.pawnio_ref.clone()
+    }
+
+    pub fn history_window(&self, seconds: usize, max_points: usize) -> Vec<TelemetryPoint> {
+        self.hw_history
+            .lock()
+            .map(|h| h.window(seconds, max_points))
+            .unwrap_or_default()
+    }
+
+    /// Pushes updated config to the 1 Hz background hardware worker and wakes it immediately.
+    pub fn sync_hw_worker(&self, mode_changed: bool) {
+        if let Ok(mut cfg) = self.hw_config_shared.lock() {
+            *cfg = self.config.clone();
+        }
+        if mode_changed {
+            self.hw_mode_changed.store(true, Ordering::SeqCst);
+        }
+        let (ref lock, ref cvar) = *self.hw_wake;
+        if let Ok(mut nudged) = lock.lock() {
+            *nudged = true;
+            cvar.notify_one();
+        }
+    }
+
+    pub fn restore_fans_to_default(&self) {
+        self.sync_hw_worker(false);
+        if let Ok(mut hw) = self.hw_shared.lock() {
+            hw.restore_fans_to_default();
+        }
     }
 
     pub fn request_full_quit(&mut self, ctx: &egui::Context) {
@@ -296,9 +489,8 @@ impl TotalControlApp {
                     self.sync_tray_tooltip();
                 }
                 TrayCommand::SystemResumed => {
-                    crate::core::logger::info("power", "SystemResumed -> refreshing fans & sensors");
-                    self.hw.notify_cooling_mode_changed();
-                    self.snapshot = self.hw.poll_and_apply(&self.config);
+                    crate::core::logger::info("power", "SystemResumed -> nudging background hardware worker");
+                    self.sync_hw_worker(true);
                     self.sync_sleep_rgb();
                     self.sync_tray_tooltip();
                 }
@@ -479,8 +671,7 @@ impl TotalControlApp {
     pub fn set_cooling_mode(&mut self, mode: crate::core::engine::CoolingMode) {
         self.config.active_profile_mut().cooling_mode = mode;
         self.mark_dirty();
-        self.hw.notify_cooling_mode_changed();
-        self.snapshot = self.hw.poll_and_apply(&self.config);
+        self.sync_hw_worker(true);
         if self.config.enable_fan_control && !self.snapshot.conflicts.fancontrol_running {
             if self.snapshot.emergency_cooling {
                 self.notify(format!(
@@ -509,7 +700,7 @@ impl TotalControlApp {
         }
         self.config.enable_fan_control = true;
         self.mark_dirty();
-        self.snapshot = self.hw.poll_and_apply(&self.config);
+        self.sync_hw_worker(true);
         self.notify("Live Auto Cooling ENABLED — AIO Pump (safe >=65%), Radiator Fans & GPU Fans now track temperatures automatically!");
         true
     }
@@ -521,7 +712,7 @@ impl TotalControlApp {
         }
         self.config.enable_rgb_control = true;
         self.mark_dirty();
-        self.rgb.probe(self.hw.pawnio());
+        self.rgb.probe(self.pawnio_ref.as_deref());
         true
     }
 
@@ -551,6 +742,7 @@ impl TotalControlApp {
 
     pub fn mark_dirty(&mut self) {
         self.config_dirty = true;
+        self.sync_hw_worker(false);
         self.sync_sleep_rgb();
     }
 
@@ -631,7 +823,7 @@ impl TotalControlApp {
         }
         let prof = self.config.active_profile().clone();
         match self.rgb.apply_ram(
-            self.hw.pawnio(),
+            self.pawnio_ref.as_deref(),
             &prof.ram_rgb,
             &prof.ram_sticks,
             prof.ram_sync_all,
@@ -702,69 +894,18 @@ impl TotalControlApp {
                 self.app_update_rx = None;
             }
         }
-        if self.last_poll.elapsed() >= Duration::from_secs(1) {
-            self.last_poll = Instant::now();
-            let poll_t0 = Instant::now();
-            self.snapshot = self.hw.poll_and_apply(&self.config);
-            let poll_ms = poll_t0.elapsed().as_millis();
-            if poll_ms >= 500 {
-                crate::core::logger::warn("hw", format!("Slow hardware poll_and_apply took {poll_ms} ms"));
+        // Pull latest telemetry snapshot non-blockingly from the 1 Hz background hardware worker
+        if let Ok(latest) = self.hw_latest_snapshot.try_lock() {
+            if latest.timestamp != self.snapshot.timestamp {
+                self.snapshot = latest.clone();
+                self.sync_sleep_rgb();
             }
-
-            // Log Thermal Guard engage/disengage transitions so loud fan ramps are always explained in the log
-            if self.snapshot.emergency_cooling != self.last_emergency_logged {
-                self.last_emergency_logged = self.snapshot.emergency_cooling;
-                if self.snapshot.emergency_cooling {
-                    let fan_summary: Vec<String> = self
-                        .snapshot
-                        .fans
-                        .iter()
-                        .map(|f| format!("{}={}RPM({:.0}%)", f.label, f.rpm, f.current_percent))
-                        .collect();
-                    crate::core::logger::warn(
-                        "thermal",
-                        format!(
-                            "Thermal Guard ENGAGED: CPU={:?}C GPU={:?}C fans=[{}]",
-                            self.snapshot.cpu_temp_c,
-                            self.snapshot.gpu_temp_c,
-                            fan_summary.join(", ")
-                        ),
-                    );
-                } else {
-                    crate::core::logger::info(
-                        "thermal",
-                        format!(
-                            "Thermal Guard disengaged: CPU={:?}C GPU={:?}C",
-                            self.snapshot.cpu_temp_c, self.snapshot.gpu_temp_c
-                        ),
-                    );
-                }
+        }
+        if self.config_dirty {
+            if let Err(e) = self.config.save_default() {
+                crate::core::logger::error("config", format!("Failed saving config: {e}"));
             }
-
-            // Log fan hardware write errors on change (never spams every second)
-            if self.snapshot.last_fan_error != self.last_fan_error_logged {
-                self.last_fan_error_logged = self.snapshot.last_fan_error.clone();
-                if let Some(ref err) = self.snapshot.last_fan_error {
-                    crate::core::logger::error("fans", format!("Fan control write warning: {err}"));
-                }
-            }
-
-            let prof = self.config.active_profile();
-            self.phone.update_state(
-                self.snapshot.clone(),
-                prof.name.clone(),
-                prof.cooling_mode.label().to_string(),
-                prof.motherboard_rgb.clone(),
-                prof.ram_rgb.clone(),
-            );
-            self.sync_sleep_rgb();
-            self.sync_tray_tooltip();
-            if self.config_dirty {
-                if let Err(e) = self.config.save_default() {
-                    crate::core::logger::error("config", format!("Failed saving config: {e}"));
-                }
-                self.config_dirty = false;
-            }
+            self.config_dirty = false;
         }
     }
 }
@@ -797,7 +938,7 @@ impl eframe::App for TotalControlApp {
 
         if self.hidden_to_tray {
             self.was_window_sleeping = true;
-            // Near-zero GPU/CPU while hidden in the System Tray (1 Hz wake for fans & Phone Monitor).
+            // Zero GPU while hidden in the System Tray (1 Hz background tc-hw-worker handles fans & Phone Monitor).
             ctx.request_repaint_after(Duration::from_secs(1));
             return;
         }
@@ -813,8 +954,9 @@ impl eframe::App for TotalControlApp {
             self.was_window_sleeping = false;
             self.trigger_wake_animation();
         }
+        // Animate fans whenever the window is open & visible (sleep ONLY when minimized, hidden to tray, or in Low-GPU mode)
         let animate_fans = !minimized
-            && focused
+            && !self.hidden_to_tray
             && !self.config.low_gpu_mode
             && matches!(self.page, NavPage::Dashboard | NavPage::Cooling);
         let (ram_animating, tab_animating) = self.advance_animations(animate_fans);
@@ -979,9 +1121,22 @@ impl eframe::App for TotalControlApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        crate::core::logger::info("app", "on_exit -> restoring BIOS/GPU fans (if configured) and shutting down");
+        crate::core::logger::info("app", "on_exit -> stopping background hardware worker & shutting down");
+        self.hw_stop.store(true, Ordering::SeqCst);
+        {
+            let (ref lock, ref cvar) = *self.hw_wake;
+            if let Ok(mut nudged) = lock.lock() {
+                *nudged = true;
+                cvar.notify_all();
+            }
+        }
+        if let Some(h) = self.hw_thread.take() {
+            let _ = h.join();
+        }
         if self.config.restore_fans_on_exit && self.config.enable_fan_control {
-            self.hw.restore_fans_to_default();
+            if let Ok(mut hw) = self.hw_shared.lock() {
+                hw.restore_fans_to_default();
+            }
         }
         self.phone.stop();
         self.tray.shutdown();
@@ -1210,12 +1365,12 @@ impl TotalControlApp {
     }
 }
 
-/// Adaptive UI repaint cadence so idle/minimized/background states (and Low-GPU Lite Mode)
-/// cost near-zero GPU & CPU while hardware polling, fan curves, and Phone Monitor keep ticking cleanly at 1 Hz.
+/// Adaptive UI repaint cadence so minimized/hidden states (and Low-GPU Lite Mode)
+/// cost near-zero GPU & CPU while visible animated pages stay smooth even before clicking inside.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn choose_repaint_interval(
     minimized: bool,
-    focused: bool,
+    _focused: bool,
     page: NavPage,
     any_fan_spinning: bool,
     ram_animating: bool,
@@ -1227,11 +1382,11 @@ pub(crate) fn choose_repaint_interval(
     if pending_rgb {
         return Duration::from_millis(140);
     }
-    if minimized || !focused {
+    if minimized {
         return Duration::from_secs(1);
     }
     if low_gpu_mode {
-        // Laptop / Low-GPU Lite Mode: strictly 1 Hz even while focused (except fast background task poll)
+        // Laptop / Low-GPU Lite Mode: strictly 1 Hz even while visible (except fast background task poll)
         return if checking_background {
             Duration::from_millis(250)
         } else {
@@ -1261,14 +1416,14 @@ mod tests {
             Duration::from_secs(1)
         );
         assert_eq!(
-            choose_repaint_interval(false, false, NavPage::Dashboard, true, false, false, false, false, false),
+            choose_repaint_interval(true, true, NavPage::Cooling, true, true, true, false, false, false),
             Duration::from_secs(1)
         );
         assert_eq!(
             choose_repaint_interval(false, true, NavPage::Settings, true, false, false, false, false, false),
             Duration::from_secs(1)
         );
-        // Low-GPU / Lite Mode stays locked at 1 Hz even when focused on Dashboard or Cooling!
+        // Low-GPU / Lite Mode stays locked at 1 Hz even when visible on Dashboard or Cooling!
         assert_eq!(
             choose_repaint_interval(false, true, NavPage::Dashboard, true, true, true, true, false, false),
             Duration::from_secs(1)
@@ -1280,9 +1435,14 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_repaint_stays_smooth_when_focused_on_animated_views() {
+    fn adaptive_repaint_stays_smooth_when_visible_on_animated_views() {
+        // Visible Dashboard/Cooling animates smoothly both when focused AND when visible unfocused (no startup freeze!)
         assert_eq!(
             choose_repaint_interval(false, true, NavPage::Dashboard, true, false, false, false, false, false),
+            Duration::from_millis(33)
+        );
+        assert_eq!(
+            choose_repaint_interval(false, false, NavPage::Dashboard, true, false, false, false, false, false),
             Duration::from_millis(33)
         );
         assert_eq!(

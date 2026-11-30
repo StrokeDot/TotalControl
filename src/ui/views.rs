@@ -66,7 +66,7 @@ pub fn render_cooling_page(app: &mut TotalControlApp, ui: &mut Ui) {
                             .corner_radius(CornerRadius::same(8));
                         if ui.add(pause_btn).clicked() {
                             app.config.enable_fan_control = false;
-                            app.hw.restore_fans_to_default();
+                            app.restore_fans_to_default();
                             app.mark_dirty();
                             app.notify("Auto Cooling paused — restored motherboard & GPU fans to default control.");
                         }
@@ -524,7 +524,8 @@ pub fn render_lighting_page(app: &mut TotalControlApp, ui: &mut Ui, is_motherboa
                 }
             }
             if ui.button("Re-probe RGB Hardware").clicked() {
-                app.rgb.probe(app.hw.pawnio());
+                let p = app.pawnio_arc();
+                app.rgb.probe(p.as_deref());
                 app.notify(if is_motherboard {
                     app.rgb.status.motherboard_detail.clone()
                 } else {
@@ -562,7 +563,7 @@ pub fn render_performance_page(app: &mut TotalControlApp, ui: &mut Ui) {
             });
         });
         ui.add_space(8.0);
-        let pts = app.hw.history.window(app.chart_window.seconds(), 140);
+        let pts = app.history_window(app.chart_window.seconds(), 140);
         paint_performance_chart(ui, &pts, 240.0, app.chart_window.seconds(), app.focused_metric);
     });
 
@@ -1471,7 +1472,7 @@ pub fn render_settings_page(app: &mut TotalControlApp, ui: &mut Ui) {
         ui.horizontal(|ui| {
             if neon_toggle(ui, &mut app.config.enable_fan_control).changed() {
                 if !app.config.enable_fan_control && app.config.restore_fans_on_exit {
-                    app.hw.restore_fans_to_default();
+                    app.restore_fans_to_default();
                     app.notify("Live Fan Control turned OFF — restored default BIOS/GPU fan control.");
                 }
                 dirty = true;

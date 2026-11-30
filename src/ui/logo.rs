@@ -247,21 +247,21 @@ pub fn fan_angular_velocity_rad_s(rpm: u32) -> f32 {
 }
 
 /// Computes the smooth spin-up speed multiplier and wake shimmer intensity (`0.0..=1.0`)
-/// over `0.90s` right after restoring Total Control from minimized or the System Tray.
-/// Returns `(speed_multiplier, wake_pulse)`.
+/// over `0.65s` right after restoring Total Control from minimized or the System Tray.
+/// Starts immediately moving (`0.22`) so blades never appear frozen at frame 0, then eases smoothly to `1.0`.
 pub fn wake_spin_factor(elapsed_secs: f32) -> (f32, f32) {
-    const WAKE_DURATION: f32 = 0.90;
+    const WAKE_DURATION: f32 = 0.65;
     if elapsed_secs <= 0.0 {
-        return (0.0, 1.0);
+        return (0.22, 1.0);
     }
     if elapsed_secs >= WAKE_DURATION {
         return (1.0, 0.0);
     }
     let t = (elapsed_secs / WAKE_DURATION).clamp(0.0, 1.0);
-    // Smoothstep ease-in-out spool-up from 0% -> 100% live RPM speed
-    let speed_mult = t * t * (3.0 - 2.0 * t);
-    // Crisp decaying wake halo pulse
-    let wake_pulse = (1.0 - t).powf(1.55);
+    // Smooth ease-out spool-up from 22% -> 100% live RPM speed (visibly spinning right away!)
+    let ease = 1.0 - (1.0 - t).powi(2);
+    let speed_mult = 0.22 + 0.78 * ease;
+    let wake_pulse = (1.0 - t).powf(1.5);
     (speed_mult, wake_pulse)
 }
 
@@ -1387,10 +1387,10 @@ mod tests {
         assert_eq!(format_rpm(850), "850 RPM");
 
         let (s0, p0) = wake_spin_factor(0.0);
-        let (sm, pm) = wake_spin_factor(0.45);
-        let (s1, p1) = wake_spin_factor(0.95);
-        assert_eq!((s0, p0), (0.0, 1.0));
-        assert!(sm > 0.3 && sm < 0.7 && pm > 0.1 && pm < 0.7);
+        let (sm, pm) = wake_spin_factor(0.32);
+        let (s1, p1) = wake_spin_factor(0.70);
+        assert!((s0 - 0.22).abs() < 0.01 && (p0 - 1.0).abs() < 0.01);
+        assert!(sm > 0.5 && sm < 0.95 && pm > 0.1 && pm < 0.7);
         assert_eq!((s1, p1), (1.0, 0.0));
     }
 }

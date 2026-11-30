@@ -180,8 +180,7 @@ fn render_hero_banner(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                     if selected != current {
                         app.config.active_profile = selected;
                         app.mark_dirty();
-                        app.hw.notify_cooling_mode_changed();
-                        app.snapshot = app.hw.poll_and_apply(&app.config);
+                        app.sync_hw_worker(true);
                         if app.config.enable_rgb_control && !app.snapshot.conflicts.has_rgb_conflict() {
                             app.apply_motherboard_rgb(false);
                             app.apply_ram_rgb(false);
@@ -1224,7 +1223,7 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
         let chart_w = (avail - tiles_w - gap).max(240.0).floor();
 
         let s = &app.snapshot;
-        let pts = app.hw.history.window(app.chart_window.seconds(), 90);
+        let pts = app.history_window(app.chart_window.seconds(), 90);
         let window_secs = app.chart_window.seconds();
 
         let cpu_pct = s.cpu_usage_pct;

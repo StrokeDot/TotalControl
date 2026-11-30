@@ -181,6 +181,52 @@ fn get_shared() -> Option<Arc<TrayShared>> {
         .and_then(|g| g.clone())
 }
 
+/// Cloneable handle so the 1 Hz background hardware worker can keep the tray tooltip live
+/// even while the UI window is hidden in the System Tray.
+#[derive(Clone)]
+pub struct TrayStatusHandle {
+    #[cfg(windows)]
+    shared: Arc<TrayShared>,
+}
+
+impl TrayStatusHandle {
+    pub fn update_status(&self, mode: CoolingMode, tooltip: String) {
+        #[cfg(windows)]
+        {
+            self.shared
+                .current_mode
+                .store(mode_to_u8(mode), Ordering::Relaxed);
+            let changed = if let Ok(mut t) = self.shared.tooltip_slot.lock() {
+                if *t != tooltip {
+                    *t = tooltip;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if changed {
+                let raw = self.shared.tray_hwnd_raw.load(Ordering::Relaxed);
+                if raw != 0 {
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            raw as windows_sys::Win32::Foundation::HWND,
+                            WM_UPDATE_TOOLTIP,
+                            0,
+                            0,
+                        );
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (mode, tooltip);
+        }
+    }
+}
+
 /// Manages the live Windows System Tray icon thread and bridges actions to `TotalControlApp`.
 pub struct SystemTray {
     rx: Receiver<TrayCommand>,
@@ -243,6 +289,13 @@ impl SystemTray {
 
     pub fn try_recv(&self) -> Option<TrayCommand> {
         self.rx.try_recv().ok()
+    }
+
+    pub fn status_handle(&self) -> TrayStatusHandle {
+        TrayStatusHandle {
+            #[cfg(windows)]
+            shared: Arc::clone(&self.shared),
+        }
     }
 
     pub fn set_hidden(&self, hidden: bool) {
@@ -365,12 +418,54 @@ fn find_our_main_window(exclude_tray_hwnd: isize) -> Option<windows_sys::Win32::
     }
 }
 
-/// Grants our process non-blocking Win32 permission to take foreground focus when restoring from tray.
-/// Never calls synchronous `ShowWindow` cross-thread or re-entrantly inside `eframe::update()`.
+/// Installs our dark `#080A14` Win32 class brush on `hwnd` so Windows NEVER paints a white
+/// background flash (`WM_ERASEBKGND`) when restoring or resizing the window.
 #[cfg(windows)]
-fn allow_our_foreground_focus() {
-    unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(std::process::id());
+fn apply_dark_win32_bg_brush(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use std::sync::atomic::AtomicIsize;
+    use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GCLP_HBRBACKGROUND, SetClassLongPtrW};
+
+    static DARK_BRUSH: AtomicIsize = AtomicIsize::new(0);
+    let mut brush = DARK_BRUSH.load(Ordering::Relaxed);
+    if brush == 0 {
+        // COLORREF is 0x00BBGGRR -> #080A14 = R:0x08, G:0x0A, B:0x14 -> 0x00140A08
+        let created = unsafe { CreateSolidBrush(0x0014_0A08) } as isize;
+        if created != 0 {
+            DARK_BRUSH.store(created, Ordering::Relaxed);
+            brush = created;
+        }
+    }
+    if brush != 0 {
+        unsafe {
+            SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush);
+        }
+    }
+}
+
+/// Restores the main `eframe` window from `SW_HIDE` / minimized using strictly **asynchronous**
+/// Win32 calls (`ShowWindowAsync`) so it NEVER deadlocks cross-thread and NEVER re-enters
+/// `eframe::App::update()`. Must only be called from the tray thread, never inside `update()`.
+#[cfg(windows)]
+fn restore_main_window_async(exclude_tray_hwnd: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindowAsync, SW_RESTORE,
+        SW_SHOW,
+    };
+    if let Some(hwnd) = find_our_main_window(exclude_tray_hwnd) {
+        apply_dark_win32_bg_brush(hwnd);
+        unsafe {
+            AllowSetForegroundWindow(std::process::id());
+            if IsIconic(hwnd) != 0 {
+                ShowWindowAsync(hwnd, SW_RESTORE);
+            } else {
+                ShowWindowAsync(hwnd, SW_SHOW);
+            }
+            SetForegroundWindow(hwnd);
+        }
+        true
+    } else {
+        false
     }
 }
 
@@ -523,13 +618,16 @@ fn dispatch_tray_command(
             return;
         }
         shared.last_show_ms.store(now, Ordering::Relaxed);
-        logger::info("tray", "Tray restore requested -> waking main UI thread safely");
         shared.hidden_flag.store(false, Ordering::SeqCst);
-        allow_our_foreground_focus();
+        // Queue TrayCommand::ShowWindow BEFORE waking the window so frame 1 clears hidden_to_tray & paints dark UI
         if let Ok(tx) = shared.tx.lock() {
             let _ = tx.send(TrayCommand::ShowWindow);
         }
-        // Wake winit's owning thread asynchronously; NEVER call synchronous ShowWindow cross-thread!
+        let woke = restore_main_window_async(tray_hwnd as isize);
+        logger::info(
+            "tray",
+            format!("Tray restore requested -> ShowWindowAsync dispatched (hwnd_found={woke})"),
+        );
         shared.egui_ctx.request_repaint();
         return;
     }

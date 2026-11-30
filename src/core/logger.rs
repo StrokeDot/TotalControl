@@ -8,7 +8,9 @@
 use chrono::Local;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 const MAX_LOG_BYTES: u64 = 1024 * 1024; // 1 MB active + 1 MB previous backup
