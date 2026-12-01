@@ -11,6 +11,7 @@ pub const PHONE_BG: Color32 = Color32::from_rgb(15, 19, 38);
 pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(38, 45, 80);
 #[allow(dead_code)]
 pub const BORDER_GLOW_PURPLE: Color32 = Color32::from_rgb(124, 58, 237);
+#[allow(dead_code)]
 pub const BORDER_GLOW_CYAN: Color32 = Color32::from_rgb(34, 211, 238);
 
 pub const NEON_CYAN: Color32 = Color32::from_rgb(34, 211, 238);
@@ -108,7 +109,7 @@ pub fn phone_frame() -> egui::Frame {
     egui::Frame::NONE
         .fill(PHONE_BG)
         .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(22))
+        .corner_radius(CornerRadius::same(18))
         .inner_margin(Margin::symmetric(14, 12))
 }
 

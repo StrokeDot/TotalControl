@@ -99,6 +99,8 @@ pub struct TotalControlApp {
     pub ram_stick_lifts: [f32; 4],
     /// Smooth 60 FPS dt-integrated rotation angles (radians) per detected fan ID.
     pub fan_angles: HashMap<String, f32>,
+    /// Smoothly interpolated [CPU, RAM, GPU, VRAM] usage percentages (`0.0..=100.0`) for fluid consumption bars.
+    pub perf_smooth: [f32; 4],
     /// Tracks whether the window was minimized or hidden to tray on the previous frame.
     was_window_sleeping: bool,
     /// Starts a smooth ~650ms fan spin-up & wake shimmer whenever un-minimized / restored from tray.
@@ -186,6 +188,11 @@ impl TotalControlApp {
                     TrayCommand::SetCoolingMode(mode) => {
                         if let Ok(mut c) = cfg.lock() {
                             c.active_profile_mut().cooling_mode = mode;
+                            if mode != crate::core::engine::CoolingMode::Custom {
+                                for ch in &mut c.fan_channels {
+                                    ch.manual_override = false;
+                                }
+                            }
                         }
                         mode_changed.store(true, Ordering::SeqCst);
                     }
@@ -386,6 +393,13 @@ impl TotalControlApp {
             last_backup_dir: None,
         };
 
+        let initial_perf_smooth = [
+            snapshot.cpu_usage_pct.clamp(0.0, 100.0),
+            snapshot.ram_usage_pct.clamp(0.0, 100.0),
+            snapshot.gpu_usage_pct.unwrap_or(0.0).clamp(0.0, 100.0),
+            snapshot.vram_usage_pct().clamp(0.0, 100.0),
+        ];
+
         let mut app = Self {
             config,
             hw_shared,
@@ -411,6 +425,7 @@ impl TotalControlApp {
             selected_ram_stick: None,
             ram_stick_lifts: [0.0; 4],
             fan_angles: HashMap::new(),
+            perf_smooth: initial_perf_smooth,
             was_window_sleeping: start_minimized,
             wake_anim_start: None,
             chart_window: ChartWindow::OneMin,
@@ -684,7 +699,21 @@ impl TotalControlApp {
             }
         }
 
-        (ram_animating, tab_animating || wake_animating)
+        // Smoothly glide Live Performance consumption bars (CPU, RAM, GPU, VRAM)
+        let perf_targets = [
+            self.snapshot.cpu_usage_pct.clamp(0.0, 100.0),
+            self.snapshot.ram_usage_pct.clamp(0.0, 100.0),
+            self.snapshot.gpu_usage_pct.unwrap_or(0.0).clamp(0.0, 100.0),
+            self.snapshot.vram_usage_pct().clamp(0.0, 100.0),
+        ];
+        let perf_animating = step_smooth_metrics(
+            &mut self.perf_smooth,
+            perf_targets,
+            dt,
+            self.config.low_gpu_mode,
+        );
+
+        (ram_animating, tab_animating || wake_animating || perf_animating)
     }
 
     /// Returns cubic ease-out progress `0.0..=1.0` for the current tab switch (`1.0` when settled).
@@ -705,6 +734,12 @@ impl TotalControlApp {
 
     pub fn set_cooling_mode(&mut self, mode: crate::core::engine::CoolingMode) {
         self.config.active_profile_mut().cooling_mode = mode;
+        if mode != crate::core::engine::CoolingMode::Custom {
+            // Switching back to any automatic/steady preset hands all fans back to auto curves
+            for ch in &mut self.config.fan_channels {
+                ch.manual_override = false;
+            }
+        }
         self.mark_dirty();
         self.sync_hw_worker(true);
         if self.config.enable_fan_control && !self.snapshot.conflicts.fancontrol_running {
@@ -713,6 +748,8 @@ impl TotalControlApp {
                     "{} selected — Thermal Guard (95°C+) is temporarily holding 100% to protect CPU.",
                     mode.label()
                 ));
+            } else if mode == crate::core::engine::CoolingMode::Custom {
+                self.notify("Custom mode active — drag any fan slider on the Dashboard or open Curves >.");
             } else {
                 self.notify(format!("Cooling set to {} — {}", mode.label(), mode.description()));
             }
@@ -722,6 +759,26 @@ impl TotalControlApp {
                 mode.label()
             ));
         }
+    }
+
+    /// Sets a custom manual duty % for a fan dragged on the Dashboard in Custom mode
+    /// (always enforcing the >=65% AIO liquid pump floor so the pump can never stall).
+    pub fn set_custom_fan_duty(&mut self, fan_id: &str, label: &str, is_pump: bool, raw_pct: f32) {
+        let clamped = clamp_custom_fan_percent(is_pump, raw_pct);
+        if let Some(ch) = self.config.fan_channels.iter_mut().find(|c| c.id == fan_id) {
+            ch.manual_override = true;
+            ch.manual_percent = clamped;
+        } else {
+            let mut ch = crate::core::config::FanChannelConfig::default_for(fan_id, label);
+            if is_pump {
+                ch.min_percent = 65.0;
+            }
+            ch.manual_override = true;
+            ch.manual_percent = clamped;
+            self.config.fan_channels.push(ch);
+        }
+        self.mark_dirty();
+        self.sync_hw_worker(true);
     }
 
     pub fn enable_live_fan_control_if_safe(&mut self) -> bool {
@@ -1400,6 +1457,42 @@ impl TotalControlApp {
     }
 }
 
+/// Clamps a custom Dashboard fan slider value safely (AIO pump is floored at 65% so it never stalls).
+pub(crate) fn clamp_custom_fan_percent(is_pump: bool, raw_pct: f32) -> f32 {
+    let min_p = if is_pump { 65.0 } else { 0.0 };
+    raw_pct.clamp(min_p, 100.0).round()
+}
+
+/// Smoothly eases displayed `[CPU, RAM, GPU, VRAM]` percentages toward live targets so consumption
+/// bars glide smoothly (snaps immediately in Low-GPU Lite Mode so idle GPU stays at 0%).
+pub(crate) fn step_smooth_metrics(
+    current: &mut [f32; 4],
+    targets: [f32; 4],
+    dt: f32,
+    low_gpu_mode: bool,
+) -> bool {
+    if low_gpu_mode {
+        *current = targets;
+        return false;
+    }
+    let alpha = (dt * 7.5).clamp(0.0, 1.0);
+    let mut moving = false;
+    for (cur, tgt) in current.iter_mut().zip(targets.iter()) {
+        let diff = *tgt - *cur;
+        if diff.abs() < 0.2 {
+            *cur = *tgt;
+        } else {
+            *cur += diff * alpha;
+            if (*tgt - *cur).abs() < 0.2 {
+                *cur = *tgt;
+            } else {
+                moving = true;
+            }
+        }
+    }
+    moving
+}
+
 /// Adaptive UI repaint cadence so minimized/hidden states (and Low-GPU Lite Mode)
 /// cost near-zero GPU & CPU while visible animated pages stay smooth even before clicking inside.
 #[allow(clippy::too_many_arguments)]
@@ -1496,5 +1589,25 @@ mod tests {
             choose_repaint_interval(false, false, NavPage::LightingRam, false, false, false, false, true, false),
             Duration::from_millis(140)
         );
+    }
+
+    #[test]
+    fn custom_fan_clamp_protects_aio_pump() {
+        assert_eq!(clamp_custom_fan_percent(true, 10.0), 65.0);
+        assert_eq!(clamp_custom_fan_percent(true, 82.4), 82.0);
+        assert_eq!(clamp_custom_fan_percent(true, 120.0), 100.0);
+        assert_eq!(clamp_custom_fan_percent(false, 0.0), 0.0);
+        assert_eq!(clamp_custom_fan_percent(false, 45.6), 46.0);
+    }
+
+    #[test]
+    fn smooth_metrics_glides_and_snaps_in_lite_mode() {
+        let mut cur = [10.0, 20.0, 30.0, 40.0];
+        let tgt = [50.0, 60.0, 70.0, 80.0];
+        assert!(step_smooth_metrics(&mut cur, tgt, 0.033, false));
+        assert!(cur[0] > 10.0 && cur[0] < 50.0);
+        // Low-GPU Lite mode snaps immediately without requesting extra frames
+        assert!(!step_smooth_metrics(&mut cur, tgt, 0.033, true));
+        assert_eq!(cur, tgt);
     }
 }

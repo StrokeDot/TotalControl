@@ -6,8 +6,8 @@ use crate::core::hardware::DetectedRamStick;
 use crate::core::rgb::{RgbEffect, ZoneLightingConfig};
 use crate::ui::icons::{IconKind, paint_icon};
 use crate::ui::theme::{
-    self, BORDER_SUBTLE, NEON_BLUE, NEON_CYAN, NEON_GREEN, NEON_PINK, NEON_PURPLE, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, TRACK_BG, lerp_color, rainbow_at,
+    self, NEON_BLUE, NEON_CYAN, NEON_GREEN, NEON_PINK, NEON_PURPLE, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, TRACK_BG, lerp_color, rainbow_at,
 };
 use egui::{
     Color32, CornerRadius, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureHandle, Vec2, pos2, vec2,
@@ -960,9 +960,11 @@ fn point_in_quad(pt: Pos2, poly: &[Pos2; 4]) -> bool {
     true
 }
 
-/// Paints a smooth cyan-to-purple-to-pink glowing gradient smartphone bezel around `rect`!
+/// Paints a refined frosted-violet & cool-silver luminous rim around the Phone Monitor card
+/// matching the left sidebar's sleek glass aesthetic.
 pub fn paint_phone_bezel_glow(painter: &Painter, rect: Rect) {
-    let r = 22.0_f32;
+    let rect = rect.shrink(0.5);
+    let r = 18.0_f32;
     let mut pts = Vec::with_capacity(64);
     let corners = [
         (pos2(rect.left() + r, rect.top() + r), std::f32::consts::PI, std::f32::consts::FRAC_PI_2 * 3.0),
@@ -978,23 +980,26 @@ pub fn paint_phone_bezel_glow(painter: &Painter, rect: Rect) {
             pts.push(pos2(center.x + ang.cos() * r, center.y + ang.sin() * r));
         }
     }
+    let violet = Color32::from_rgb(154, 108, 246);
+    let slate_silver = Color32::from_rgb(112, 128, 178);
+    let cool_indigo = Color32::from_rgb(86, 104, 186);
     let n = pts.len();
     for i in 0..n {
         let a = pts[i];
         let b = pts[(i + 1) % n];
         let u = i as f32 / n as f32;
         let col = if u < 0.35 {
-            lerp_color(NEON_CYAN, NEON_PURPLE, u / 0.35)
-        } else if u < 0.70 {
-            lerp_color(NEON_PURPLE, NEON_PINK, (u - 0.35) / 0.35)
+            lerp_color(violet, cool_indigo, u / 0.35)
+        } else if u < 0.72 {
+            lerp_color(cool_indigo, slate_silver, (u - 0.35) / 0.37)
         } else {
-            lerp_color(NEON_PINK, NEON_CYAN, (u - 0.70) / 0.30)
+            lerp_color(slate_silver, violet, (u - 0.72) / 0.28)
         };
         painter.line_segment(
             [a, b],
-            Stroke::new(4.5_f32, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 36)),
+            Stroke::new(3.2_f32, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 20)),
         );
-        painter.line_segment([a, b], Stroke::new(1.6_f32, col));
+        painter.line_segment([a, b], Stroke::new(1.15_f32, col));
     }
 }
 
@@ -1174,6 +1179,94 @@ pub fn paint_fan_duty_bar(
     paint_gradient_bar_impl(ui, fraction, height, left_col, right_col, true);
 }
 
+/// Interactive draggable fan-speed bar used on the Dashboard when `CoolingMode::Custom` is active.
+/// Returns `Some(new_percent)` whenever the user clicks or drags the bar.
+pub fn interactive_fan_duty_slider(
+    ui: &mut egui::Ui,
+    current_pct: f32,
+    min_pct: f32,
+    height: f32,
+    left_col: Color32,
+    right_col: Color32,
+) -> Option<f32> {
+    let width = ui.available_width().max(48.0);
+    let alloc_h = height.max(16.0);
+    let (alloc_rect, resp) =
+        ui.allocate_exact_size(Vec2::new(width, alloc_h), egui::Sense::click_and_drag());
+
+    let mut changed_to: Option<f32> = None;
+    let mut display_pct = current_pct.clamp(min_pct, 100.0);
+    if (resp.clicked() || resp.dragged()) && resp.interact_pointer_pos().is_some() {
+        let px = resp.interact_pointer_pos().unwrap().x;
+        let t = ((px - alloc_rect.left()) / alloc_rect.width().max(1.0)).clamp(0.0, 1.0);
+        let next = (t * 100.0).clamp(min_pct, 100.0).round();
+        if (next - display_pct).abs() >= 0.5 || resp.clicked() {
+            display_pct = next;
+            changed_to = Some(next);
+        }
+    }
+
+    let rect = Rect::from_min_max(
+        pos2(alloc_rect.left(), alloc_rect.center().y - height * 0.5),
+        pos2(alloc_rect.right(), alloc_rect.center().y + height * 0.5),
+    );
+    let painter = ui.painter();
+    let r = CornerRadius::same((height * 0.5) as u8);
+    painter.rect_filled(rect, r, TRACK_BG);
+
+    // Subtle safety floor marker when AIO pump has a minimum floor (65%)
+    if min_pct > 1.0 {
+        let floor_x = rect.left() + rect.width() * (min_pct / 100.0);
+        painter.line_segment(
+            [pos2(floor_x, rect.top() - 1.5), pos2(floor_x, rect.bottom() + 1.5)],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(176, 108, 255, 110)),
+        );
+    }
+
+    let clamped = (display_pct / 100.0).clamp(0.0, 1.0);
+    let fill_w = (rect.width() * clamped).max(0.0);
+    if fill_w > 0.8 {
+        let cap_r = height * 0.5;
+        if fill_w <= height {
+            let pill = Rect::from_min_max(rect.min, pos2(rect.left() + fill_w.max(height), rect.bottom()));
+            painter.rect_filled(pill, r, left_col);
+        } else {
+            let end_col = lerp_color(left_col, right_col, clamped.max(0.15));
+            let lx = rect.left() + cap_r;
+            let rx = (rect.left() + fill_w - cap_r).max(lx);
+            painter.circle_filled(pos2(lx, rect.center().y), cap_r, left_col);
+            painter.circle_filled(pos2(rx, rect.center().y), cap_r, end_col);
+            if rx > lx {
+                paint_shaded_quad(
+                    painter,
+                    pos2(lx, rect.top()),
+                    pos2(rx, rect.top()),
+                    pos2(rx, rect.bottom()),
+                    pos2(lx, rect.bottom()),
+                    left_col,
+                    end_col,
+                    end_col,
+                    left_col,
+                );
+            }
+        }
+    }
+
+    let active = resp.hovered() || resp.dragged();
+    let knob_x = (rect.left() + fill_w).clamp(rect.left() + 5.5, rect.right() - 5.5);
+    let c = pos2(knob_x, rect.center().y);
+    painter.circle_filled(
+        c,
+        if active { 8.5 } else { 6.8 },
+        Color32::from_rgba_unmultiplied(right_col.r(), right_col.g(), right_col.b(), if active { 110 } else { 65 }),
+    );
+    painter.circle_filled(c, if active { 5.2 } else { 4.6 }, Color32::WHITE);
+    if active {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    changed_to
+}
+
 fn paint_gradient_bar_impl(
     ui: &mut egui::Ui,
     fraction: f32,
@@ -1235,7 +1328,7 @@ fn paint_gradient_bar_impl(
     }
 }
 
-/// Renders a purple neon toggle pill switch.
+/// Renders a frosted-violet glass toggle pill switch matching the left sidebar's active pill.
 pub fn neon_toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     let desired = vec2(38.0, 20.0);
     let (rect, mut resp) = ui.allocate_exact_size(desired, egui::Sense::click());
@@ -1244,39 +1337,112 @@ pub fn neon_toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
         resp.mark_changed();
     }
     let painter = ui.painter();
-    let bg = if *on { NEON_PURPLE } else { TRACK_BG };
+    let (bg, border) = if *on {
+        (Color32::from_rgb(72, 38, 138), Color32::from_rgb(176, 108, 255))
+    } else {
+        (Color32::from_rgb(20, 24, 44), Color32::from_rgb(56, 66, 104))
+    };
+    if *on {
+        painter.rect_filled(
+            rect.expand(1.2),
+            CornerRadius::same(11),
+            Color32::from_rgba_unmultiplied(168, 85, 247, 30),
+        );
+    }
     painter.rect_filled(rect, CornerRadius::same(10), bg);
+    // Subtle top frosted glass sheen
+    let sheen = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.center().y));
+    painter.rect_filled(
+        sheen,
+        CornerRadius::same(10),
+        Color32::from_rgba_unmultiplied(210, 196, 255, if *on { 24 } else { 10 }),
+    );
     painter.rect_stroke(
         rect,
         CornerRadius::same(10),
-        Stroke::new(1.0_f32, if *on { NEON_PINK } else { BORDER_SUBTLE }),
+        Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
     let knob_x = if *on { rect.right() - 10.0 } else { rect.left() + 10.0 };
-    painter.circle_filled(pos2(knob_x, rect.center().y), 7.5, TEXT_PRIMARY);
+    let knob_col = if *on { Color32::WHITE } else { Color32::from_rgb(164, 174, 206) };
+    painter.circle_filled(pos2(knob_x, rect.center().y), 7.0, knob_col);
     resp
 }
 
 /// Paints a crisp status circle dot.
 pub fn paint_status_dot(ui: &mut egui::Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(vec2(9.0, 12.0), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), 3.4, color);
+    ui.painter().circle_filled(
+        rect.center(),
+        5.0,
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 44),
+    );
+    ui.painter().circle_filled(rect.center(), 3.2, color);
 }
 
-/// Compact pill status badge.
+/// Sleek frosted dark-glass status pill with a glowing status dot (matches the left sidebar chrome).
 pub fn status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
-    let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 26);
-    egui::Frame::NONE
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, color))
+    let border = Color32::from_rgba_unmultiplied(
+        ((color.r() as u16 + 148) / 2) as u8,
+        ((color.g() as u16 + 132) / 2) as u8,
+        ((color.b() as u16 + 210) / 2) as u8,
+        140,
+    );
+    let resp = egui::Frame::NONE
+        .fill(Color32::from_rgb(19, 23, 44))
+        .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(8, 2))
+        .inner_margin(egui::Margin::symmetric(9, 3))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(11.0).color(color).strong());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (dr, _) = ui.allocate_exact_size(vec2(8.0, 12.0), egui::Sense::hover());
+                ui.painter().circle_filled(
+                    dr.center(),
+                    4.6,
+                    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 52),
+                );
+                ui.painter().circle_filled(dr.center(), 2.8, color);
+                ui.label(egui::RichText::new(text).size(11.0).color(TEXT_PRIMARY));
+            });
         });
+    let r = resp.response.rect;
+    let sheen = Rect::from_min_max(r.min, pos2(r.max.x, r.center().y));
+    ui.painter().rect_filled(
+        sheen,
+        CornerRadius::same(10),
+        Color32::from_rgba_unmultiplied(208, 196, 255, 11),
+    );
 }
 
-/// Draws a crisp card header with vector icon + bold title.
+/// Draws a crisp card header with the 3D frosted sidebar icon texture + bold title.
+pub fn card_header_title_3d(
+    ui: &mut egui::Ui,
+    textures: &UiTextures,
+    icon: IconKind,
+    icon_col: Color32,
+    title: &str,
+    size: f32,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 7.0;
+        let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
+        if let Some(tex) = textures.sidebar_icon(icon) {
+            ui.painter().image(
+                tex.id(),
+                r,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            paint_icon(ui.painter(), r, icon, icon_col);
+        }
+        ui.label(egui::RichText::new(title).size(size).strong().color(TEXT_PRIMARY));
+    });
+}
+
+/// Draws a crisp card header with vector icon + bold title (fallback where textures aren't passed).
+#[allow(dead_code)]
 pub fn card_header_title(ui: &mut egui::Ui, icon: IconKind, icon_col: Color32, title: &str, size: f32) {
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover());
@@ -1285,27 +1451,38 @@ pub fn card_header_title(ui: &mut egui::Ui, icon: IconKind, icon_col: Color32, t
     });
 }
 
-/// Draws a sleek feature row with a left vector icon + green checkmark circle on the right.
-pub fn phone_feature_row(
+/// Draws a sleek frosted-glass feature row with the matching 3D sidebar icon + subtle status dot.
+pub fn phone_feature_row_3d(
     ui: &mut egui::Ui,
+    textures: &UiTextures,
     icon: IconKind,
     icon_col: Color32,
     label: &str,
     active: bool,
 ) {
     egui::Frame::NONE
-        .fill(Color32::from_rgb(19, 25, 47))
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(8))
+        .fill(Color32::from_rgb(17, 21, 41))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(44, 52, 86)))
+        .corner_radius(CornerRadius::same(9))
         .inner_margin(egui::Margin::symmetric(9, 5))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let (ir, _) = ui.allocate_exact_size(vec2(17.0, 17.0), egui::Sense::hover());
-                paint_icon(ui.painter(), ir, icon, icon_col);
+                ui.spacing_mut().item_spacing.x = 7.0;
+                let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
+                if let Some(tex) = textures.sidebar_icon(icon) {
+                    ui.painter().image(
+                        tex.id(),
+                        ir,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    paint_icon(ui.painter(), ir, icon, icon_col);
+                }
                 ui.label(egui::RichText::new(label).size(11.5).color(TEXT_SECONDARY));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let c = if active { theme::NEON_GREEN } else { TEXT_MUTED };
-                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+                    let (r, _) = ui.allocate_exact_size(vec2(15.0, 15.0), egui::Sense::hover());
                     paint_icon(ui.painter(), r, IconKind::CheckCircle, c);
                 });
             });

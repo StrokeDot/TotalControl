@@ -9,16 +9,15 @@ use crate::core::rgb::RgbEffect;
 use crate::ui::charts::paint_performance_chart;
 use crate::ui::icons::{IconKind, paint_icon};
 use crate::ui::logo::{
-    card_header_title, format_rpm, interactive_ram_preview, neon_color_picker_row, neon_slider,
-    neon_toggle, paint_banner_gradient_border, paint_fan_duty_bar, paint_gradient_bar,
-    paint_header_ribbon, paint_lite_fan_gauge, paint_logo_image, paint_mini_phone_graphic,
-    paint_motherboard_preview, paint_phone_bezel_glow, paint_status_dot, paint_studio_fan,
-    paint_windows_badge, phone_feature_row, status_pill,
+    card_header_title_3d, format_rpm, interactive_fan_duty_slider, interactive_ram_preview,
+    neon_color_picker_row, neon_slider, neon_toggle, paint_banner_gradient_border,
+    paint_fan_duty_bar, paint_gradient_bar, paint_header_ribbon, paint_lite_fan_gauge,
+    paint_logo_image, paint_mini_phone_graphic, paint_motherboard_preview, paint_phone_bezel_glow,
+    paint_status_dot, paint_studio_fan, paint_windows_badge, phone_feature_row_3d, status_pill,
 };
 use crate::ui::theme::{
-    self, BORDER_GLOW_CYAN, BORDER_SUBTLE, CARD_BG_ALT, NEON_AMBER, NEON_BLUE,
-    NEON_CYAN, NEON_GREEN, NEON_PINK, NEON_PURPLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-    card_frame, phone_frame,
+    self, BORDER_SUBTLE, CARD_BG_ALT, NEON_AMBER, NEON_BLUE, NEON_CYAN, NEON_GREEN, NEON_PINK,
+    NEON_PURPLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, card_frame, phone_frame,
 };
 use crate::ui::{ChartWindow, NavPage, TotalControlApp};
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Ui, pos2, vec2};
@@ -234,7 +233,7 @@ impl BannerBandLayout {
     const HEIGHT: f32 = 108.0;
     const PAD_X: f32 = 10.0;
     const PAD_Y: f32 = 10.0;
-    const WEIGHTS: [f32; 5] = [0.190, 0.175, 0.205, 0.210, 0.220];
+    const WEIGHTS: [f32; 5] = [0.185, 0.170, 0.215, 0.210, 0.220];
 
     fn compute(banner_rect: egui::Rect) -> Self {
         let inner = banner_rect.shrink2(vec2(Self::PAD_X, Self::PAD_Y));
@@ -409,7 +408,7 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
             ui,
             layout.band_rect(1, layout.header_y, 12.0, 12.0),
             cpu_tex,
-            vec2(38.0, 38.0),
+            vec2(34.0, 34.0),
             "CPU",
             13.0,
             &cpu_model,
@@ -463,7 +462,7 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
             ui,
             layout.band_rect(2, layout.header_y, 12.0, 12.0),
             gpu_tex,
-            vec2(62.0, 38.0),
+            vec2(68.0, 40.0),
             "GPU",
             13.0,
             &gpu_short,
@@ -660,10 +659,11 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
 }
 
 fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
+    let mut custom_drag_update: Option<(String, String, bool, f32)> = None;
     card_frame().show(ui, |ui| {
         ui.set_min_height(322.0);
         ui.horizontal(|ui| {
-            card_header_title(ui, IconKind::Fan, NEON_CYAN, "Cooling (Fans)", 15.0);
+            card_header_title_3d(ui, &app.textures, IconKind::Fan, NEON_CYAN, "Cooling (Fans)", 15.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Curves >").clicked() {
                     app.page = NavPage::Cooling;
@@ -673,11 +673,15 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
         ui.add_space(5.0);
 
         let fan_count = app.snapshot.fans.len();
+        let active_mode = app.config.active_profile().cooling_mode;
+        let is_custom_mode = active_mode == CoolingMode::Custom;
         let live_control_active =
             app.config.enable_fan_control && !app.snapshot.conflicts.fancontrol_running;
         ui.horizontal(|ui| {
             let (state_text, state_col) = if live_control_active && app.snapshot.emergency_cooling {
                 ("Thermal Boost 100%", theme::NEON_RED)
+            } else if live_control_active && is_custom_mode {
+                ("Custom · Drag Bars", NEON_PURPLE)
             } else if live_control_active {
                 ("Auto In Control", NEON_GREEN)
             } else {
@@ -686,7 +690,7 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
             status_pill(ui, &format!("{fan_count} Fans · {state_text}"), state_col);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut mode = app.config.active_profile().cooling_mode;
+                let mut mode = active_mode;
                 let prev = mode;
                 egui::ComboBox::from_id_salt("dash_cooling_mode")
                     .selected_text(mode.label())
@@ -742,16 +746,36 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
             );
         } else {
             // Perfectly aligned 2-column rows of LARGE 60 FPS GPU-rotated studio mockup fans!
-            // Always displays each fan's REAL live hardware PWM % (`current_percent`) and RPM!
+            // In Custom mode every bar becomes a live draggable slider (AIO Pump floored >=65%).
             let fans = app.snapshot.fans.clone();
             for row in fans.chunks(2) {
                 ui.columns(2, |cols| {
                     for (col_idx, fan) in row.iter().enumerate() {
-                        let accent = if fan.is_gpu { NEON_BLUE } else { NEON_CYAN };
-                        let border_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 75);
+                        let is_pump = fan.id == "nct6687d/0";
+                        let accent = if is_custom_mode {
+                            Color32::from_rgb(176, 108, 255)
+                        } else if fan.is_gpu {
+                            NEON_BLUE
+                        } else {
+                            NEON_CYAN
+                        };
+                        let border_col = if is_custom_mode {
+                            Color32::from_rgba_unmultiplied(168, 85, 247, 105)
+                        } else {
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 72)
+                        };
                         let angle = app.fan_angle(&fan.id);
-                        // Real hardware PWM duty % (moves live with actual fan effort, never frozen at unapplied target!)
-                        let live_pct = fan.current_percent.clamp(0.0, 100.0);
+                        let chan_manual = app
+                            .config
+                            .fan_channels
+                            .iter()
+                            .find(|c| c.id == fan.id && c.manual_override)
+                            .map(|c| c.manual_percent);
+                        let display_pct = if is_custom_mode {
+                            chan_manual.unwrap_or(fan.current_percent).clamp(0.0, 100.0)
+                        } else {
+                            fan.current_percent.clamp(0.0, 100.0)
+                        };
 
                         egui::Frame::NONE
                             .fill(Color32::from_rgb(16, 20, 40))
@@ -762,7 +786,6 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
                                 ui.set_min_height(70.0);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    // Studio 60 FPS rotating fan OR crisp 1 Hz radial gauge in Low-GPU / Lite Mode
                                     let (wheel_rect, _) =
                                         ui.allocate_exact_size(vec2(50.0, 50.0), egui::Sense::hover());
                                     if app.config.low_gpu_mode {
@@ -804,7 +827,7 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
                                                     ui.label(
-                                                        RichText::new(format!("{live_pct:.0}%"))
+                                                        RichText::new(format!("{display_pct:.0}%"))
                                                             .size(11.0)
                                                             .strong()
                                                             .color(accent),
@@ -812,14 +835,29 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
                                                 },
                                             );
                                         });
-                                        ui.add_space(3.0);
-                                        paint_fan_duty_bar(
-                                            ui,
-                                            live_pct / 100.0,
-                                            5.0,
-                                            accent,
-                                            NEON_PURPLE,
-                                        );
+                                        ui.add_space(2.0);
+                                        if is_custom_mode && fan.controllable {
+                                            let min_p = if is_pump { 65.0 } else { 0.0 };
+                                            if let Some(new_pct) = interactive_fan_duty_slider(
+                                                ui,
+                                                display_pct,
+                                                min_p,
+                                                5.5,
+                                                NEON_BLUE,
+                                                NEON_PURPLE,
+                                            ) {
+                                                custom_drag_update =
+                                                    Some((fan.id.clone(), fan.label.clone(), is_pump, new_pct));
+                                            }
+                                        } else {
+                                            paint_fan_duty_bar(
+                                                ui,
+                                                display_pct / 100.0,
+                                                5.0,
+                                                accent,
+                                                NEON_PURPLE,
+                                            );
+                                        }
                                     });
                                 });
                             });
@@ -840,14 +878,19 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
                     .gpu_temp_c
                     .map(|t| format!("GPU {t:.0}°C"))
                     .unwrap_or_else(|| "GPU --".into());
-                ui.label(
-                    RichText::new(format!("Live hardware speed · {cpu_t} · {gpu_t}"))
-                        .size(10.0)
-                        .color(TEXT_MUTED),
-                );
+                let footer_note = if is_custom_mode {
+                    format!("Custom mode · Drag any fan bar (AIO Pump min 65%) · {cpu_t} · {gpu_t}")
+                } else {
+                    format!("Live hardware speed · {cpu_t} · {gpu_t}")
+                };
+                ui.label(RichText::new(footer_note).size(10.0).color(TEXT_MUTED));
             });
         }
     });
+
+    if let Some((fan_id, label, is_pump, new_pct)) = custom_drag_update {
+        app.set_custom_fan_duty(&fan_id, &label, is_pump, new_pct);
+    }
 }
 
 fn render_motherboard_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
@@ -856,14 +899,28 @@ fn render_motherboard_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64
 
     card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
-            card_header_title(ui, IconKind::Motherboard, NEON_CYAN, "Motherboard Lighting", 14.5);
+            card_header_title_3d(
+                ui,
+                &app.textures,
+                IconKind::Motherboard,
+                NEON_CYAN,
+                "Motherboard Lighting",
+                14.5,
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mb = &mut app.config.active_profile_mut().motherboard_rgb;
-                if neon_toggle(ui, &mut mb.enabled).changed() {
-                    apply_needed = true;
-                }
-                if ui.small_button("Headers >").clicked() {
+                if ui
+                    .small_button("Headers >")
+                    .on_hover_text("Open full Motherboard RGB headers page")
+                    .clicked()
+                {
                     app.page = NavPage::LightingMotherboard;
+                }
+                let mb = &mut app.config.active_profile_mut().motherboard_rgb;
+                if neon_toggle(ui, &mut mb.enabled)
+                    .on_hover_text("Turn Motherboard RGB lights on or off")
+                    .changed()
+                {
+                    apply_needed = true;
                 }
             });
         });
@@ -957,7 +1014,7 @@ fn render_ram_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
 
     card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
-            card_header_title(ui, IconKind::Ram, NEON_PURPLE, "RAM Lighting", 14.5);
+            card_header_title_3d(ui, &app.textures, IconKind::Ram, NEON_PURPLE, "RAM Lighting", 14.5);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Full >").on_hover_text("Open full RAM RGB page").clicked() {
                     app.page = NavPage::LightingRam;
@@ -969,7 +1026,10 @@ fn render_ram_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                     _ => &mut prof.ram_rgb.enabled,
                 };
                 let prev_power = *power_ref;
-                if neon_toggle(ui, power_ref).changed() {
+                if neon_toggle(ui, power_ref)
+                    .on_hover_text("Turn RAM RGB lights on or off")
+                    .changed()
+                {
                     let new_power = !prev_power;
                     if sync_all || app.selected_ram_stick.is_none() {
                         prof.ram_rgb.enabled = new_power;
@@ -1185,8 +1245,14 @@ fn render_phone_card(app: &mut TotalControlApp, ui: &mut Ui) {
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {
-            let (icon_rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), egui::Sense::hover());
-            paint_icon(ui.painter(), icon_rect, IconKind::Phone, NEON_CYAN);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (icon_rect, _) = ui.allocate_exact_size(vec2(26.0, 26.0), egui::Sense::hover());
+            ui.painter().image(
+                app.textures.nav_phone.id(),
+                icon_rect,
+                egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
             ui.vertical(|ui| {
                 ui.label(RichText::new("Connected Phone").size(10.5).color(TEXT_MUTED));
                 let (status_str, col) = if connected {
@@ -1198,13 +1264,13 @@ fn render_phone_card(app: &mut TotalControlApp, ui: &mut Ui) {
                 };
                 ui.horizontal(|ui| {
                     paint_status_dot(ui, col);
-                    ui.label(RichText::new(status_str).size(11.5).color(col).strong());
+                    ui.label(RichText::new(status_str).size(11.5).color(TEXT_PRIMARY).strong());
                 });
             });
         });
 
         ui.add_space(6.0);
-        // Title + mini glowing phone preview tucked on the right (matching mockup!)
+        // Title + mini glowing phone preview tucked on the right
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(RichText::new("Phone Monitoring").size(15.0).strong().color(TEXT_PRIMARY));
@@ -1221,13 +1287,13 @@ fn render_phone_card(app: &mut TotalControlApp, ui: &mut Ui) {
         });
         ui.add_space(8.0);
 
-        phone_feature_row(ui, IconKind::Chart, NEON_CYAN, "Real-time system stats", running);
+        phone_feature_row_3d(ui, &app.textures, IconKind::Chart, NEON_CYAN, "Real-time system stats", running);
         ui.add_space(5.0);
-        phone_feature_row(ui, IconKind::Fan, NEON_PINK, "Temps, usage & fan speeds", running);
+        phone_feature_row_3d(ui, &app.textures, IconKind::Fan, NEON_PINK, "Temps, usage & fan speeds", running);
         ui.add_space(5.0);
-        phone_feature_row(ui, IconKind::Light, NEON_PURPLE, "Lighting & profile status", running);
+        phone_feature_row_3d(ui, &app.textures, IconKind::Light, NEON_PURPLE, "Lighting & profile status", running);
         ui.add_space(5.0);
-        phone_feature_row(ui, IconKind::Bell, NEON_AMBER, "High-temp alerts", app.config.alerts.enabled);
+        phone_feature_row_3d(ui, &app.textures, IconKind::Shield, NEON_AMBER, "High-temp alerts", app.config.alerts.enabled);
         ui.add_space(10.0);
 
         let btn = egui::Button::new(
@@ -1236,8 +1302,8 @@ fn render_phone_card(app: &mut TotalControlApp, ui: &mut Ui) {
                 .strong()
                 .color(TEXT_PRIMARY),
         )
-        .fill(Color32::from_rgb(28, 38, 78))
-        .stroke(Stroke::new(1.1_f32, BORDER_GLOW_CYAN))
+        .fill(Color32::from_rgb(48, 28, 94))
+        .stroke(Stroke::new(1.1_f32, Color32::from_rgb(164, 108, 248)))
         .corner_radius(CornerRadius::same(10))
         .min_size(vec2(ui.available_width(), 32.0));
 
@@ -1254,9 +1320,9 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
     use crate::ui::charts::{MetricSeries, SERIES_CPU, SERIES_GPU, SERIES_RAM, SERIES_VRAM};
 
     card_frame().show(ui, |ui| {
-        // Header: title + focus badge + sleek segmented time-window selector
+        // Header: 3D sidebar chart icon + title + focus badge + sleek time-window selector
         ui.horizontal(|ui| {
-            card_header_title(ui, IconKind::Chart, SERIES_CPU, "Live Performance", 14.5);
+            card_header_title_3d(ui, &app.textures, IconKind::Chart, SERIES_CPU, "Live Performance", 14.5);
             ui.add_space(10.0);
             if let Some(focus) = app.focused_metric {
                 let clear_btn = egui::Button::new(
@@ -1271,7 +1337,6 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
                     app.focused_metric = None;
                 }
             } else {
-                // Compact legend dots so all 4 traces are instantly identifiable at a glance
                 for m in MetricSeries::ALL {
                     let (dr, _) = ui.allocate_exact_size(vec2(8.0, 10.0), egui::Sense::hover());
                     ui.painter().circle_filled(dr.center(), 3.0, m.color());
@@ -1301,29 +1366,40 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
         ui.add_space(8.0);
         let avail = (ui.available_width() - 2.0).max(520.0);
         let gap = 12.0_f32;
-        let deck_h = 164.0_f32;
-        let tiles_w = (avail * 0.34).clamp(286.0, 356.0).floor();
-        let chart_w = (avail - tiles_w - gap).max(240.0).floor();
+        let deck_h = 184.0_f32;
+        let panel_w = (avail * 0.35).clamp(296.0, 368.0).floor();
+        let chart_w = (avail - panel_w - gap).max(240.0).floor();
 
         let s = &app.snapshot;
         let pts = app.history_window(app.chart_window.seconds(), 90);
         let window_secs = app.chart_window.seconds();
 
+        let [cpu_smooth, ram_smooth, gpu_smooth, vram_smooth] = app.perf_smooth;
         let cpu_pct = s.cpu_usage_pct;
         let gpu_pct = s.gpu_usage_pct.unwrap_or(0.0);
-        let ram_pct = s.ram_usage_pct;
         let vram_pct = s.vram_usage_pct();
 
-        let cpu_sub = s.cpu_temp_c.map(|t| format!("{t:.0}°C")).unwrap_or_else(|| "Active".into());
-        let gpu_sub = match (s.gpu_temp_c, s.gpu_power_w) {
-            (Some(t), Some(w)) => format!("{t:.0}°C · {w:.0} W"),
-            (Some(t), None) => format!("{t:.0}°C"),
+        let cpu_model = s.identity.clean_cpu_name();
+        let logical_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(0);
+        let cpu_meta = match (s.cpu_temp_c, logical_threads) {
+            (Some(t), n) if n > 0 => format!("{n}T · {t:.0}°C"),
+            (Some(t), _) => format!("{t:.0}°C"),
+            (None, n) if n > 0 => format!("{n} Threads"),
             _ => "Active".into(),
         };
-        let ram_sub = format!("{:.1} / {:.0} GB", s.ram_used_gb, s.ram_total_gb);
-        let vram_sub = match (s.vram_used_mb, s.vram_total_mb) {
-            (Some(u), Some(t)) if t > 0.0 => format!("{:.1} / {:.0} GB", u / 1024.0, t / 1024.0),
-            _ => "Dedicated".into(),
+        let ram_readout = format!("{:.1} / {:.1} GB", s.ram_used_gb, s.ram_total_gb);
+        let gpu_model = s
+            .gpu_name
+            .as_deref()
+            .filter(|g| !g.trim().is_empty())
+            .unwrap_or(&s.identity.gpu_name)
+            .replace("NVIDIA GeForce ", "RTX ")
+            .replace("RTX RTX ", "RTX ");
+        let vram_readout = match (s.vram_used_mb, s.vram_total_mb) {
+            (Some(u), Some(t)) if t > 0.0 => format!("{:.1} / {:.1} GB", u / 1024.0, t / 1024.0),
+            _ => format!("{vram_pct:.0}%"),
         };
 
         let mut clicked_series: Option<MetricSeries> = None;
@@ -1337,119 +1413,244 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
             });
             ui.add_space(gap);
 
-            // Right: refined 2x2 interactive glass metric deck (click any card to solo/focus its curve!)
-            ui.allocate_ui_with_layout(
-                vec2(tiles_w, deck_h),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    let row_gap = 8.0_f32;
-                    let col_gap = 8.0_f32;
-                    let tile_h = (deck_h - row_gap) * 0.5;
-                    let tile_w = (tiles_w - col_gap) * 0.5;
-
-                    let cards: [[(MetricSeries, f32, String, Color32); 2]; 2] = [
-                        [
-                            (MetricSeries::Cpu, cpu_pct, cpu_sub, SERIES_CPU),
-                            (MetricSeries::Gpu, gpu_pct, gpu_sub, SERIES_GPU),
-                        ],
-                        [
-                            (MetricSeries::Ram, ram_pct, ram_sub, SERIES_RAM),
-                            (MetricSeries::Vram, vram_pct, vram_sub, SERIES_VRAM),
-                        ],
-                    ];
-
-                    for (r_idx, row) in cards.iter().enumerate() {
-                        if r_idx > 0 {
-                            ui.add_space(row_gap);
-                        }
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = col_gap;
-                            for (series, pct, sub, accent) in row {
-                                let is_focused = app.focused_metric == Some(*series);
-                                let is_dimmed = app.focused_metric.is_some() && !is_focused;
-                                let (rect, resp) = ui.allocate_exact_size(vec2(tile_w, tile_h), egui::Sense::click());
-                                if resp.clicked() {
-                                    clicked_series = Some(*series);
-                                }
-
-                                let p = ui.painter();
-                                let bg = if is_focused {
-                                    Color32::from_rgb(20, 24, 48)
-                                } else if resp.hovered() {
-                                    Color32::from_rgb(16, 21, 41)
-                                } else {
-                                    Color32::from_rgb(12, 16, 32)
-                                };
-                                let border_col = if is_focused {
-                                    *accent
-                                } else if resp.hovered() {
-                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 130)
-                                } else {
-                                    Color32::from_rgb(32, 40, 68)
-                                };
-                                p.rect_filled(rect, CornerRadius::same(10), bg);
-                                p.rect_stroke(
-                                    rect,
-                                    CornerRadius::same(10),
-                                    Stroke::new(if is_focused { 1.35_f32 } else { 1.0_f32 }, border_col),
-                                    egui::StrokeKind::Inside,
-                                );
-
-                                // Subtle top precision accent rail
-                                let bar_alpha = if is_dimmed { 65 } else { 220 };
-                                p.line_segment(
-                                    [pos2(rect.left() + 10.0, rect.top() + 1.4), pos2(rect.right() - 10.0, rect.top() + 1.4)],
-                                    Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), bar_alpha)),
-                                );
-
-                                // Label (top-left) + live sub-stat (top-right)
-                                p.text(
-                                    pos2(rect.left() + 10.0, rect.top() + 15.0),
-                                    egui::Align2::LEFT_CENTER,
-                                    series.label(),
-                                    egui::FontId::proportional(11.0),
-                                    if is_dimmed { TEXT_MUTED } else { *accent },
-                                );
-                                p.text(
-                                    pos2(rect.right() - 10.0, rect.top() + 15.0),
-                                    egui::Align2::RIGHT_CENTER,
-                                    sub,
-                                    egui::FontId::proportional(9.8),
-                                    TEXT_MUTED,
-                                );
-
-                                // Crisp primary percentage readout
-                                p.text(
-                                    pos2(rect.left() + 10.0, rect.center().y + 5.0),
-                                    egui::Align2::LEFT_CENTER,
-                                    format!("{pct:.0}%"),
-                                    egui::FontId::proportional(20.0),
-                                    if is_dimmed { TEXT_SECONDARY } else { TEXT_PRIMARY },
-                                );
-
-                                // Sleek bottom mini usage rail
-                                let track = egui::Rect::from_min_max(
-                                    pos2(rect.left() + 10.0, rect.bottom() - 11.0),
-                                    pos2(rect.right() - 10.0, rect.bottom() - 7.5),
-                                );
-                                p.rect_filled(track, CornerRadius::same(2), Color32::from_rgb(24, 30, 52));
-                                let frac = (pct / 100.0).clamp(0.0, 1.0);
-                                if frac > 0.01 {
-                                    let fill = egui::Rect::from_min_max(
-                                        track.min,
-                                        pos2(track.left() + (track.width() * frac).max(3.0), track.max.y),
-                                    );
-                                    p.rect_filled(
-                                        fill,
-                                        CornerRadius::same(2),
-                                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), bar_alpha),
-                                    );
-                                }
-                            }
-                        });
-                    }
-                },
+            // Right: clean stacked dark-glass System Consumption card (CPU, RAM, GPU + VRAM) with smooth gliding bars
+            let (panel_rect, _) = ui.allocate_exact_size(vec2(panel_w, deck_h), egui::Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(panel_rect, CornerRadius::same(12), Color32::from_rgb(11, 15, 29));
+            let top_sheen = egui::Rect::from_min_max(
+                panel_rect.min,
+                pos2(panel_rect.max.x, panel_rect.top() + 34.0),
             );
+            p.rect_filled(
+                top_sheen,
+                CornerRadius::same(12),
+                Color32::from_rgba_unmultiplied(168, 132, 255, 9),
+            );
+            p.rect_stroke(
+                panel_rect,
+                CornerRadius::same(12),
+                Stroke::new(1.0_f32, Color32::from_rgb(34, 42, 72)),
+                egui::StrokeKind::Inside,
+            );
+
+            let inner = panel_rect.shrink2(vec2(12.0, 9.0));
+            let mut list_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(inner)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            list_ui.set_width(inner.width());
+            list_ui.spacing_mut().item_spacing.y = 0.0;
+
+            let paint_smooth_bar = |painter: &egui::Painter, rect: egui::Rect, pct: f32, col: Color32, dimmed: bool| {
+                let r = CornerRadius::same((rect.height() * 0.5).max(2.0) as u8);
+                painter.rect_filled(rect, r, Color32::from_rgb(24, 30, 52));
+                let frac = (pct / 100.0).clamp(0.0, 1.0);
+                if frac > 0.005 {
+                    let fill_w = (rect.width() * frac).max(rect.height());
+                    let fill_rect = egui::Rect::from_min_max(
+                        rect.min,
+                        pos2((rect.left() + fill_w).min(rect.right()), rect.bottom()),
+                    );
+                    let alpha = if dimmed { 70 } else { 235 };
+                    painter.rect_filled(
+                        fill_rect,
+                        r,
+                        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha),
+                    );
+                }
+            };
+
+            // --- Row 1: CPU ---
+            {
+                let is_focused = app.focused_metric == Some(MetricSeries::Cpu);
+                let is_dimmed = app.focused_metric.is_some() && !is_focused;
+                let (row_rect, resp) =
+                    list_ui.allocate_exact_size(vec2(inner.width(), 48.0), egui::Sense::click());
+                if resp.clicked() {
+                    clicked_series = Some(MetricSeries::Cpu);
+                }
+                let rp = list_ui.painter();
+                if is_focused || resp.hovered() {
+                    rp.rect_filled(
+                        row_rect.expand2(vec2(5.0, 1.0)),
+                        CornerRadius::same(8),
+                        Color32::from_rgba_unmultiplied(SERIES_CPU.r(), SERIES_CPU.g(), SERIES_CPU.b(), if is_focused { 22 } else { 11 }),
+                    );
+                }
+                let icon_r = egui::Rect::from_min_size(pos2(row_rect.left(), row_rect.top() + 1.0), vec2(15.0, 15.0));
+                paint_icon(rp, icon_r, IconKind::Cpu, if is_dimmed { TEXT_MUTED } else { SERIES_CPU });
+                rp.text(
+                    pos2(row_rect.left() + 21.0, row_rect.top() + 8.5),
+                    egui::Align2::LEFT_CENTER,
+                    "CPU",
+                    egui::FontId::proportional(12.5),
+                    if is_dimmed { TEXT_SECONDARY } else { TEXT_PRIMARY },
+                );
+                rp.text(
+                    pos2(row_rect.right(), row_rect.top() + 8.5),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{cpu_pct:.0}%"),
+                    egui::FontId::proportional(12.5),
+                    if is_dimmed { TEXT_MUTED } else { TEXT_PRIMARY },
+                );
+                rp.text(
+                    pos2(row_rect.left(), row_rect.top() + 25.0),
+                    egui::Align2::LEFT_CENTER,
+                    &cpu_model,
+                    egui::FontId::proportional(10.0),
+                    TEXT_MUTED,
+                );
+                rp.text(
+                    pos2(row_rect.right(), row_rect.top() + 25.0),
+                    egui::Align2::RIGHT_CENTER,
+                    &cpu_meta,
+                    egui::FontId::proportional(10.0),
+                    TEXT_SECONDARY,
+                );
+                let bar_r = egui::Rect::from_min_max(
+                    pos2(row_rect.left(), row_rect.bottom() - 7.0),
+                    pos2(row_rect.right(), row_rect.bottom() - 2.0),
+                );
+                paint_smooth_bar(rp, bar_r, cpu_smooth, SERIES_CPU, is_dimmed);
+            }
+
+            list_ui.add_space(6.0);
+
+            // --- Row 2: RAM ---
+            {
+                let is_focused = app.focused_metric == Some(MetricSeries::Ram);
+                let is_dimmed = app.focused_metric.is_some() && !is_focused;
+                let (row_rect, resp) =
+                    list_ui.allocate_exact_size(vec2(inner.width(), 34.0), egui::Sense::click());
+                if resp.clicked() {
+                    clicked_series = Some(MetricSeries::Ram);
+                }
+                let rp = list_ui.painter();
+                if is_focused || resp.hovered() {
+                    rp.rect_filled(
+                        row_rect.expand2(vec2(5.0, 1.0)),
+                        CornerRadius::same(8),
+                        Color32::from_rgba_unmultiplied(SERIES_RAM.r(), SERIES_RAM.g(), SERIES_RAM.b(), if is_focused { 22 } else { 11 }),
+                    );
+                }
+                let icon_r = egui::Rect::from_min_size(pos2(row_rect.left(), row_rect.top() + 2.0), vec2(15.0, 15.0));
+                paint_icon(rp, icon_r, IconKind::Ram, if is_dimmed { TEXT_MUTED } else { SERIES_RAM });
+                rp.text(
+                    pos2(row_rect.left() + 21.0, row_rect.top() + 9.5),
+                    egui::Align2::LEFT_CENTER,
+                    "RAM",
+                    egui::FontId::proportional(12.5),
+                    if is_dimmed { TEXT_SECONDARY } else { TEXT_PRIMARY },
+                );
+                rp.text(
+                    pos2(row_rect.right(), row_rect.top() + 9.5),
+                    egui::Align2::RIGHT_CENTER,
+                    &ram_readout,
+                    egui::FontId::proportional(11.5),
+                    if is_dimmed { TEXT_MUTED } else { TEXT_SECONDARY },
+                );
+                let bar_r = egui::Rect::from_min_max(
+                    pos2(row_rect.left(), row_rect.bottom() - 7.0),
+                    pos2(row_rect.right(), row_rect.bottom() - 2.0),
+                );
+                paint_smooth_bar(rp, bar_r, ram_smooth, SERIES_RAM, is_dimmed);
+            }
+
+            list_ui.add_space(6.0);
+
+            // --- Row 3: GPU + nested smooth VRAM bar ---
+            {
+                let gpu_focused = app.focused_metric == Some(MetricSeries::Gpu);
+                let vram_focused = app.focused_metric == Some(MetricSeries::Vram);
+                let gpu_dimmed = app.focused_metric.is_some() && !gpu_focused;
+                let vram_dimmed = app.focused_metric.is_some() && !vram_focused;
+
+                let (gpu_rect, gpu_resp) =
+                    list_ui.allocate_exact_size(vec2(inner.width(), 47.0), egui::Sense::click());
+                if gpu_resp.clicked() {
+                    clicked_series = Some(MetricSeries::Gpu);
+                }
+                let rp = list_ui.painter();
+                if gpu_focused || gpu_resp.hovered() {
+                    rp.rect_filled(
+                        gpu_rect.expand2(vec2(5.0, 1.0)),
+                        CornerRadius::same(8),
+                        Color32::from_rgba_unmultiplied(SERIES_GPU.r(), SERIES_GPU.g(), SERIES_GPU.b(), if gpu_focused { 22 } else { 11 }),
+                    );
+                }
+                let icon_r = egui::Rect::from_min_size(pos2(gpu_rect.left(), gpu_rect.top() + 1.0), vec2(15.0, 15.0));
+                paint_icon(rp, icon_r, IconKind::Gpu, if gpu_dimmed { TEXT_MUTED } else { SERIES_GPU });
+                rp.text(
+                    pos2(gpu_rect.left() + 21.0, gpu_rect.top() + 8.5),
+                    egui::Align2::LEFT_CENTER,
+                    "GPU",
+                    egui::FontId::proportional(12.5),
+                    if gpu_dimmed { TEXT_SECONDARY } else { TEXT_PRIMARY },
+                );
+                rp.text(
+                    pos2(gpu_rect.right(), gpu_rect.top() + 8.5),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{gpu_pct:.0}%"),
+                    egui::FontId::proportional(12.5),
+                    if gpu_dimmed { TEXT_MUTED } else { TEXT_PRIMARY },
+                );
+                rp.text(
+                    pos2(gpu_rect.left(), gpu_rect.top() + 25.0),
+                    egui::Align2::LEFT_CENTER,
+                    &gpu_model,
+                    egui::FontId::proportional(10.0),
+                    TEXT_MUTED,
+                );
+                rp.text(
+                    pos2(gpu_rect.right(), gpu_rect.top() + 25.0),
+                    egui::Align2::RIGHT_CENTER,
+                    &vram_readout,
+                    egui::FontId::proportional(10.0),
+                    TEXT_SECONDARY,
+                );
+                let gpu_bar = egui::Rect::from_min_max(
+                    pos2(gpu_rect.left(), gpu_rect.bottom() - 7.0),
+                    pos2(gpu_rect.right(), gpu_rect.bottom() - 2.0),
+                );
+                paint_smooth_bar(rp, gpu_bar, gpu_smooth, SERIES_GPU, gpu_dimmed);
+
+                list_ui.add_space(4.0);
+
+                // Slim clickable VRAM sub-bar nested cleanly beneath GPU
+                let (vram_rect, vram_resp) =
+                    list_ui.allocate_exact_size(vec2(inner.width(), 18.0), egui::Sense::click());
+                if vram_resp.clicked() {
+                    clicked_series = Some(MetricSeries::Vram);
+                }
+                let vp = list_ui.painter();
+                if vram_focused || vram_resp.hovered() {
+                    vp.rect_filled(
+                        vram_rect.expand2(vec2(5.0, 0.0)),
+                        CornerRadius::same(6),
+                        Color32::from_rgba_unmultiplied(SERIES_VRAM.r(), SERIES_VRAM.g(), SERIES_VRAM.b(), if vram_focused { 22 } else { 11 }),
+                    );
+                }
+                vp.text(
+                    pos2(vram_rect.left(), vram_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "VRAM",
+                    egui::FontId::proportional(9.5),
+                    if vram_dimmed { TEXT_MUTED } else { SERIES_VRAM },
+                );
+                vp.text(
+                    pos2(vram_rect.right(), vram_rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{vram_pct:.0}%"),
+                    egui::FontId::proportional(9.5),
+                    if vram_dimmed { TEXT_MUTED } else { TEXT_SECONDARY },
+                );
+                let vram_bar = egui::Rect::from_min_max(
+                    pos2(vram_rect.left() + 36.0, vram_rect.center().y - 2.0),
+                    pos2(vram_rect.right() - 32.0, vram_rect.center().y + 2.0),
+                );
+                paint_smooth_bar(vp, vram_bar, vram_smooth, SERIES_VRAM, vram_dimmed);
+            }
         });
 
         if let Some(sel) = clicked_series {
@@ -1553,8 +1754,8 @@ mod tests {
             let _ = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let cases = [
-                        (1, vec2(38.0, 38.0), "CPU", 13.0, "Intel Core i7-14700KF"),
-                        (2, vec2(62.0, 38.0), "GPU", 13.0, "GeForce RTX 4070 Ti SUPER"),
+                        (1, vec2(34.0, 34.0), "CPU", 13.0, "Intel Core i7-14700KF"),
+                        (2, vec2(68.0, 40.0), "GPU", 13.0, "GeForce RTX 4070 Ti SUPER"),
                         (3, vec2(48.0, 34.0), "RAM", 13.0, "64 GB (2 x 32 GB) · DDR5-6000"),
                         (4, vec2(40.0, 40.0), "Motherboard & BIOS", 12.2, "MSI PRO B760M-A WIFI"),
                     ];

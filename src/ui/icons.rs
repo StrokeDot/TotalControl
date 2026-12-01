@@ -36,6 +36,7 @@ pub enum IconKind {
     Shield,
     Profiles,
     Settings,
+    #[allow(dead_code)]
     Bell,
     CheckCircle,
     ChevronDown,
