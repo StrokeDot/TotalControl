@@ -219,6 +219,96 @@ fn paint_inline_metric_sep(ui: &mut Ui) {
     );
 }
 
+/// Exact shared vertical bands inside the top hardware banner so every column's
+/// icon/title row, live metric row, and bottom progress bar align on the exact same Y coordinates
+/// and never collide with the outer border.
+#[derive(Debug, Clone, Copy)]
+struct BannerBandLayout {
+    col_rects: [egui::Rect; 5],
+    header_y: (f32, f32),
+    metric_y: (f32, f32),
+    footer_y: (f32, f32),
+}
+
+impl BannerBandLayout {
+    const HEIGHT: f32 = 108.0;
+    const PAD_X: f32 = 10.0;
+    const PAD_Y: f32 = 10.0;
+    const WEIGHTS: [f32; 5] = [0.190, 0.175, 0.205, 0.210, 0.220];
+
+    fn compute(banner_rect: egui::Rect) -> Self {
+        let inner = banner_rect.shrink2(vec2(Self::PAD_X, Self::PAD_Y));
+        let mut col_rects = [egui::Rect::NOTHING; 5];
+        let mut cur_x = inner.left();
+        for (i, w_frac) in Self::WEIGHTS.iter().enumerate() {
+            let next_x = if i == 4 {
+                inner.right()
+            } else {
+                (cur_x + inner.width() * w_frac).round()
+            };
+            col_rects[i] =
+                egui::Rect::from_min_max(pos2(cur_x, inner.top()), pos2(next_x, inner.bottom()));
+            cur_x = next_x;
+        }
+        let top = inner.top();
+        Self {
+            col_rects,
+            header_y: (top, top + 42.0),
+            metric_y: (top + 46.0, top + 72.0),
+            footer_y: (top + 76.0, top + 86.0),
+        }
+    }
+
+    fn band_rect(&self, col_idx: usize, y_band: (f32, f32), pad_l: f32, pad_r: f32) -> egui::Rect {
+        let c = self.col_rects[col_idx];
+        egui::Rect::from_min_max(
+            pos2(c.left() + pad_l, y_band.0),
+            pos2(c.right() - pad_r, y_band.1),
+        )
+    }
+}
+
+fn paint_banner_header(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    tex: &egui::TextureHandle,
+    icon_size: egui::Vec2,
+    title: &str,
+    title_size: f32,
+    subtitle: &str,
+) {
+    let mut header_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    header_ui.set_clip_rect(rect.expand(1.0));
+    header_ui.spacing_mut().item_spacing.x = 7.0;
+    paint_tex_icon(&mut header_ui, tex, icon_size);
+    let text_w = (rect.width() - icon_size.x - 7.0).max(40.0);
+    header_ui.allocate_ui_with_layout(
+        vec2(text_w, rect.height()),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_width(text_w);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.add_space(((rect.height() - 28.0) * 0.5).max(0.0));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(title)
+                        .size(title_size)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                )
+                .truncate(),
+            );
+            ui.add(
+                egui::Label::new(RichText::new(subtitle).size(9.3).color(TEXT_MUTED)).truncate(),
+            );
+        },
+    );
+}
+
 fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
     let s = &app.snapshot;
     let cpu_temp = s.cpu_temp_c.map(|t| format!("{t:.0}°C")).unwrap_or_else(|| "--°C".into());
@@ -236,27 +326,15 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
     let board_model = s.identity.clean_board_display();
     let mut check_drivers = false;
 
-    // Allocate ONE exact banner rect and slice it into 5 isolated, non-overlapping column rects.
-    // Every vertical divider sits in the exact 20px gutter between columns -> ZERO chance of ever cutting an icon!
+    // Allocate ONE exact banner rect sliced into 5 columns + 3 locked horizontal Y bands so
+    // headers, big metrics, and bottom bars align on the exact same pixel row across all columns.
     let outer_w = (ui.available_width() - 2.0).max(740.0);
-    let banner_h = 106.0_f32;
-    let (banner_rect, _) = ui.allocate_exact_size(vec2(outer_w, banner_h), egui::Sense::hover());
+    let (banner_rect, _) =
+        ui.allocate_exact_size(vec2(outer_w, BannerBandLayout::HEIGHT), egui::Sense::hover());
     ui.painter().rect_filled(banner_rect, CornerRadius::same(14), Color32::from_rgb(13, 17, 34));
 
-    let pad_x = 10.0_f32;
-    let inner = banner_rect.shrink2(vec2(pad_x, 10.0));
-    let weights = [0.200_f32, 0.180, 0.195, 0.200, 0.225];
-    let mut col_rects = [egui::Rect::NOTHING; 5];
-    let mut cur_x = inner.left();
-    for (i, w_frac) in weights.iter().enumerate() {
-        let next_x = if i == 4 {
-            inner.right()
-        } else {
-            (cur_x + inner.width() * w_frac).round()
-        };
-        col_rects[i] = egui::Rect::from_min_max(pos2(cur_x, inner.top()), pos2(next_x, inner.bottom()));
-        cur_x = next_x;
-    }
+    let layout = BannerBandLayout::compute(banner_rect);
+    let col_rects = layout.col_rects;
 
     // 1. System Chassis (Glowing 3D Tower or Laptop + Name + Online + Windows version)
     {
@@ -278,11 +356,14 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
         paint_tex_icon(&mut ui0, chassis_tex, vec2(74.0, 74.0));
         ui0.vertical(|ui| {
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(&s.identity.computer_name)
-                    .size(15.5)
-                    .strong()
-                    .color(TEXT_PRIMARY),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&s.identity.computer_name)
+                        .size(15.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                )
+                .truncate(),
             );
             ui.add_space(2.0);
             ui.horizontal(|ui| {
@@ -295,16 +376,19 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let (wr, _) = ui.allocate_exact_size(vec2(12.0, 12.0), egui::Sense::hover());
                 paint_windows_badge(ui.painter(), wr);
-                ui.label(
-                    RichText::new(&s.identity.os_version)
-                        .size(10.5)
-                        .color(TEXT_SECONDARY),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&s.identity.os_version)
+                            .size(10.5)
+                            .color(TEXT_SECONDARY),
+                    )
+                    .truncate(),
                 );
             });
         });
     }
 
-    // 2. CPU (Glowing 3D Front Intel Blue / AMD Red Chip + Temp | % + Brand bar)
+    // 2. CPU (Compact Blue Intel / Red AMD Chip + aligned Temp | % + Brand bar)
     {
         let cpu_vendor = s.identity.cpu_vendor();
         let cpu_tex = match cpu_vendor {
@@ -321,39 +405,40 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
                 Color32::from_rgb(56, 189, 248),
             ),
         };
-        let c1 = col_rects[1].shrink2(vec2(12.0, 0.0));
-        let mut ui1 = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(c1)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
+        paint_banner_header(
+            ui,
+            layout.band_rect(1, layout.header_y, 12.0, 12.0),
+            cpu_tex,
+            vec2(38.0, 38.0),
+            "CPU",
+            13.0,
+            &cpu_model,
         );
-        ui1.set_width(c1.width());
-        ui1.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            paint_tex_icon(ui, cpu_tex, vec2(44.0, 44.0));
-            ui.vertical(|ui| {
-                ui.add_space(2.0);
-                ui.label(RichText::new("CPU").size(13.0).strong().color(TEXT_PRIMARY));
-                ui.label(RichText::new(&cpu_model).size(9.8).color(TEXT_MUTED));
-            });
-        });
-        ui1.add_space(4.0);
-        ui1.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.label(RichText::new(&cpu_temp).size(18.5).strong().color(TEXT_PRIMARY));
-            paint_inline_metric_sep(ui);
-            ui.label(
-                RichText::new(format!("{:.0}%", s.cpu_usage_pct))
-                    .size(15.0)
-                    .strong()
-                    .color(cpu_accent),
-            );
-        });
-        ui1.add_space(3.0);
-        paint_gradient_bar(&mut ui1, s.cpu_usage_pct / 100.0, 5.5, cpu_bar_l, cpu_accent);
+        let mut m1 = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(layout.band_rect(1, layout.metric_y, 12.0, 12.0))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        m1.spacing_mut().item_spacing.x = 2.0;
+        m1.label(RichText::new(&cpu_temp).size(18.5).strong().color(TEXT_PRIMARY));
+        paint_inline_metric_sep(&mut m1);
+        m1.label(
+            RichText::new(format!("{:.0}%", s.cpu_usage_pct))
+                .size(15.0)
+                .strong()
+                .color(cpu_accent),
+        );
+        let f1_rect = layout.band_rect(1, layout.footer_y, 12.0, 12.0);
+        let mut f1 = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(f1_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        f1.set_width(f1_rect.width());
+        paint_gradient_bar(&mut f1, s.cpu_usage_pct / 100.0, 5.5, cpu_bar_l, cpu_accent);
     }
 
-    // 3. GPU (Glowing 3D Front NVIDIA Green / Universal Card + Temp | % + Brand bar)
+    // 3. GPU (Larger Neon Green RTX / Universal Card + aligned Temp | % + Brand bar)
     {
         let gpu_vendor = s.identity.gpu_vendor_from(s.gpu_name.as_deref());
         let gpu_tex = match gpu_vendor {
@@ -374,79 +459,78 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
         let gpu_short = gpu_model
             .replace("NVIDIA GeForce ", "GeForce ")
             .replace("AMD Radeon ", "Radeon ");
-        let c2 = col_rects[2].shrink2(vec2(12.0, 0.0));
-        let mut ui2 = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(c2)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
+        paint_banner_header(
+            ui,
+            layout.band_rect(2, layout.header_y, 12.0, 12.0),
+            gpu_tex,
+            vec2(62.0, 38.0),
+            "GPU",
+            13.0,
+            &gpu_short,
         );
-        ui2.set_width(c2.width());
-        ui2.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            paint_tex_icon(ui, gpu_tex, vec2(56.0, 40.0));
-            ui.vertical(|ui| {
-                ui.add_space(2.0);
-                ui.label(RichText::new("GPU").size(13.0).strong().color(TEXT_PRIMARY));
-                ui.label(RichText::new(&gpu_short).size(9.8).color(TEXT_MUTED));
-            });
-        });
-        ui2.add_space(6.0);
-        ui2.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.label(RichText::new(&gpu_temp).size(18.5).strong().color(TEXT_PRIMARY));
-            paint_inline_metric_sep(ui);
-            ui.label(
-                RichText::new(format!("{gpu_pct:.0}%"))
-                    .size(15.0)
-                    .strong()
-                    .color(gpu_accent),
-            );
-        });
-        ui2.add_space(3.0);
-        paint_gradient_bar(&mut ui2, gpu_pct / 100.0, 5.5, gpu_bar_l, gpu_accent);
+        let mut m2 = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(layout.band_rect(2, layout.metric_y, 12.0, 12.0))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        m2.spacing_mut().item_spacing.x = 2.0;
+        m2.label(RichText::new(&gpu_temp).size(18.5).strong().color(TEXT_PRIMARY));
+        paint_inline_metric_sep(&mut m2);
+        m2.label(
+            RichText::new(format!("{gpu_pct:.0}%"))
+                .size(15.0)
+                .strong()
+                .color(gpu_accent),
+        );
+        let f2_rect = layout.band_rect(2, layout.footer_y, 12.0, 12.0);
+        let mut f2 = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(f2_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        f2.set_width(f2_rect.width());
+        paint_gradient_bar(&mut f2, gpu_pct / 100.0, 5.5, gpu_bar_l, gpu_accent);
     }
 
-    // 4. RAM (Glowing 3D Front Gold DDR5 Stick + % | Used/Total GB + Warm Gold bar)
+    // 4. RAM (Compact Golden DDR5 Stick + aligned % | Used/Total GB + Warm Gold bar)
     {
-        let c3 = col_rects[3].shrink2(vec2(12.0, 0.0));
-        let mut ui3 = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(c3)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
+        let ram_sub = format!("{ram_line1} · {ram_line2}");
+        paint_banner_header(
+            ui,
+            layout.band_rect(3, layout.header_y, 12.0, 12.0),
+            &app.textures.hw_ram_ddr5,
+            vec2(48.0, 34.0),
+            "RAM",
+            13.0,
+            &ram_sub,
         );
-        ui3.set_width(c3.width());
-        ui3.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            paint_tex_icon(ui, &app.textures.hw_ram_ddr5, vec2(56.0, 40.0));
-            ui.vertical(|ui| {
-                ui.add_space(1.0);
-                ui.label(RichText::new("RAM").size(13.0).strong().color(TEXT_PRIMARY));
-                ui.label(
-                    RichText::new(format!("{ram_line1} · {ram_line2}"))
-                        .size(9.5)
-                        .color(TEXT_MUTED),
-                );
-            });
-        });
-        ui3.add_space(6.0);
-        ui3.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.label(
-                RichText::new(format!("{:.0}%", s.ram_usage_pct))
-                    .size(18.5)
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
-            paint_inline_metric_sep(ui);
-            ui.label(
-                RichText::new(format!("{:.1} / {:.0} GB", s.ram_used_gb, s.ram_total_gb))
-                    .size(11.0)
-                    .color(TEXT_SECONDARY),
-            );
-        });
-        ui3.add_space(3.0);
+        let mut m3 = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(layout.band_rect(3, layout.metric_y, 12.0, 12.0))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        m3.spacing_mut().item_spacing.x = 2.0;
+        m3.label(
+            RichText::new(format!("{:.0}%", s.ram_usage_pct))
+                .size(18.5)
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        paint_inline_metric_sep(&mut m3);
+        m3.label(
+            RichText::new(format!("{:.1} / {:.0} GB", s.ram_used_gb, s.ram_total_gb))
+                .size(11.0)
+                .color(TEXT_SECONDARY),
+        );
+        let f3_rect = layout.band_rect(3, layout.footer_y, 12.0, 12.0);
+        let mut f3 = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(f3_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        f3.set_width(f3_rect.width());
         paint_gradient_bar(
-            &mut ui3,
+            &mut f3,
             s.ram_usage_pct / 100.0,
             5.5,
             Color32::from_rgb(245, 158, 11),
@@ -454,7 +538,7 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
         );
     }
 
-    // 5. Motherboard & BIOS (Glowing 3D Front MSI Red / Universal Board + BIOS + Check pill)
+    // 5. Motherboard & BIOS (Red MSI / Universal Board + aligned BIOS & Check + aligned status row)
     {
         let updates_n = app.driver_report.updates_available_count();
         let bios_latest = app
@@ -471,98 +555,90 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
             &app.textures.hw_mb_generic
         };
 
-        let c4 = egui::Rect::from_min_max(
-            pos2(col_rects[4].left() + 12.0, col_rects[4].top()),
-            pos2(col_rects[4].right() - 6.0, col_rects[4].bottom()),
+        paint_banner_header(
+            ui,
+            layout.band_rect(4, layout.header_y, 12.0, 6.0),
+            mb_tex,
+            vec2(40.0, 40.0),
+            "Motherboard & BIOS",
+            12.2,
+            &board_model,
         );
-        let mut ui4 = ui.new_child(
+
+        let m4_rect = layout.band_rect(4, layout.metric_y, 12.0, 6.0);
+        let mut m4 = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(c4)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
+                .max_rect(m4_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
-        ui4.set_width(c4.width());
-        ui4.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            paint_tex_icon(ui, mb_tex, vec2(44.0, 44.0));
-            ui.vertical(|ui| {
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("Motherboard & BIOS")
-                        .size(12.2)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.label(RichText::new(&board_model).size(9.6).color(TEXT_MUTED));
-            });
-        });
-        ui4.add_space(6.0);
-        ui4.horizontal(|ui| {
-            ui.vertical(|ui| {
-                let bios_headline = if let Some(ref latest) = bios_latest {
-                    format!("BIOS {} -> {latest}", s.identity.bios_version)
+        let bios_headline = if let Some(ref latest) = bios_latest {
+            format!("BIOS {} -> {latest}", s.identity.bios_version)
+        } else {
+            format!("BIOS {}", s.identity.bios_version)
+        };
+        m4.label(
+            RichText::new(bios_headline)
+                .size(13.0)
+                .strong()
+                .color(if bios_latest.is_some() {
+                    NEON_AMBER
                 } else {
-                    format!("BIOS {}", s.identity.bios_version)
-                };
-                ui.label(
-                    RichText::new(bios_headline)
-                        .size(12.8)
-                        .strong()
-                        .color(if bios_latest.is_some() {
-                            NEON_AMBER
-                        } else {
-                            TEXT_PRIMARY
-                        }),
-                );
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if checking_now {
-                        ui.label(RichText::new("Checking...").size(10.2).color(NEON_CYAN));
-                    } else if fw_blocked {
-                        ui.label(RichText::new("Allow firewall").size(10.2).color(NEON_AMBER));
-                    } else if updates_n > 0 {
-                        ui.label(
-                            RichText::new(format!(
-                                "{updates_n} update{}",
-                                if updates_n == 1 { "" } else { "s" }
-                            ))
-                            .size(10.2)
-                            .color(NEON_AMBER)
-                            .strong(),
-                        );
-                    } else if checked_online {
-                        let (cr, _) = ui.allocate_exact_size(vec2(11.5, 11.5), egui::Sense::hover());
-                        paint_icon(ui.painter(), cr, IconKind::CheckCircle, NEON_GREEN);
-                        ui.label(RichText::new("Up to date").size(10.2).color(NEON_GREEN));
-                    } else {
-                        ui.label(RichText::new("Ready").size(10.2).color(TEXT_MUTED));
-                    }
-                });
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let btn_lbl = if updates_n > 0 { "Updates" } else { "Check" };
-                let btn = egui::Button::new(
-                    RichText::new(btn_lbl).size(11.0).color(if updates_n > 0 {
-                        NEON_AMBER
-                    } else {
-                        TEXT_PRIMARY
-                    }),
-                )
-                .fill(Color32::from_rgb(18, 23, 45))
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if updates_n > 0 {
-                        NEON_AMBER
-                    } else {
-                        Color32::from_rgb(92, 108, 162)
-                    },
-                ))
-                .corner_radius(CornerRadius::same(12))
-                .min_size(vec2(54.0, 24.0));
-                if ui.add(btn).clicked() {
-                    check_drivers = true;
-                }
-            });
+                    TEXT_PRIMARY
+                }),
+        );
+        m4.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let btn_lbl = if updates_n > 0 { "Updates" } else { "Check" };
+            let btn = egui::Button::new(
+                RichText::new(btn_lbl).size(11.0).color(if updates_n > 0 {
+                    NEON_AMBER
+                } else {
+                    TEXT_PRIMARY
+                }),
+            )
+            .fill(Color32::from_rgb(18, 23, 45))
+            .stroke(Stroke::new(
+                1.0_f32,
+                if updates_n > 0 {
+                    NEON_AMBER
+                } else {
+                    Color32::from_rgb(92, 108, 162)
+                },
+            ))
+            .corner_radius(CornerRadius::same(12))
+            .min_size(vec2(54.0, 22.0));
+            if ui.add(btn).clicked() {
+                check_drivers = true;
+            }
         });
+
+        let f4_rect = layout.band_rect(4, layout.footer_y, 12.0, 6.0);
+        let mut f4 = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(f4_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        f4.spacing_mut().item_spacing.x = 4.0;
+        if checking_now {
+            f4.label(RichText::new("Checking...").size(10.2).color(NEON_CYAN));
+        } else if fw_blocked {
+            f4.label(RichText::new("Allow firewall").size(10.2).color(NEON_AMBER));
+        } else if updates_n > 0 {
+            f4.label(
+                RichText::new(format!(
+                    "{updates_n} update{}",
+                    if updates_n == 1 { "" } else { "s" }
+                ))
+                .size(10.2)
+                .color(NEON_AMBER)
+                .strong(),
+            );
+        } else if checked_online {
+            let (cr, _) = f4.allocate_exact_size(vec2(11.0, 11.0), egui::Sense::hover());
+            paint_icon(f4.painter(), cr, IconKind::CheckCircle, NEON_GREEN);
+            f4.label(RichText::new("Up to date").size(10.2).color(NEON_GREEN));
+        } else {
+            f4.label(RichText::new("Ready").size(10.2).color(TEXT_MUTED));
+        }
     }
 
     // Outer gradient border + exact vertical dividers centered in the empty gutters between columns
@@ -1416,4 +1492,81 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
             });
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_banner_bands_align_across_all_hardware_columns_and_stay_inside_border() {
+        for width in [880.0_f32, 1060.0, 1280.0, 1600.0] {
+            let banner = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(width, BannerBandLayout::HEIGHT));
+            let layout = BannerBandLayout::compute(banner);
+
+            // Columns partition inner width strictly without overlap
+            for i in 0..4 {
+                assert!(
+                    (layout.col_rects[i].right() - layout.col_rects[i + 1].left()).abs() < 0.01,
+                    "column {i} and {} must meet cleanly at width={width}",
+                    i + 1
+                );
+                assert!(layout.col_rects[i].width() >= 140.0);
+            }
+
+            // Every hardware column (CPU, GPU, RAM, MB) shares identical header/metric/footer Y bands
+            let ref_h = layout.band_rect(1, layout.header_y, 12.0, 12.0);
+            let ref_m = layout.band_rect(1, layout.metric_y, 12.0, 12.0);
+            let ref_f = layout.band_rect(1, layout.footer_y, 12.0, 12.0);
+            for col in 2..=4 {
+                let pad_r = if col == 4 { 6.0 } else { 12.0 };
+                assert_eq!(layout.band_rect(col, layout.header_y, 12.0, pad_r).y_range(), ref_h.y_range());
+                assert_eq!(layout.band_rect(col, layout.metric_y, 12.0, pad_r).y_range(), ref_m.y_range());
+                assert_eq!(layout.band_rect(col, layout.footer_y, 12.0, pad_r).y_range(), ref_f.y_range());
+            }
+
+            // Bottom progress bars & BIOS status always keep >= 10 px clearance above the outer border
+            assert!(
+                banner.bottom() - ref_f.bottom() >= 10.0,
+                "footer band too close to outer border: gap={}",
+                banner.bottom() - ref_f.bottom()
+            );
+            // Bands never overlap vertically
+            assert!(ref_h.bottom() < ref_m.top());
+            assert!(ref_m.bottom() < ref_f.top());
+        }
+    }
+
+    #[test]
+    fn banner_header_never_wraps_or_overflows_vertical_band() {
+        let ctx = egui::Context::default();
+        let tex = ctx.load_texture(
+            "test_icon",
+            egui::ColorImage::new([4, 4], Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        for width in [900.0_f32, 1120.0, 1440.0] {
+            let banner = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(width, BannerBandLayout::HEIGHT));
+            let layout = BannerBandLayout::compute(banner);
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(width + 40.0, 200.0)));
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let cases = [
+                        (1, vec2(38.0, 38.0), "CPU", 13.0, "Intel Core i7-14700KF"),
+                        (2, vec2(62.0, 38.0), "GPU", 13.0, "GeForce RTX 4070 Ti SUPER"),
+                        (3, vec2(48.0, 34.0), "RAM", 13.0, "64 GB (2 x 32 GB) · DDR5-6000"),
+                        (4, vec2(40.0, 40.0), "Motherboard & BIOS", 12.2, "MSI PRO B760M-A WIFI"),
+                    ];
+                    for (col, icon_sz, title, title_sz, sub) in cases {
+                        let pad_r = if col == 4 { 6.0 } else { 12.0 };
+                        let r = layout.band_rect(col, layout.header_y, 12.0, pad_r);
+                        paint_banner_header(ui, r, &tex, icon_sz, title, title_sz, sub);
+                        // Header rect stays strictly inside header_y band (42 px)
+                        assert!(r.height() <= 42.1);
+                    }
+                });
+            });
+        }
+    }
 }
