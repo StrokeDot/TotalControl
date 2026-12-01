@@ -312,7 +312,14 @@ pub fn render_lighting_page(app: &mut TotalControlApp, ui: &mut Ui, is_motherboa
             if is_motherboard {
                 let preview_cfg = app.config.active_profile().motherboard_rgb.clone();
                 let (rect, _) = ui.allocate_exact_size(vec2(260.0, 224.0), egui::Sense::hover());
-                paint_motherboard_preview(ui.painter(), rect, &preview_cfg, time, &app.textures.motherboard_msi);
+                paint_motherboard_preview(
+                    ui.painter(),
+                    rect,
+                    &preview_cfg,
+                    time,
+                    &app.textures.motherboard_msi,
+                    &app.textures.motherboard_msi_glow,
+                );
             } else {
                 let sticks_snapshot = app.config.active_profile().ram_sticks.clone();
                 let synced_snapshot = app.config.active_profile().ram_rgb.clone();

@@ -6,8 +6,8 @@ use crate::core::hardware::DetectedRamStick;
 use crate::core::rgb::{RgbEffect, ZoneLightingConfig};
 use crate::ui::icons::{IconKind, paint_icon};
 use crate::ui::theme::{
-    self, NEON_BLUE, NEON_CYAN, NEON_GREEN, NEON_PINK, NEON_PURPLE, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, TRACK_BG, lerp_color, rainbow_at,
+    self, NEON_BLUE, NEON_CYAN, NEON_PINK, NEON_PURPLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    TRACK_BG, lerp_color, rainbow_at,
 };
 use egui::{
     Color32, CornerRadius, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureHandle, Vec2, pos2, vec2,
@@ -15,6 +15,7 @@ use egui::{
 
 const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../assets/logo.png");
 const MOTHERBOARD_MSI_PNG_BYTES: &[u8] = include_bytes!("../../assets/motherboard_msi.png");
+const MOTHERBOARD_MSI_GLOW_PNG_BYTES: &[u8] = include_bytes!("../../assets/motherboard_msi_glow.png");
 const FAN_RING_PNG_BYTES: &[u8] = include_bytes!("../../assets/fan_ring.png");
 const FAN_BLADES_PNG_BYTES: &[u8] = include_bytes!("../../assets/fan_blades.png");
 const RAM_BODY_PNG_BYTES: &[u8] = include_bytes!("../../assets/ram_stick_body.png");
@@ -47,6 +48,7 @@ const HW_MB_GENERIC_PNG: &[u8] = include_bytes!("../../assets/icons/hw_mb_generi
 pub struct UiTextures {
     pub logo: TextureHandle,
     pub motherboard_msi: TextureHandle,
+    pub motherboard_msi_glow: TextureHandle,
     pub fan_ring: TextureHandle,
     pub fan_blades: TextureHandle,
     pub ram_body: TextureHandle,
@@ -90,6 +92,11 @@ impl UiTextures {
         Self {
             logo: load_png_texture(ctx, "tc_logo", LOGO_PNG_BYTES),
             motherboard_msi: load_png_texture(ctx, "tc_mb_msi", MOTHERBOARD_MSI_PNG_BYTES),
+            motherboard_msi_glow: load_png_texture(
+                ctx,
+                "tc_mb_msi_glow",
+                MOTHERBOARD_MSI_GLOW_PNG_BYTES,
+            ),
             fan_ring: load_png_texture(ctx, "tc_fan_ring", FAN_RING_PNG_BYTES),
             fan_blades: load_png_texture(ctx, "tc_fan_blades", FAN_BLADES_PNG_BYTES),
             ram_body: load_png_texture(ctx, "tc_ram_body", RAM_BODY_PNG_BYTES),
@@ -454,31 +461,93 @@ fn paint_shaded_quad(
     painter.add(Shape::mesh(mesh));
 }
 
+/// Seamless periodic aurora palette (`aurora_palette(0.0) == aurora_palette(1.0)` — zero color seam!).
 fn aurora_palette(t: f32) -> Color32 {
     let p = t.rem_euclid(1.0);
+    let smooth = |x: f32| 0.5 - 0.5 * (x.clamp(0.0, 1.0) * std::f32::consts::PI).cos();
+    let c0 = Color32::from_rgb(38, 198, 238);  // Ice cyan
+    let c1 = Color32::from_rgb(76, 120, 246);  // Deep electric blue
+    let c2 = Color32::from_rgb(154, 92, 246);  // Frosted violet
+    let c3 = Color32::from_rgb(198, 86, 212);  // Soft orchid
     if p < 0.25 {
-        lerp_color(NEON_GREEN, NEON_CYAN, p / 0.25)
-    } else if p < 0.52 {
-        lerp_color(NEON_CYAN, NEON_BLUE, (p - 0.25) / 0.27)
-    } else if p < 0.78 {
-        lerp_color(NEON_BLUE, NEON_PURPLE, (p - 0.52) / 0.26)
+        lerp_color(c0, c1, smooth(p / 0.25))
+    } else if p < 0.50 {
+        lerp_color(c1, c2, smooth((p - 0.25) / 0.25))
+    } else if p < 0.75 {
+        lerp_color(c2, c3, smooth((p - 0.50) / 0.25))
     } else {
-        lerp_color(NEON_PURPLE, NEON_PINK, (p - 0.78) / 0.22)
+        lerp_color(c3, c0, smooth((p - 0.75) / 0.25))
     }
 }
 
-/// Paints a silky multi-layer neon aurora wave sweeping across the center-right of the hero banner.
+/// Paints a true smooth-falloff volumetric radial glow (concentric alpha-fading mesh -> ZERO sharp circle edges!).
+fn paint_soft_radial_glow(
+    painter: &Painter,
+    center: Pos2,
+    radius: f32,
+    col: Color32,
+    center_alpha: u8,
+) {
+    if radius <= 1.0 || center_alpha == 0 {
+        return;
+    }
+    let spokes = 28usize;
+    let rings: [(f32, f32); 3] = [(0.34, 0.52), (0.68, 0.16), (1.0, 0.0)];
+    let mut mesh = Mesh::default();
+    let c0 = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), center_alpha);
+    mesh.colored_vertex(center, c0);
+
+    for (r_frac, a_frac) in rings {
+        let a = (center_alpha as f32 * a_frac).round() as u8;
+        let rc = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a);
+        for s in 0..spokes {
+            let ang = (s as f32 / spokes as f32) * std::f32::consts::TAU;
+            let pt = pos2(
+                center.x + ang.cos() * radius * r_frac,
+                center.y + ang.sin() * radius * r_frac,
+            );
+            mesh.colored_vertex(pt, rc);
+        }
+    }
+
+    // Center fan -> ring 0
+    for s in 0..spokes {
+        let next = (s + 1) % spokes;
+        mesh.add_triangle(0, (1 + s) as u32, (1 + next) as u32);
+    }
+    // Ring 0 -> ring 1 -> ring 2
+    for ring_idx in 0..2 {
+        let r0 = 1 + ring_idx * spokes;
+        let r1 = r0 + spokes;
+        for s in 0..spokes {
+            let next = (s + 1) % spokes;
+            let a0 = (r0 + s) as u32;
+            let b0 = (r0 + next) as u32;
+            let a1 = (r1 + s) as u32;
+            let b1 = (r1 + next) as u32;
+            mesh.add_triangle(a0, a1, b1);
+            mesh.add_triangle(a0, b1, b0);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Paints a silky, seamless aurora silk wave sweeping across the center-right of the hero banner.
 pub fn paint_header_ribbon(painter: &Painter, rect: Rect, time: f64) {
-    let clipped = painter.with_clip_rect(rect);
-    let steps = 48usize;
-    let t = (time * 0.22) as f32;
-    let start_x = rect.left() + rect.width() * 0.30;
+    let clip = painter.clip_rect().intersect(rect);
+    if !clip.is_positive() {
+        return;
+    }
+    let clipped = painter.with_clip_rect(clip);
+    let steps = 64usize;
+    let t = (time * 0.14) as f32;
+    let start_x = rect.left() + rect.width() * 0.24;
     let span_w = (rect.right() - start_x).max(60.0);
 
     let layers: [(f32, f32, f32, f32); 3] = [
-        (-8.0, 26.0, 58.0, 0.0),
-        (2.0, 14.0, 96.0, 0.22),
-        (7.0, 7.0, 128.0, 0.45),
+        (-5.0, 24.0, 38.0, 0.0),
+        (1.5, 13.0, 62.0, 0.18),
+        (5.5, 5.5, 86.0, 0.36),
     ];
 
     for (l_idx, &(y_off, max_hw, max_alpha, phase_off)) in layers.iter().enumerate() {
@@ -488,13 +557,14 @@ pub fn paint_header_ribbon(painter: &Painter, rect: Rect, time: f64) {
         for i in 0..=steps {
             let u = i as f32 / steps as f32;
             let x = start_x + u * span_w;
-            let wave = ((u * 3.8 - t * 1.9 + l_idx as f32 * 0.65).sin() * 13.0)
-                + ((u * 1.7 + t * 0.9).cos() * 5.0);
+            let wave = ((u * 3.2 - t * 1.4 + l_idx as f32 * 0.55).sin() * 10.5)
+                + ((u * 1.6 + t * 0.7).cos() * 4.0);
             let y = rect.center().y + y_off + wave;
-            let envelope = (u / 0.26).clamp(0.0, 1.0) * ((1.0 - u) / 0.16).clamp(0.0, 1.0);
-            let c = aurora_palette(u * 0.90 + phase_off + t * 0.12);
+            // Smooth bell fade on BOTH left and right ends (zero hard edges!)
+            let envelope = (u * std::f32::consts::PI).sin().clamp(0.0, 1.0).powf(1.35);
+            let c = aurora_palette(u * 0.65 + phase_off + t * 0.08);
             pts.push(pos2(x, y));
-            hws.push(max_hw * (0.45 + 0.55 * envelope));
+            hws.push(max_hw * (0.40 + 0.60 * envelope));
             cols.push(Color32::from_rgba_unmultiplied(
                 c.r(),
                 c.g(),
@@ -506,17 +576,21 @@ pub fn paint_header_ribbon(painter: &Painter, rect: Rect, time: f64) {
     }
 }
 
-/// Paints the silky translucent neon aurora wave in the bottom-left corner of the sidebar.
+/// Paints a silky, seamless frosted-violet & cyan aurora wave in the bottom-left of the sidebar.
 pub fn paint_sidebar_aurora(painter: &Painter, rect: Rect, time: f64) {
-    let clipped = painter.with_clip_rect(rect);
-    let steps = 32usize;
-    let t = (time * 0.18) as f32;
-    let base_y = rect.bottom() - 88.0;
+    let clip = painter.clip_rect().intersect(rect);
+    if !clip.is_positive() {
+        return;
+    }
+    let clipped = painter.with_clip_rect(clip);
+    let steps = 48usize;
+    let t = (time * 0.12) as f32;
+    let base_y = rect.bottom() - 82.0;
 
     let layers: [(f32, f32, f32, f32); 3] = [
-        (-12.0, 34.0, 44.0, 0.12),
-        (2.0, 18.0, 74.0, 0.42),
-        (10.0, 7.5, 108.0, 0.72),
+        (-10.0, 30.0, 32.0, 0.10),
+        (2.0, 15.0, 52.0, 0.30),
+        (8.5, 6.0, 76.0, 0.50),
     ];
 
     for (l_idx, &(y_off, max_hw, max_alpha, phase_off)) in layers.iter().enumerate() {
@@ -525,14 +599,17 @@ pub fn paint_sidebar_aurora(painter: &Painter, rect: Rect, time: f64) {
         let mut cols = Vec::with_capacity(steps + 1);
         for i in 0..=steps {
             let u = i as f32 / steps as f32;
-            let x = rect.left() - 10.0 + u * (rect.width() + 20.0);
-            let curve = (1.0 - u) * 34.0 - (u * u) * 18.0;
-            let wave = ((u * 2.8 + t * 1.4 + l_idx as f32 * 0.8).sin()) * 9.0;
+            let x = rect.left() + u * rect.width();
+            let curve = (1.0 - u) * 26.0 - (u * u) * 14.0;
+            let wave = ((u * 2.4 + t * 1.1 + l_idx as f32 * 0.65).sin()) * 7.0;
             let y = base_y + y_off + curve + wave;
-            let fade = ((1.0 - u) / 0.42).clamp(0.0, 1.0);
-            let c = aurora_palette(0.18 + u * 0.65 + phase_off + t * 0.08);
+            // Smooth fade on BOTH edges (dissolves softly at left and right margins!)
+            let left_fade = (u / 0.18).clamp(0.0, 1.0);
+            let right_fade = ((1.0 - u) / 0.45).clamp(0.0, 1.0);
+            let fade = (left_fade * right_fade).powf(1.25);
+            let c = aurora_palette(0.15 + u * 0.48 + phase_off + t * 0.06);
             pts.push(pos2(x, y));
-            hws.push(max_hw * (0.4 + 0.6 * fade));
+            hws.push(max_hw * (0.42 + 0.58 * fade));
             cols.push(Color32::from_rgba_unmultiplied(
                 c.r(),
                 c.g(),
@@ -555,47 +632,51 @@ pub fn apply_picked_color(zone: &mut ZoneLightingConfig, new_color: [u8; 3]) {
     }
 }
 
-/// Evaluates the live rendered RGB color for a segment at normalized `phase` (`0.0..=1.0`).
+/// Evaluates the live rendered RGB color for a segment at normalized `phase` (`0.0..=1.0`),
+/// calibrated to realistic physical hardware LED pacing (calm, silky motion — never frantic!).
 pub fn live_zone_color(cfg: &ZoneLightingConfig, phase: f32, time: f64) -> Color32 {
     if !cfg.enabled || cfg.effect == RgbEffect::Off {
-        return Color32::from_rgb(36, 42, 66);
+        return Color32::from_rgb(26, 30, 44);
     }
-    let speed = 0.35 + (cfg.speed as f32 / 100.0) * 2.4;
+    // Realistic hardware LED speed: 0% -> 0.16x, 50% -> 0.53x, 75% -> 0.72x, 100% -> 0.90x
+    let speed = 0.16 + (cfg.speed as f32 / 100.0) * 0.74;
     let t = (time as f32) * speed;
     let primary = Color32::from_rgb(cfg.color[0], cfg.color[1], cfg.color[2]);
     let secondary = Color32::from_rgb(cfg.color2[0], cfg.color2[1], cfg.color2[2]);
 
     let raw = match cfg.effect {
-        RgbEffect::Off => Color32::from_rgb(36, 42, 66),
+        RgbEffect::Off => Color32::from_rgb(26, 30, 44),
         RgbEffect::Static => primary,
         RgbEffect::Breathing => {
-            let pulse = 0.28 + 0.72 * (0.5 + 0.5 * (t * 2.2).sin());
+            // Smooth ~3.8s cosine breath at 70% speed
+            let breath = 0.5 - 0.5 * (t * 2.2).cos();
+            let pulse = 0.18 + 0.82 * breath;
             scale_c32(primary, pulse)
         }
         RgbEffect::Flashing => {
-            let wave = (t * 3.8).sin();
-            let pulse = if wave >= 0.0 { 1.0 } else { 0.16 };
+            let wave = (t * 3.0).sin();
+            let pulse = if wave >= 0.0 { 1.0 } else { 0.14 };
             scale_c32(primary, pulse)
         }
         RgbEffect::ColorWave => {
-            let mix = 0.5 + 0.5 * (t * 2.0 + phase * std::f32::consts::TAU).sin();
+            let mix = 0.5 + 0.5 * (t * 1.6 + phase * std::f32::consts::TAU).sin();
             lerp_color(primary, secondary, mix)
         }
         RgbEffect::Meteor => {
-            let head = (t * 0.75).rem_euclid(1.0);
+            let head = (t * 0.55).rem_euclid(1.0);
             let dist = (phase.rem_euclid(1.0) - head).rem_euclid(1.0);
-            let tail = (1.0 - dist * 2.8).clamp(0.18, 1.0);
-            lerp_color(scale_c32(secondary, 0.25), primary, tail)
+            let tail = (1.0 - dist * 2.6).clamp(0.12, 1.0).powf(1.4);
+            lerp_color(scale_c32(secondary, 0.20), primary, tail)
         }
-        RgbEffect::SpectrumCycle => rainbow_at(t * 0.18),
+        RgbEffect::SpectrumCycle => rainbow_at(t * 0.11),
         RgbEffect::ColorShift => {
-            let pulse = 0.45 + 0.55 * (0.5 + 0.5 * (t * 1.8).sin());
-            scale_c32(rainbow_at(t * 0.14), pulse)
+            let pulse = 0.42 + 0.58 * (0.5 - 0.5 * (t * 1.4).cos());
+            scale_c32(rainbow_at(t * 0.09), pulse)
         }
-        RgbEffect::RainbowWave => rainbow_at(phase + t * 0.24),
+        RgbEffect::RainbowWave => rainbow_at(phase * 0.85 + t * 0.15),
     };
 
-    let b = (cfg.brightness as f32 / 100.0).clamp(0.15, 1.0);
+    let b = (cfg.brightness as f32 / 100.0).clamp(0.12, 1.0);
     scale_c32(raw, b)
 }
 
@@ -608,104 +689,161 @@ fn scale_c32(c: Color32, f: f32) -> Color32 {
     )
 }
 
-/// Photorealistic MSI PRO B760M-A WIFI motherboard studio preview with live 60 FPS RGB underglow
-/// and illuminated board header accents (MSI motherboard centered cleanly — zero TC logo overlay).
+/// Renders a textured LED glow mask with smooth multi-zone vertex-color tinting across a 4x4 grid,
+/// so RGB effects flow naturally across the real light channels of the titanium-gray MSI board.
+fn paint_multizone_led_mask(
+    painter: &Painter,
+    rect: Rect,
+    glow_tex: &TextureHandle,
+    cfg: &ZoneLightingConfig,
+    time: f64,
+    alpha_scale: f32,
+    whiten_core: f32,
+) {
+    let cols = 4usize;
+    let rows = 4usize;
+    let mut mesh = Mesh::with_texture(glow_tex.id());
+    for iy in 0..=rows {
+        let v = iy as f32 / rows as f32;
+        let y = rect.top() + v * rect.height();
+        for ix in 0..=cols {
+            let u = ix as f32 / cols as f32;
+            let x = rect.left() + u * rect.width();
+            // Diagonal phase across board (top-left VRM -> Dragon -> bottom-right MSI shield)
+            let phase = u * 0.55 + v * 0.45;
+            let base = live_zone_color(cfg, phase, time);
+            let tinted = if whiten_core > 0.0 {
+                lerp_color(base, Color32::WHITE, whiten_core)
+            } else {
+                base
+            };
+            let a = (255.0 * alpha_scale).clamp(0.0, 255.0) as u8;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: pos2(x, y),
+                uv: pos2(u, v),
+                color: Color32::from_rgba_unmultiplied(tinted.r(), tinted.g(), tinted.b(), a),
+            });
+        }
+    }
+    let stride = (cols + 1) as u32;
+    for iy in 0..rows {
+        for ix in 0..cols {
+            let a = (iy as u32) * stride + (ix as u32);
+            let b = a + 1;
+            let c = a + stride;
+            let d = c + 1;
+            mesh.add_triangle(a, b, d);
+            mesh.add_triangle(a, d, c);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Studio-grade titanium-gunmetal MSI Dragon motherboard preview with volumetric soft underglow
+/// and real tinted LED strip overlays matching the exact hardware light channels (zero flat circles!).
 pub fn paint_motherboard_preview(
     painter: &Painter,
     rect: Rect,
     cfg: &ZoneLightingConfig,
     time: f64,
     motherboard_tex: &TextureHandle,
+    motherboard_glow_tex: &TextureHandle,
 ) {
-    let clipped = painter.with_clip_rect(rect);
+    let clip = painter.clip_rect().intersect(rect);
+    if !clip.is_positive() {
+        return;
+    }
+    let clipped = painter.with_clip_rect(clip);
 
-    // Deep obsidian studio backdrop
+    // Deep studio obsidian backdrop
     paint_shaded_quad(
         &clipped,
         rect.left_top(),
         rect.right_top(),
         rect.right_bottom(),
         rect.left_bottom(),
-        Color32::from_rgb(8, 11, 22),
+        Color32::from_rgb(9, 12, 24),
         Color32::from_rgb(13, 17, 34),
-        Color32::from_rgb(7, 9, 20),
+        Color32::from_rgb(8, 10, 21),
         Color32::from_rgb(11, 14, 28),
     );
 
-    // Center the square MSI PRO B760M-A WIFI board cleanly inside the preview box
-    let pad = (rect.height() * 0.04).clamp(3.0, 7.0);
-    let side = (rect.width() - pad * 2.0).min(rect.height() - pad * 2.0).max(24.0);
+    let pad = (rect.height() * 0.03).clamp(2.0, 5.0);
+    let side = (rect.width() - pad * 2.0).min(rect.height() - pad * 2.0).max(28.0);
     let board_rect = Rect::from_center_size(rect.center(), vec2(side, side));
 
-    // Live 60 FPS ambient RGB underglow radiating softly behind the real MSI board
-    if cfg.enabled && cfg.effect != RgbEffect::Off {
-        let c_tl = live_zone_color(cfg, 0.08, time);
-        let c_tr = live_zone_color(cfg, 0.36, time);
-        let c_br = live_zone_color(cfg, 0.66, time);
-        let c_bl = live_zone_color(cfg, 0.90, time);
+    let lit = cfg.enabled && cfg.effect != RgbEffect::Off;
+    let bright = (cfg.brightness as f32 / 100.0).clamp(0.15, 1.0);
 
-        let glow_r = side * 0.44;
-        for (center, col, alpha) in [
-            (pos2(board_rect.left() + side * 0.22, board_rect.top() + side * 0.28), c_tl, 52u8),
-            (pos2(board_rect.right() - side * 0.18, board_rect.top() + side * 0.26), c_tr, 54u8),
-            (pos2(board_rect.right() - side * 0.20, board_rect.bottom() - side * 0.22), c_br, 56u8),
-            (pos2(board_rect.left() + side * 0.24, board_rect.bottom() - side * 0.20), c_bl, 48u8),
-        ] {
-            clipped.circle_filled(
-                center,
-                glow_r,
-                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha / 2),
-            );
-            clipped.circle_filled(
-                center,
-                glow_r * 0.62,
-                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha),
-            );
-        }
-
-        // Crisp neon edge-underglow border hugging the back of the motherboard
-        let perimeter_pts = [
-            pos2(board_rect.left() + side * 0.08, board_rect.top() + side * 0.10),
-            pos2(board_rect.right() - side * 0.08, board_rect.top() + side * 0.10),
-            pos2(board_rect.right() - side * 0.08, board_rect.bottom() - side * 0.08),
-            pos2(board_rect.left() + side * 0.08, board_rect.bottom() - side * 0.08),
-            pos2(board_rect.left() + side * 0.08, board_rect.top() + side * 0.10),
-        ];
-        let hws = [side * 0.09; 5];
-        let cols = [
-            Color32::from_rgba_unmultiplied(c_tl.r(), c_tl.g(), c_tl.b(), 88),
-            Color32::from_rgba_unmultiplied(c_tr.r(), c_tr.g(), c_tr.b(), 88),
-            Color32::from_rgba_unmultiplied(c_br.r(), c_br.g(), c_br.b(), 88),
-            Color32::from_rgba_unmultiplied(c_bl.r(), c_bl.g(), c_bl.b(), 88),
-            Color32::from_rgba_unmultiplied(c_tl.r(), c_tl.g(), c_tl.b(), 88),
-        ];
-        paint_feathered_ribbon(&clipped, &perimeter_pts, &hws, &cols);
+    // 1. Volumetric smooth-falloff ambient glow behind the board (true radial gradient -> ZERO hard edges!)
+    if lit {
+        let c_vrm = live_zone_color(cfg, 0.12, time);
+        let c_top = live_zone_color(cfg, 0.38, time);
+        let c_msi = live_zone_color(cfg, 0.72, time);
+        let amb_a = (72.0 * bright) as u8;
+        paint_soft_radial_glow(
+            &clipped,
+            pos2(board_rect.left() + side * 0.24, board_rect.top() + side * 0.42),
+            side * 0.62,
+            c_vrm,
+            amb_a,
+        );
+        paint_soft_radial_glow(
+            &clipped,
+            pos2(board_rect.left() + side * 0.56, board_rect.top() + side * 0.22),
+            side * 0.48,
+            c_top,
+            (amb_a as f32 * 0.75) as u8,
+        );
+        paint_soft_radial_glow(
+            &clipped,
+            pos2(board_rect.left() + side * 0.56, board_rect.bottom() - side * 0.20),
+            side * 0.64,
+            c_msi,
+            amb_a,
+        );
     }
 
-    // Photorealistic MSI PRO B760M-A WIFI motherboard image in the middle
+    // 2. Crisp neutral titanium-gunmetal MSI Dragon + msi board
+    let base_tint = if lit {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(188, 194, 212)
+    };
     clipped.image(
         motherboard_tex.id(),
         board_rect,
         Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-        Color32::WHITE,
+        base_tint,
     );
 
-    // Subtle live RGB header indicator glow points at real MS-7D99 header locations
-    // (JARGB_V2_1 top-right, JARGB_V2_2 bottom-left, JRGB1 bottom-right)
-    if cfg.enabled && cfg.effect != RgbEffect::Off {
-        for (fx, fy, phase) in [(0.86_f32, 0.13_f32, 0.20_f32), (0.30, 0.91, 0.55), (0.79, 0.91, 0.85)] {
-            let hc = live_zone_color(cfg, phase, time);
-            let hp = pos2(board_rect.left() + side * fx, board_rect.top() + side * fy);
-            let r = (side * 0.035).clamp(2.2, 5.5);
-            clipped.circle_filled(hp, r * 2.2, Color32::from_rgba_unmultiplied(hc.r(), hc.g(), hc.b(), 72));
-            clipped.circle_filled(hp, r * 0.72, lerp_color(hc, Color32::WHITE, 0.45));
-        }
+    // 3. Real board LED light channels illuminated with smooth multi-zone live RGB!
+    if lit {
+        paint_multizone_led_mask(
+            &clipped,
+            board_rect,
+            motherboard_glow_tex,
+            cfg,
+            time,
+            0.95 * bright,
+            0.0,
+        );
+        // Subtle crisp luminous core so bright colors pop cleanly on dark gunmetal
+        paint_multizone_led_mask(
+            &clipped,
+            board_rect,
+            motherboard_glow_tex,
+            cfg,
+            time,
+            0.42 * bright,
+            0.48,
+        );
     }
 
     painter.rect_stroke(
         rect,
         CornerRadius::same(10),
-        Stroke::new(1.0_f32, Color32::from_rgb(44, 55, 92)),
+        Stroke::new(1.0_f32, Color32::from_rgb(40, 48, 82)),
         egui::StrokeKind::Inside,
     );
 }
@@ -741,7 +879,11 @@ pub fn interactive_ram_preview(
 ) -> RamPreviewEvent {
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let outer_painter = ui.painter();
-    let clipped = outer_painter.with_clip_rect(rect);
+    let clip = outer_painter.clip_rect().intersect(rect);
+    if !clip.is_positive() {
+        return RamPreviewEvent::None;
+    }
+    let clipped = outer_painter.with_clip_rect(clip);
 
     // Deep obsidian studio backdrop
     paint_shaded_quad(
@@ -846,15 +988,19 @@ pub fn interactive_ram_preview(
             1.0_f32
         };
 
-        // 1. Real Gaussian-blurred live RGB bloom behind/around the diffuser
-        let glow_col = live_zone_color(cfg, idx as f32 * 0.30 + 0.5, time);
-        let glow_alpha = ((if is_selected { 225.0 } else { 175.0 }) * focus_dim) as u8;
-        clipped.image(
-            tex.ram_glow.id(),
-            r,
-            uv_full,
-            Color32::from_rgba_unmultiplied(glow_col.r(), glow_col.g(), glow_col.b(), glow_alpha),
-        );
+        // 1. Real Gaussian-blurred live RGB bloom behind/around the diffuser (0 bloom when Off!)
+        let stick_lit = cfg.enabled && cfg.effect != RgbEffect::Off;
+        if stick_lit {
+            let bright = (cfg.brightness as f32 / 100.0).clamp(0.15, 1.0);
+            let glow_col = live_zone_color(cfg, idx as f32 * 0.26 + 0.5, time);
+            let glow_alpha = ((if is_selected { 215.0 } else { 155.0 }) * focus_dim * bright) as u8;
+            clipped.image(
+                tex.ram_glow.id(),
+                r,
+                uv_full,
+                Color32::from_rgba_unmultiplied(glow_col.r(), glow_col.g(), glow_col.b(), glow_alpha),
+            );
+        }
 
         // 2. Crisp glowing SVG selection outline when highlighted (or gentle hover outline)
         if lift > 0.02 || is_selected {
@@ -883,20 +1029,41 @@ pub fn interactive_ram_preview(
         };
         clipped.image(tex.ram_body.id(), r, uv_full, body_tint);
 
-        // 4. Live 10-zone horizontally tinted 3D acrylic RGB diffuser bar!
-        let segs = 10usize;
-        for s in 0..segs {
-            let u0 = s as f32 / segs as f32;
-            let u1 = (s + 1) as f32 / segs as f32;
-            let x0 = r.left() + r.width() * u0;
-            let x1 = r.left() + r.width() * u1;
-            let seg_rect = Rect::from_min_max(pos2(x0, r.top()), pos2(x1, r.bottom()));
-            let seg_uv = Rect::from_min_max(pos2(u0, 0.0), pos2(u1, 1.0));
-            let c = scale_c32(
-                live_zone_color(cfg, idx as f32 * 0.28 + ((u0 + u1) * 0.5) * 0.72, time),
-                focus_dim,
+        // 4. Silky 24-zone continuous vertex-colored 3D acrylic RGB diffuser bar (dark smoked when Off!)
+        if stick_lit {
+            let segs = 24usize;
+            let mut mesh = Mesh::with_texture(tex.ram_diffuser.id());
+            for s in 0..=segs {
+                let u = s as f32 / segs as f32;
+                let x = r.left() + r.width() * u;
+                let c = scale_c32(
+                    live_zone_color(cfg, idx as f32 * 0.26 + u * 0.72, time),
+                    focus_dim,
+                );
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: pos2(x, r.top()),
+                    uv: pos2(u, 0.0),
+                    color: c,
+                });
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: pos2(x, r.bottom()),
+                    uv: pos2(u, 1.0),
+                    color: c,
+                });
+            }
+            for s in 0..segs {
+                let a = (s * 2) as u32;
+                mesh.add_triangle(a, a + 2, a + 3);
+                mesh.add_triangle(a, a + 3, a + 1);
+            }
+            clipped.add(Shape::mesh(mesh));
+        } else {
+            clipped.image(
+                tex.ram_diffuser.id(),
+                r,
+                uv_full,
+                Color32::from_rgba_unmultiplied(44, 48, 66, 175),
             );
-            clipped.image(tex.ram_diffuser.id(), seg_rect, seg_uv, c);
         }
 
         // Tiny clean slot indicator badge tucked unobtrusively at the right edge of the stick
@@ -1005,7 +1172,11 @@ pub fn paint_phone_bezel_glow(painter: &Painter, rect: Rect) {
 
 /// Sleek tilted mini smartphone illustration tucked beside "Phone Monitoring".
 pub fn paint_mini_phone_graphic(painter: &Painter, rect: Rect) {
-    let clipped = painter.with_clip_rect(rect);
+    let clip = painter.clip_rect().intersect(rect);
+    if !clip.is_positive() {
+        return;
+    }
+    let clipped = painter.with_clip_rect(clip);
     let w = rect.width();
     let h = rect.height();
     let p = |fx: f32, fy: f32| pos2(rect.left() + w * fx, rect.top() + h * fy);
@@ -1569,5 +1740,35 @@ mod tests {
         assert!((s0 - 0.22).abs() < 0.01 && (p0 - 1.0).abs() < 0.01);
         assert!(sm > 0.5 && sm < 0.95 && pm > 0.1 && pm < 0.7);
         assert_eq!((s1, p1), (1.0, 0.0));
+        assert!(image::load_from_memory(MOTHERBOARD_MSI_GLOW_PNG_BYTES).is_ok());
+    }
+
+    #[test]
+    fn aurora_and_rainbow_palettes_wrap_seamlessly_without_color_jump() {
+        let dist = |a: Color32, b: Color32| -> i32 {
+            (a.r() as i32 - b.r() as i32).abs()
+                + (a.g() as i32 - b.g() as i32).abs()
+                + (a.b() as i32 - b.b() as i32).abs()
+        };
+        assert!(
+            dist(aurora_palette(0.001), aurora_palette(0.999)) < 10,
+            "aurora_palette must wrap seamlessly with zero color seam"
+        );
+        assert!(
+            dist(rainbow_at(0.001), rainbow_at(0.999)) < 10,
+            "rainbow_at must wrap seamlessly with zero color seam"
+        );
+    }
+
+    #[test]
+    fn live_zone_color_is_dark_when_off_or_disabled() {
+        let mut cfg = ZoneLightingConfig::default();
+        cfg.enabled = false;
+        let off1 = live_zone_color(&cfg, 0.2, 1.5);
+        assert!(off1.r() < 40 && off1.g() < 40 && off1.b() < 55);
+        cfg.enabled = true;
+        cfg.effect = RgbEffect::Off;
+        let off2 = live_zone_color(&cfg, 0.2, 1.5);
+        assert_eq!(off1, off2);
     }
 }

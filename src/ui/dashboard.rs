@@ -281,7 +281,7 @@ fn paint_banner_header(
             .max_rect(rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    header_ui.set_clip_rect(rect.expand(1.0));
+    header_ui.shrink_clip_rect(rect.expand(1.0));
     header_ui.spacing_mut().item_spacing.x = 7.0;
     paint_tex_icon(&mut header_ui, tex, icon_size);
     let text_w = (rect.width() - icon_size.x - 7.0).max(40.0);
@@ -929,7 +929,14 @@ fn render_motherboard_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64
         ui.horizontal(|ui| {
             let preview_cfg = app.config.active_profile().motherboard_rgb.clone();
             let (rect, _) = ui.allocate_exact_size(vec2(148.0, 106.0), egui::Sense::hover());
-            paint_motherboard_preview(ui.painter(), rect, &preview_cfg, time, &app.textures.motherboard_msi);
+            paint_motherboard_preview(
+                ui.painter(),
+                rect,
+                &preview_cfg,
+                time,
+                &app.textures.motherboard_msi,
+                &app.textures.motherboard_msi_glow,
+            );
 
             ui.add_space(8.0);
             ui.vertical(|ui| {
@@ -1130,8 +1137,19 @@ fn render_ram_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
 
                 // Edit the highlighted stick, OR edit all sticks cleanly when in Normal ("All") state
                 let editing_all = app.config.active_profile().ram_sync_all || app.selected_ram_stick.is_none();
+                let sticks_mixed = editing_all
+                    && !app.config.active_profile().ram_sync_all
+                    && app.config.active_profile().ram_sticks.len() > 1
+                    && app.config.active_profile().ram_sticks
+                        .windows(2)
+                        .any(|w| w[0].effect != w[1].effect || w[0].enabled != w[1].enabled);
                 let mut zone_copy = if editing_all {
-                    app.config.active_profile().ram_rgb.clone()
+                    let prof = app.config.active_profile();
+                    if !prof.ram_sync_all && !prof.ram_sticks.is_empty() {
+                        prof.ram_sticks[0].clone()
+                    } else {
+                        prof.ram_rgb.clone()
+                    }
                 } else {
                     app.config.active_profile().ram_sticks[app.selected_ram_stick.unwrap()].clone()
                 };
@@ -1140,8 +1158,13 @@ fn render_ram_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Effect").size(11.0).color(TEXT_SECONDARY));
                     let prev = zone_copy.effect;
+                    let selected_lbl = if sticks_mixed {
+                        "Per-Stick"
+                    } else {
+                        zone_copy.effect.label()
+                    };
                     egui::ComboBox::from_id_salt("dash_ram_effect")
-                        .selected_text(zone_copy.effect.label())
+                        .selected_text(selected_lbl)
                         .width(120.0)
                         .show_ui(ui, |ui| {
                             for e in RgbEffect::ALL {
@@ -1417,15 +1440,6 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
             let (panel_rect, _) = ui.allocate_exact_size(vec2(panel_w, deck_h), egui::Sense::hover());
             let p = ui.painter();
             p.rect_filled(panel_rect, CornerRadius::same(12), Color32::from_rgb(11, 15, 29));
-            let top_sheen = egui::Rect::from_min_max(
-                panel_rect.min,
-                pos2(panel_rect.max.x, panel_rect.top() + 34.0),
-            );
-            p.rect_filled(
-                top_sheen,
-                CornerRadius::same(12),
-                Color32::from_rgba_unmultiplied(168, 132, 255, 9),
-            );
             p.rect_stroke(
                 panel_rect,
                 CornerRadius::same(12),

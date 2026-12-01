@@ -119,13 +119,16 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
+/// Continuous, seamless 4-stop periodic neon spectrum (`rainbow_at(0.0) == rainbow_at(1.0)` — zero seam!).
 pub fn rainbow_at(phase: f32) -> Color32 {
     let p = phase.rem_euclid(1.0);
-    if p < 0.33 {
-        lerp_color(NEON_CYAN, NEON_BLUE, p / 0.33)
-    } else if p < 0.66 {
-        lerp_color(NEON_BLUE, NEON_PURPLE, (p - 0.33) / 0.33)
+    if p < 0.25 {
+        lerp_color(NEON_CYAN, NEON_BLUE, p / 0.25)
+    } else if p < 0.50 {
+        lerp_color(NEON_BLUE, NEON_PURPLE, (p - 0.25) / 0.25)
+    } else if p < 0.75 {
+        lerp_color(NEON_PURPLE, NEON_PINK, (p - 0.50) / 0.25)
     } else {
-        lerp_color(NEON_PURPLE, NEON_PINK, (p - 0.66) / 0.34)
+        lerp_color(NEON_PINK, NEON_CYAN, (p - 0.75) / 0.25)
     }
 }
