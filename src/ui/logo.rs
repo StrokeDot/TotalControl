@@ -1567,51 +1567,63 @@ fn status_pill_impl(
     color: Color32,
     clickable: bool,
 ) -> egui::Response {
+    // Measure exact text width so the pill stays compact even inside `Layout::right_to_left`
+    // (using `ui.with_layout(left_to_right)` inside `Frame` expands to full available width in egui!).
+    let font = egui::FontId::proportional(11.0);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, TEXT_PRIMARY);
+    let pad_x = 10.0_f32;
+    let dot_space = 13.0_f32;
+    let pill_w = (pad_x * 2.0 + dot_space + galley.size().x).ceil();
+    let pill_h = 22.0_f32;
+    let sense = if clickable {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (r, resp) = ui.allocate_exact_size(vec2(pill_w, pill_h), sense);
+
     let border = Color32::from_rgba_unmultiplied(
         ((color.r() as u16 + 148) / 2) as u8,
         ((color.g() as u16 + 132) / 2) as u8,
         ((color.b() as u16 + 210) / 2) as u8,
         145,
     );
-    let inner = egui::Frame::NONE
-        .fill(Color32::from_rgb(19, 23, 44))
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(9, 3))
-        .show(ui, |ui| {
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let (dr, _) = ui.allocate_exact_size(vec2(8.0, 12.0), egui::Sense::hover());
-                ui.painter().circle_filled(
-                    dr.center(),
-                    4.6,
-                    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 54),
-                );
-                ui.painter().circle_filled(dr.center(), 2.8, color);
-                ui.label(egui::RichText::new(text).size(11.0).color(TEXT_PRIMARY));
-            });
-        });
-    let r = inner.response.rect;
-    let resp = if clickable {
-        let click_resp = ui.interact(r, ui.id().with(text), egui::Sense::click());
-        if click_resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            ui.painter().rect_filled(
-                r,
-                CornerRadius::same(10),
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 18),
-            );
-        }
-        click_resp
-    } else {
-        inner.response
-    };
+    let p = ui.painter();
+    p.rect_filled(r, CornerRadius::same(10), Color32::from_rgb(19, 23, 44));
+    if clickable && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        p.rect_filled(
+            r,
+            CornerRadius::same(10),
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 22),
+        );
+    }
     let sheen = Rect::from_min_max(r.min, pos2(r.max.x, r.center().y));
-    ui.painter().rect_filled(
+    p.rect_filled(
         sheen,
         CornerRadius::same(10),
         Color32::from_rgba_unmultiplied(208, 196, 255, 11),
     );
+    p.rect_stroke(
+        r,
+        CornerRadius::same(10),
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+
+    // Always paint dot on the left and label on the right cleanly
+    let dot_center = pos2(r.left() + pad_x + 3.5, r.center().y);
+    p.circle_filled(
+        dot_center,
+        4.6,
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 54),
+    );
+    p.circle_filled(dot_center, 2.8, color);
+    let text_pos = pos2(
+        r.left() + pad_x + dot_space,
+        r.center().y - galley.size().y * 0.5,
+    );
+    p.galley(text_pos, galley, TEXT_PRIMARY);
     resp
 }
 
@@ -1799,5 +1811,27 @@ mod tests {
         cfg.effect = RgbEffect::Off;
         let off2 = live_zone_color(&cfg, 0.2, 1.5);
         assert_eq!(off1, off2);
+    }
+
+    #[test]
+    fn status_pills_stay_compact_and_non_overlapping_in_right_to_left_topbar() {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 60.0)));
+        let mut r_cool = Rect::NOTHING;
+        let mut r_upd = Rect::NOTHING;
+        let _ = ctx.run(raw, |ctx| {
+            egui::TopBottomPanel::top("test_bar").exact_height(42.0).show(ctx, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    r_cool = status_pill_impl(ui, "Auto Cooling Active", theme::NEON_GREEN, false).rect;
+                    ui.add_space(8.0);
+                    r_upd = status_pill_button(ui, "1 Driver Update", theme::NEON_AMBER).rect;
+                });
+            });
+        });
+        assert!(r_cool.width() > 90.0 && r_cool.width() < 220.0, "unexpected pill width: {}", r_cool.width());
+        assert!(r_upd.width() > 80.0 && r_upd.width() < 220.0, "unexpected pill width: {}", r_upd.width());
+        assert!(r_upd.left() > 750.0, "pills must stay on the right side of the top bar: left={}", r_upd.left());
+        assert!(r_upd.right() + 6.0 <= r_cool.left(), "pills must not overlap: upd={r_upd:?} cool={r_cool:?}");
     }
 }
