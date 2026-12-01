@@ -40,6 +40,10 @@ pub enum TrayCommand {
     QuitApp,
 }
 
+/// Delivers cooling-mode and wake-from-sleep events straight to the background hardware worker.
+/// The UI thread does not run while the window is hidden in the tray, so these must not wait for it.
+pub type HwNotify = Arc<dyn Fn(TrayCommand) + Send + Sync>;
+
 #[cfg(windows)]
 const TRAY_CLASS_NAME: &str = "TotalControlTrayWindowClass_v2";
 #[cfg(windows)]
@@ -51,8 +55,6 @@ const WM_TRAY_ICON: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 
 const WM_SHOW_EXISTING: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 2;
 #[cfg(windows)]
 const WM_UPDATE_TOOLTIP: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 3;
-#[cfg(windows)]
-const TIMER_HIDDEN_HEARTBEAT: usize = 1001;
 
 #[cfg(windows)]
 const CMD_OPEN: u32 = 1001;
@@ -158,6 +160,7 @@ impl Drop for SingleInstanceGuard {
 struct TrayShared {
     egui_ctx: egui::Context,
     tx: Mutex<Sender<TrayCommand>>,
+    hw_notify: HwNotify,
     hidden_flag: Arc<AtomicBool>,
     allow_exit_flag: Arc<AtomicBool>,
     sleep_rgb: Arc<SleepRgbController>,
@@ -244,6 +247,7 @@ impl SystemTray {
         initially_hidden: bool,
         allow_exit_flag: Arc<AtomicBool>,
         sleep_rgb: Arc<SleepRgbController>,
+        hw_notify: HwNotify,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<TrayCommand>();
         let hidden_flag = Arc::new(AtomicBool::new(initially_hidden));
@@ -252,6 +256,7 @@ impl SystemTray {
         let shared = Arc::new(TrayShared {
             egui_ctx,
             tx: Mutex::new(tx),
+            hw_notify,
             hidden_flag: Arc::clone(&hidden_flag),
             allow_exit_flag: Arc::clone(&allow_exit_flag),
             sleep_rgb,
@@ -273,7 +278,7 @@ impl SystemTray {
         };
         #[cfg(not(windows))]
         let thread = {
-            let _ = (egui_ctx, tx, sleep_rgb);
+            let _ = (egui_ctx, tx, sleep_rgb, hw_notify);
             None
         };
 
@@ -638,15 +643,24 @@ fn dispatch_tray_command(
     match cmd {
         TrayCommand::ShowWindow => {}
         TrayCommand::SetCoolingMode(_) | TrayCommand::SystemResumed => {
-            shared.egui_ctx.request_repaint();
+            (shared.hw_notify)(cmd);
+            // Only poke the UI thread when visible; while hidden the background worker owns hardware.
+            if !shared.hidden_flag.load(Ordering::Relaxed) {
+                shared.egui_ctx.request_repaint();
+            }
         }
         TrayCommand::QuitApp => {
             shared.allow_exit_flag.store(true, Ordering::SeqCst);
             shared.hidden_flag.store(false, Ordering::SeqCst);
             unsafe { remove_tray_icon(tray_hwnd) };
-            // Wake main eframe loop AND post WM_CLOSE directly so Quit works even when window is SW_HIDE!
+            // Wake main eframe loop AND post WM_CLOSE directly so Quit runs on_exit() cleanly
+            // even when the window was SW_HIDE (SW_SHOWMINNOACTIVE sets WS_VISIBLE without flashing on screen).
             if let Some(main_hwnd) = find_our_main_window(tray_hwnd as isize) {
                 unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::ShowWindowAsync(
+                        main_hwnd,
+                        windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE,
+                    );
                     windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
                         main_hwnd,
                         windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
@@ -673,9 +687,9 @@ unsafe extern "system" fn tray_wnd_proc(
     use windows_sys::Win32::System::Power::UnregisterSuspendResumeNotification;
     use windows_sys::Win32::UI::Shell::{NIM_ADD, NIM_MODIFY};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, DestroyWindow, KillTimer, PostQuitMessage, PBT_APMRESUMEAUTOMATIC,
+        DefWindowProcW, DestroyWindow, PostQuitMessage, PBT_APMRESUMEAUTOMATIC,
         PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK,
-        WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
+        WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
     };
 
     // Clone the Arc and IMMEDIATELY drop the outer lock — NEVER hold a Mutex across Win32 calls!
@@ -723,12 +737,6 @@ unsafe extern "system" fn tray_wnd_proc(
                 unsafe { add_or_modify_tray_icon(hwnd, NIM_MODIFY, hicon, &tip) };
                 return 0;
             }
-            WM_TIMER if wparam == TIMER_HIDDEN_HEARTBEAT => {
-                if shared.hidden_flag.load(Ordering::Relaxed) {
-                    shared.egui_ctx.request_repaint();
-                }
-                return 0;
-            }
             WM_POWERBROADCAST => {
                 let event = wparam as u32;
                 if event == PBT_APMSUSPEND {
@@ -759,7 +767,6 @@ unsafe extern "system" fn tray_wnd_proc(
                         UnregisterSuspendResumeNotification(pn);
                     }
                 }
-                KillTimer(hwnd, TIMER_HIDDEN_HEARTBEAT);
                 remove_tray_icon(hwnd);
                 DestroyWindow(hwnd);
             }
@@ -779,7 +786,7 @@ fn run_win32_tray_loop(shared: Arc<TrayShared>) {
     use windows_sys::Win32::UI::Shell::NIM_ADD;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DispatchMessageW, GetMessageW, LoadIconW, LoadImageW, RegisterClassW,
-        RegisterWindowMessageW, SetTimer, TranslateMessage, IDI_APPLICATION, IMAGE_ICON,
+        RegisterWindowMessageW, TranslateMessage, IDI_APPLICATION, IMAGE_ICON,
         LR_DEFAULTSIZE, LR_SHARED, MSG, WNDCLASSW,
     };
 
@@ -843,7 +850,6 @@ fn run_win32_tray_loop(shared: Arc<TrayShared>) {
             .map(|s| s.clone())
             .unwrap_or_else(|_| "Total Control".into());
         add_or_modify_tray_icon(hwnd, NIM_ADD, hicon, &initial_tip);
-        SetTimer(hwnd, TIMER_HIDDEN_HEARTBEAT, 1000, None);
 
         // Register for both S3 Standby and Modern Standby (S0ix) suspend/resume broadcasts
         let pn = windows_sys::Win32::System::Power::RegisterSuspendResumeNotification(

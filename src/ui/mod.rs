@@ -170,12 +170,42 @@ impl TotalControlApp {
         let allow_exit = Arc::new(AtomicBool::new(false));
         let initial_sleep_rgb = build_sleep_rgb_snapshot(&config, &rgb, &snapshot);
         let sleep_rgb = Arc::new(SleepRgbController::new(pawnio_ref.clone(), initial_sleep_rgb));
+
+        let hw_config_shared = Arc::new(Mutex::new(config.clone()));
+        let hw_mode_changed = Arc::new(AtomicBool::new(false));
+        let hw_resumed = Arc::new(AtomicBool::new(false));
+        let hw_wake = Arc::new((Mutex::new(false), Condvar::new()));
+        // Tray -> worker bridge: works even while the window is hidden (UI thread asleep).
+        let hw_notify: crate::core::tray::HwNotify = {
+            let cfg = Arc::clone(&hw_config_shared);
+            let mode_changed = Arc::clone(&hw_mode_changed);
+            let resumed = Arc::clone(&hw_resumed);
+            let wake = Arc::clone(&hw_wake);
+            Arc::new(move |cmd: TrayCommand| {
+                match cmd {
+                    TrayCommand::SetCoolingMode(mode) => {
+                        if let Ok(mut c) = cfg.lock() {
+                            c.active_profile_mut().cooling_mode = mode;
+                        }
+                        mode_changed.store(true, Ordering::SeqCst);
+                    }
+                    TrayCommand::SystemResumed => resumed.store(true, Ordering::SeqCst),
+                    _ => return,
+                }
+                let (ref lock, ref cvar) = *wake;
+                if let Ok(mut nudged) = lock.lock() {
+                    *nudged = true;
+                    cvar.notify_one();
+                }
+            })
+        };
         let tray = SystemTray::start(
             cc.egui_ctx.clone(),
             initial_mode,
             start_minimized,
             Arc::clone(&allow_exit),
             Arc::clone(&sleep_rgb),
+            hw_notify,
         );
         if config.apply_rgb_on_startup {
             sleep_rgb.apply_startup_async();
@@ -187,11 +217,8 @@ impl TotalControlApp {
 
         let initial_history = hw.history.clone();
         let hw_shared = Arc::new(Mutex::new(hw));
-        let hw_config_shared = Arc::new(Mutex::new(config.clone()));
         let hw_latest_snapshot = Arc::new(Mutex::new(snapshot.clone()));
         let hw_history = Arc::new(Mutex::new(initial_history));
-        let hw_mode_changed = Arc::new(AtomicBool::new(false));
-        let hw_wake = Arc::new((Mutex::new(false), Condvar::new()));
         let hw_stop = Arc::new(AtomicBool::new(false));
 
         // Seed PhoneServer immediately with the initial snapshot
@@ -214,6 +241,7 @@ impl TotalControlApp {
             let snap_bg = Arc::clone(&hw_latest_snapshot);
             let hist_bg = Arc::clone(&hw_history);
             let mode_changed_bg = Arc::clone(&hw_mode_changed);
+            let resumed_bg = Arc::clone(&hw_resumed);
             let wake_bg = Arc::clone(&hw_wake);
             let stop_bg = Arc::clone(&hw_stop);
             let phone_bg = Arc::clone(&phone.shared);
@@ -245,6 +273,13 @@ impl TotalControlApp {
                                 Ok(g) => g,
                                 Err(_) => continue,
                             };
+                            if resumed_bg.swap(false, Ordering::SeqCst) {
+                                crate::core::logger::info(
+                                    "power",
+                                    "Worker: system resumed -> re-applying fan duties to hardware",
+                                );
+                                hw_guard.notify_system_resumed();
+                            }
                             if mode_changed_bg.swap(false, Ordering::SeqCst) {
                                 hw_guard.notify_cooling_mode_changed();
                             }
@@ -938,8 +973,8 @@ impl eframe::App for TotalControlApp {
 
         if self.hidden_to_tray {
             self.was_window_sleeping = true;
-            // Zero GPU while hidden in the System Tray (1 Hz background tc-hw-worker handles fans & Phone Monitor).
-            ctx.request_repaint_after(Duration::from_secs(1));
+            // Zero UI CPU & GPU while hidden in the System Tray — the 1 Hz background tc-hw-worker
+            // handles fans, thermal guard, Phone Monitor, sleep resume, and tray tooltip independently.
             return;
         }
 

@@ -1,6 +1,6 @@
 [package]
 name = "total-control"
-version = "0.8.13"
+version = "0.8.14"
 edition = "2024"
 description = "Total Control — Unified PC Cooling, RGB Lighting, Live Monitoring, Phone Monitor & Safe Motherboard Driver Checker"
 license = "MIT"
@@ -61,3 +61,8 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 opt-level = 3
+
+# eframe 0.31.1 with one fix (vendor/eframe/src/native/run.rs, check_redraw_requests):
+# without it a window hidden to the System Tray spins one CPU core at 100% (egui issue #5229).
+[patch.crates-io]
+eframe = { path = "vendor/eframe" }

@@ -707,6 +707,7 @@ impl HardwareManager {
                 // Write to hardware ONLY if user explicitly enabled fan control AND FanControl.Service is not conflicting
                 if f.controllable && cfg.enable_fan_control && !self.cached_conflicts.fancontrol_running {
                     if let (Some(p), Some(nct)) = (&self.pawn, &mut self.nct) {
+                        nct.note_readback(f.index, f.duty_percent);
                         if let Err(e) = nct.set_fan_duty(p, f.index, target) {
                             last_fan_error = Some(format!("{label}: {e}"));
                         }
@@ -858,6 +859,15 @@ impl HardwareManager {
 
     /// Force immediate smooth transition when the user clicks a new Cooling Mode or Profile.
     pub fn notify_cooling_mode_changed(&mut self) {
+        self.cooling.on_mode_changed();
+    }
+
+    /// After Sleep/Hibernate the board firmware owns the fans again: forget cached writes so the
+    /// next poll re-applies the active cooling mode immediately.
+    pub fn notify_system_resumed(&mut self) {
+        if let Some(nct) = &mut self.nct {
+            nct.invalidate_write_cache();
+        }
         self.cooling.on_mode_changed();
     }
 

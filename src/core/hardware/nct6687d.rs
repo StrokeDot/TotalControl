@@ -76,6 +76,15 @@ pub struct Nct6687d {
     saved_mode_bits: [Option<u8>; 8],
     saved_pwm_cmd: [Option<u8>; 8],
     last_written_pwm: [Option<u8>; 8],
+    drift_ticks: [u8; 8],
+}
+
+/// Polls (≈1 s each) the live PWM may differ from our written value before we re-write it.
+const DRIFT_TICKS_BEFORE_REWRITE: u8 = 3;
+
+/// True when the live PWM output is more than ~10% away from the byte we wrote.
+pub(crate) fn readback_drifted(written_pwm: u8, live_percent: f32) -> bool {
+    (pwm_byte_to_percent(written_pwm) - live_percent).abs() > 10.0
 }
 
 impl Nct6687d {
@@ -115,6 +124,7 @@ impl Nct6687d {
                         saved_mode_bits: [None; 8],
                         saved_pwm_cmd: [None; 8],
                         last_written_pwm: [None; 8],
+                        drift_ticks: [0; 8],
                     });
                 }
             }
@@ -250,6 +260,35 @@ impl Nct6687d {
         Ok(())
     }
 
+    /// Forgets which PWM bytes we already wrote, so the next `set_fan_duty` really writes again.
+    /// Needed after Sleep/Hibernate: the board firmware takes the fans back (often to full speed)
+    /// while our cache still says "already set", so nothing was re-applied until the mode changed.
+    pub fn invalidate_write_cache(&mut self) {
+        self.last_written_pwm = [None; 8];
+        self.drift_ticks = [0; 8];
+    }
+
+    /// Compares the live PWM output with what we last wrote. If it stays far off for a few polls
+    /// (firmware took the channel back), the cache for that channel is cleared so it is re-written.
+    pub fn note_readback(&mut self, index: usize, live_percent: f32) {
+        if index >= 8 {
+            return;
+        }
+        let Some(written) = self.last_written_pwm[index] else {
+            self.drift_ticks[index] = 0;
+            return;
+        };
+        if readback_drifted(written, live_percent) {
+            self.drift_ticks[index] = self.drift_ticks[index].saturating_add(1);
+            if self.drift_ticks[index] >= DRIFT_TICKS_BEFORE_REWRITE {
+                self.last_written_pwm[index] = None;
+                self.drift_ticks[index] = 0;
+            }
+        } else {
+            self.drift_ticks[index] = 0;
+        }
+    }
+
     pub fn restore_all_defaults(&mut self, pawn: &PawnIo) {
         let Some(_lock) = NamedBusMutex::acquire_isa(150) else {
             return;
@@ -309,5 +348,52 @@ mod tests {
         assert_eq!(decode_nct6687_rpm(0xFF, 0xFF), 0);
         assert_eq!(decode_nct6687_rpm(0x00, 0x00), 0);
         assert_eq!(decode_nct6687_rpm(0x05, 0x8C), 1420);
+    }
+
+    fn test_chip() -> Nct6687d {
+        Nct6687d {
+            base_port: 0xA20,
+            saved_mode_bits: [None; 8],
+            saved_pwm_cmd: [None; 8],
+            last_written_pwm: [None; 8],
+            drift_ticks: [0; 8],
+        }
+    }
+
+    #[test]
+    fn resume_invalidates_cached_pwm_so_fans_are_rewritten() {
+        // Bug 2026-12-01: after Sleep the board ran fans at 100% but our cache said 40% was
+        // already written, so nothing was re-applied until the user re-clicked a mode.
+        let mut chip = test_chip();
+        chip.last_written_pwm[1] = Some(percent_to_pwm_byte(40.0));
+        chip.invalidate_write_cache();
+        assert_eq!(chip.last_written_pwm, [None; 8]);
+    }
+
+    #[test]
+    fn firmware_takeover_is_detected_from_readback_after_three_polls() {
+        let mut chip = test_chip();
+        chip.last_written_pwm[1] = Some(percent_to_pwm_byte(40.0));
+        chip.note_readback(1, 100.0);
+        chip.note_readback(1, 100.0);
+        assert!(chip.last_written_pwm[1].is_some(), "two polls are not enough (ramp tolerance)");
+        chip.note_readback(1, 100.0);
+        assert!(chip.last_written_pwm[1].is_none(), "third poll must force a re-write");
+    }
+
+    #[test]
+    fn readback_close_to_written_value_keeps_cache() {
+        let mut chip = test_chip();
+        chip.last_written_pwm[0] = Some(percent_to_pwm_byte(75.0));
+        for _ in 0..10 {
+            chip.note_readback(0, 74.0);
+        }
+        chip.note_readback(0, 100.0);
+        chip.note_readback(0, 75.0); // a single blip resets the counter
+        chip.note_readback(0, 100.0);
+        chip.note_readback(0, 100.0);
+        assert!(chip.last_written_pwm[0].is_some());
+        assert!(!readback_drifted(percent_to_pwm_byte(55.0), 60.0));
+        assert!(readback_drifted(percent_to_pwm_byte(55.0), 100.0));
     }
 }
