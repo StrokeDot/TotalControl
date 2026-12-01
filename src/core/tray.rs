@@ -307,6 +307,18 @@ impl SystemTray {
         self.hidden_flag.store(hidden, Ordering::SeqCst);
     }
 
+    /// Asynchronously repairs the main window if Windows/DWM/a fullscreen game ever collapses
+    /// it to a tiny stub (e.g. `16x38` at top-left) or pushes it off-screen.
+    pub fn repair_collapsed_window_if_needed(&self) {
+        #[cfg(windows)]
+        {
+            let tray_hwnd = self.shared.tray_hwnd_raw.load(Ordering::Relaxed);
+            if let Some(hwnd) = find_our_main_window(tray_hwnd) {
+                repair_window_geometry_async(hwnd, true);
+            }
+        }
+    }
+
     pub fn update_status(&self, mode: CoolingMode, tooltip: String) {
         #[cfg(windows)]
         {
@@ -448,23 +460,131 @@ fn apply_dark_win32_bg_brush(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
 }
 
+/// Returns `Some((x, y, w, h))` if a restored window rectangle has collapsed below usable size
+/// (e.g. Windows 11 `16x38` zero-client capsule at `(0, 0)`) or drifted off the monitor work area.
+/// Returns `None` when the current window bounds are already healthy.
+pub(crate) fn repaired_window_rect(
+    win_rect: (i32, i32, i32, i32),
+    work_area: (i32, i32, i32, i32),
+) -> Option<(i32, i32, i32, i32)> {
+    let (wl, wt, wr, wb) = win_rect;
+    let (al, at, ar, ab) = work_area;
+    let cur_w = wr - wl;
+    let cur_h = wb - wt;
+    let wa_w = (ar - al).max(800);
+    let wa_h = (ab - at).max(600);
+
+    let collapsed = cur_w < 800 || cur_h < 520;
+    let off_screen = wr <= al + 80 || wl >= ar - 80 || wb <= at + 60 || wt >= ab - 60;
+    if !collapsed && !off_screen {
+        return None;
+    }
+
+    let target_w = 1320.min((wa_w as f32 * 0.92).round() as i32).max(960.min(wa_w));
+    let target_h = 840.min((wa_h as f32 * 0.90).round() as i32).max(640.min(wa_h));
+    let x = al + ((wa_w - target_w) / 2).max(0);
+    let y = at + ((wa_h - target_h) / 2).max(0);
+    Some((x, y, target_w, target_h))
+}
+
+/// Checks `hwnd`'s real Win32 bounds against the primary monitor work area and asynchronously
+/// restores it to centered `1320x840` if it ever collapsed to a tiny stub or went off-screen.
+#[cfg(windows)]
+fn repair_window_geometry_async(hwnd: windows_sys::Win32::Foundation::HWND, force_restore: bool) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, IsIconic, IsZoomed, SetWindowPos, ShowWindowAsync, SystemParametersInfoW,
+        HWND_TOP, SPI_GETWORKAREA, SWP_ASYNCWINDOWPOS, SWP_SHOWWINDOW, SW_RESTORE,
+    };
+
+    unsafe {
+        let mut wr: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut wr) == 0 {
+            return;
+        }
+        let mut wa = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            (&mut wa as *mut RECT) as *mut core::ffi::c_void,
+            0,
+        );
+        let iconic = IsIconic(hwnd) != 0;
+        let zoomed = IsZoomed(hwnd) != 0;
+        if let Some((x, y, w, h)) = repaired_window_rect(
+            (wr.left, wr.top, wr.right, wr.bottom),
+            (wa.left, wa.top, wa.right, wa.bottom),
+        ) {
+            if !zoomed || force_restore {
+                logger::warn(
+                    "tray",
+                    format!(
+                        "Collapsed/off-screen window detected (iconic={iconic} zoomed={zoomed} rect=({},{}) size={}x{}) -> repairing to {}x{} at ({x},{y})",
+                        wr.left,
+                        wr.top,
+                        wr.right - wr.left,
+                        wr.bottom - wr.top,
+                        w,
+                        h
+                    ),
+                );
+                ShowWindowAsync(hwnd, SW_RESTORE);
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_ASYNCWINDOWPOS | SWP_SHOWWINDOW,
+                );
+            }
+        }
+    }
+}
+
 /// Restores the main `eframe` window from `SW_HIDE` / minimized using strictly **asynchronous**
 /// Win32 calls (`ShowWindowAsync`) so it NEVER deadlocks cross-thread and NEVER re-enters
 /// `eframe::App::update()`. Must only be called from the tray thread, never inside `update()`.
 #[cfg(windows)]
 fn restore_main_window_async(exclude_tray_hwnd: isize) -> bool {
+    use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindowAsync, SW_RESTORE,
-        SW_SHOW,
+        AllowSetForegroundWindow, GetWindowRect, IsIconic, IsZoomed, SetForegroundWindow,
+        ShowWindowAsync, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
     };
     if let Some(hwnd) = find_our_main_window(exclude_tray_hwnd) {
         apply_dark_win32_bg_brush(hwnd);
         unsafe {
+            let iconic = IsIconic(hwnd) != 0;
+            let zoomed = IsZoomed(hwnd) != 0;
+            let mut wr: RECT = std::mem::zeroed();
+            let _ = GetWindowRect(hwnd, &mut wr);
+            logger::info(
+                "tray",
+                format!(
+                    "Window state before restore: iconic={iconic} zoomed={zoomed} pos=({},{}) size={}x{}",
+                    wr.left,
+                    wr.top,
+                    wr.right - wr.left,
+                    wr.bottom - wr.top
+                ),
+            );
             AllowSetForegroundWindow(std::process::id());
-            if IsIconic(hwnd) != 0 {
+            if iconic {
                 ShowWindowAsync(hwnd, SW_RESTORE);
+            } else if zoomed {
+                ShowWindowAsync(hwnd, SW_SHOWMAXIMIZED);
             } else {
                 ShowWindowAsync(hwnd, SW_SHOW);
+            }
+            if !iconic && !zoomed {
+                repair_window_geometry_async(hwnd, false);
             }
             SetForegroundWindow(hwnd);
         }
@@ -899,5 +1019,24 @@ mod tests {
         assert!(should_debounce_show(1000, 1349));
         assert!(!should_debounce_show(1000, 1350));
         assert!(!should_debounce_show(1000, 2000));
+    }
+
+    #[test]
+    fn window_rect_guard_repairs_collapsed_and_offscreen_windows() {
+        let wa_4k = (0, 0, 3840, 2100);
+        // Collapsed 16x38 capsule at top-left (exact bug reported on 2026-12-02!)
+        let fixed = repaired_window_rect((0, 0, 16, 38), wa_4k).expect("must repair 16x38 stub");
+        assert_eq!((fixed.2, fixed.3), (1320, 840));
+        assert!(fixed.0 > 0 && fixed.1 > 0);
+
+        // Off-screen (-32000, -32000) minimized/unplugged-monitor coordinates
+        assert!(repaired_window_rect((-32000, -32000, -30680, -31160), wa_4k).is_some());
+
+        // Small 1366x768 laptop screen clamps cleanly inside work area
+        let fixed_lap = repaired_window_rect((0, 0, 20, 40), (0, 0, 1366, 728)).unwrap();
+        assert!(fixed_lap.2 <= 1366 && fixed_lap.3 <= 728);
+
+        // Healthy visible window is untouched
+        assert_eq!(repaired_window_rect((300, 150, 1620, 990), wa_4k), None);
     }
 }

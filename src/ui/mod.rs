@@ -124,6 +124,7 @@ pub struct TotalControlApp {
     pub tray: SystemTray,
     last_frame: Instant,
     last_rgb_apply: Instant,
+    last_window_repair: Instant,
     pending_ram_rgb_apply: bool,
     pending_mb_rgb_apply: bool,
     config_dirty: bool,
@@ -447,6 +448,7 @@ impl TotalControlApp {
             tray,
             last_frame: Instant::now(),
             last_rgb_apply: Instant::now() - Duration::from_secs(1),
+            last_window_repair: Instant::now() - Duration::from_secs(5),
             pending_ram_rgb_apply: false,
             pending_mb_rgb_apply: false,
             config_dirty: false,
@@ -527,9 +529,12 @@ impl TotalControlApp {
                     self.tray.set_hidden(false);
                     self.was_window_sleeping = false;
                     self.trigger_wake_animation();
-                    // Queued safely for eframe/winit to apply AFTER this dark frame renders (zero re-entrancy / zero white flash)
+                    // Queued safely for eframe/winit to apply AFTER this dark frame renders (zero re-entrancy / zero white flash).
+                    // Only send Minimized(false) when actually minimized so we never overwrite a maximized window's GWL_STYLE!
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    if ctx.input(|i| i.viewport().minimized == Some(true)) {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     ctx.request_repaint();
                 }
@@ -1035,10 +1040,33 @@ impl eframe::App for TotalControlApp {
             return;
         }
 
-        let (minimized, focused) = ctx.input(|i| {
+        let (minimized, focused, inner_size) = ctx.input(|i| {
             let vp = i.viewport();
-            (vp.minimized.unwrap_or(false), vp.focused.unwrap_or(true))
+            let sz = vp.inner_rect.map(|r| r.size());
+            (vp.minimized.unwrap_or(false), vp.focused.unwrap_or(true), sz)
         });
+        // Self-heal if Windows/DWM or a fullscreen game ever collapses our visible window to a tiny 0x0/16x38 stub
+        if !minimized
+            && !self.hidden_to_tray
+            && self.last_window_repair.elapsed() >= Duration::from_millis(1500)
+        {
+            if let Some(sz) = inner_size {
+                if sz.x < 600.0 || sz.y < 400.0 {
+                    self.last_window_repair = Instant::now();
+                    crate::core::logger::warn(
+                        "ui",
+                        format!(
+                            "Detected collapsed visible window ({:.0}x{:.0}) -> restoring to 1320x840",
+                            sz.x, sz.y
+                        ),
+                    );
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(1320.0, 840.0)));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.tray.repair_collapsed_window_if_needed();
+                }
+            }
+        }
         if minimized {
             self.was_window_sleeping = true;
         } else if self.was_window_sleeping {
