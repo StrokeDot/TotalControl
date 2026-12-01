@@ -539,7 +539,6 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
 
     // 5. Motherboard & BIOS (Red MSI / Universal Board + aligned BIOS & Check + aligned status row)
     {
-        let updates_n = app.driver_report.updates_available_count();
         let bios_latest = app
             .driver_report
             .bios_item()
@@ -585,10 +584,11 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
                     TEXT_PRIMARY
                 }),
         );
+        let bios_has_update = bios_latest.is_some();
         m4.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let btn_lbl = if updates_n > 0 { "Updates" } else { "Check" };
+            let btn_lbl = if bios_has_update { "Update" } else { "Check" };
             let btn = egui::Button::new(
-                RichText::new(btn_lbl).size(11.0).color(if updates_n > 0 {
+                RichText::new(btn_lbl).size(11.0).color(if bios_has_update {
                     NEON_AMBER
                 } else {
                     TEXT_PRIMARY
@@ -597,7 +597,7 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
             .fill(Color32::from_rgb(18, 23, 45))
             .stroke(Stroke::new(
                 1.0_f32,
-                if updates_n > 0 {
+                if bios_has_update {
                     NEON_AMBER
                 } else {
                     Color32::from_rgb(92, 108, 162)
@@ -621,15 +621,12 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
             f4.label(RichText::new("Checking...").size(10.2).color(NEON_CYAN));
         } else if fw_blocked {
             f4.label(RichText::new("Allow firewall").size(10.2).color(NEON_AMBER));
-        } else if updates_n > 0 {
+        } else if bios_has_update {
             f4.label(
-                RichText::new(format!(
-                    "{updates_n} update{}",
-                    if updates_n == 1 { "" } else { "s" }
-                ))
-                .size(10.2)
-                .color(NEON_AMBER)
-                .strong(),
+                RichText::new("BIOS update available")
+                    .size(10.2)
+                    .color(NEON_AMBER)
+                    .strong(),
             );
         } else if checked_online {
             let (cr, _) = f4.allocate_exact_size(vec2(11.0, 11.0), egui::Sense::hover());

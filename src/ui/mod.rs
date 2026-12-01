@@ -1117,10 +1117,28 @@ impl eframe::App for TotalControlApp {
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(2.0);
                         if self.config.enable_fan_control {
                             logo::status_pill(ui, "Auto Cooling Active", theme::NEON_GREEN);
                         } else {
                             logo::status_pill(ui, "Safe Monitor Mode", theme::NEON_CYAN);
+                        }
+
+                        // Driver / system updates pill right next to Auto Cooling Active (clicks straight to Drivers & BIOS)
+                        let updates_n = self.driver_report.updates_available_count();
+                        if updates_n > 0 {
+                            ui.add_space(8.0);
+                            let upd_lbl = if updates_n == 1 {
+                                "1 Driver Update".to_string()
+                            } else {
+                                format!("{updates_n} Updates Available")
+                            };
+                            if logo::status_pill_button(ui, &upd_lbl, theme::NEON_AMBER)
+                                .on_hover_text("Click to review and install available updates in Drivers & BIOS")
+                                .clicked()
+                            {
+                                self.page = NavPage::DriversAndBios;
+                            }
                         }
 
                         // Only show a plain-text alert pill if a real conflict or high-temp alert is active

@@ -1551,39 +1551,68 @@ pub fn paint_status_dot(ui: &mut egui::Ui, color: Color32) {
     ui.painter().circle_filled(rect.center(), 3.2, color);
 }
 
-/// Sleek frosted dark-glass status pill with a glowing status dot (matches the left sidebar chrome).
+/// Sleek frosted dark-glass status pill with a glowing status dot (always left-to-right).
 pub fn status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
+    let _ = status_pill_impl(ui, text, color, false);
+}
+
+/// Clickable version of `status_pill` matching the exact frosted-glass top-bar pill style.
+pub fn status_pill_button(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    status_pill_impl(ui, text, color, true)
+}
+
+fn status_pill_impl(
+    ui: &mut egui::Ui,
+    text: &str,
+    color: Color32,
+    clickable: bool,
+) -> egui::Response {
     let border = Color32::from_rgba_unmultiplied(
         ((color.r() as u16 + 148) / 2) as u8,
         ((color.g() as u16 + 132) / 2) as u8,
         ((color.b() as u16 + 210) / 2) as u8,
-        140,
+        145,
     );
-    let resp = egui::Frame::NONE
+    let inner = egui::Frame::NONE
         .fill(Color32::from_rgb(19, 23, 44))
         .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(9, 3))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let (dr, _) = ui.allocate_exact_size(vec2(8.0, 12.0), egui::Sense::hover());
                 ui.painter().circle_filled(
                     dr.center(),
                     4.6,
-                    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 52),
+                    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 54),
                 );
                 ui.painter().circle_filled(dr.center(), 2.8, color);
                 ui.label(egui::RichText::new(text).size(11.0).color(TEXT_PRIMARY));
             });
         });
-    let r = resp.response.rect;
+    let r = inner.response.rect;
+    let resp = if clickable {
+        let click_resp = ui.interact(r, ui.id().with(text), egui::Sense::click());
+        if click_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            ui.painter().rect_filled(
+                r,
+                CornerRadius::same(10),
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 18),
+            );
+        }
+        click_resp
+    } else {
+        inner.response
+    };
     let sheen = Rect::from_min_max(r.min, pos2(r.max.x, r.center().y));
     ui.painter().rect_filled(
         sheen,
         CornerRadius::same(10),
         Color32::from_rgba_unmultiplied(208, 196, 255, 11),
     );
+    resp
 }
 
 /// Draws a crisp card header with the 3D frosted sidebar icon texture + bold title.
