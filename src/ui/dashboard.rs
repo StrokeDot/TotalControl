@@ -196,9 +196,16 @@ fn render_hero_banner(app: &mut TotalControlApp, ui: &mut Ui, time: f64) {
 
 fn paint_tex_icon(ui: &mut Ui, tex: &egui::TextureHandle, size: egui::Vec2) {
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let ts = tex.size_vec2();
+    let draw_rect = if ts.x > 0.0 && ts.y > 0.0 {
+        let scale = (rect.width() / ts.x).min(rect.height() / ts.y);
+        egui::Rect::from_center_size(rect.center(), ts * scale)
+    } else {
+        rect
+    };
     ui.painter().image(
         tex.id(),
-        rect,
+        draw_rect,
         egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
         Color32::WHITE,
     );
@@ -323,7 +330,7 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
         ui1.set_width(c1.width());
         ui1.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            paint_tex_icon(ui, cpu_tex, vec2(42.0, 42.0));
+            paint_tex_icon(ui, cpu_tex, vec2(44.0, 44.0));
             ui.vertical(|ui| {
                 ui.add_space(2.0);
                 ui.label(RichText::new("CPU").size(13.0).strong().color(TEXT_PRIMARY));
@@ -376,7 +383,7 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
         ui2.set_width(c2.width());
         ui2.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            paint_tex_icon(ui, gpu_tex, vec2(48.0, 40.0));
+            paint_tex_icon(ui, gpu_tex, vec2(56.0, 40.0));
             ui.vertical(|ui| {
                 ui.add_space(2.0);
                 ui.label(RichText::new("GPU").size(13.0).strong().color(TEXT_PRIMARY));
@@ -399,7 +406,7 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
         paint_gradient_bar(&mut ui2, gpu_pct / 100.0, 5.5, gpu_bar_l, gpu_accent);
     }
 
-    // 4. RAM (Glowing 3D Front Black & White DDR5 Stick + % | Used/Total GB + Silver->Ice bar)
+    // 4. RAM (Glowing 3D Front Gold DDR5 Stick + % | Used/Total GB + Warm Gold bar)
     {
         let c3 = col_rects[3].shrink2(vec2(12.0, 0.0));
         let mut ui3 = ui.new_child(
@@ -410,7 +417,7 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
         ui3.set_width(c3.width());
         ui3.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            paint_tex_icon(ui, &app.textures.hw_ram_ddr5, vec2(48.0, 40.0));
+            paint_tex_icon(ui, &app.textures.hw_ram_ddr5, vec2(56.0, 40.0));
             ui.vertical(|ui| {
                 ui.add_space(1.0);
                 ui.label(RichText::new("RAM").size(13.0).strong().color(TEXT_PRIMARY));
@@ -442,8 +449,8 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
             &mut ui3,
             s.ram_usage_pct / 100.0,
             5.5,
-            Color32::from_rgb(198, 210, 228),
-            Color32::from_rgb(56, 189, 248),
+            Color32::from_rgb(245, 158, 11),
+            Color32::from_rgb(253, 224, 71),
         );
     }
 
@@ -476,7 +483,7 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
         ui4.set_width(c4.width());
         ui4.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            paint_tex_icon(ui, mb_tex, vec2(42.0, 42.0));
+            paint_tex_icon(ui, mb_tex, vec2(44.0, 44.0));
             ui.vertical(|ui| {
                 ui.add_space(2.0);
                 ui.label(
