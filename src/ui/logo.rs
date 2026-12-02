@@ -18,10 +18,9 @@ const MOTHERBOARD_MSI_PNG_BYTES: &[u8] = include_bytes!("../../assets/motherboar
 const MOTHERBOARD_MSI_GLOW_PNG_BYTES: &[u8] = include_bytes!("../../assets/motherboard_msi_glow.png");
 const FAN_RING_PNG_BYTES: &[u8] = include_bytes!("../../assets/fan_ring.png");
 const FAN_BLADES_PNG_BYTES: &[u8] = include_bytes!("../../assets/fan_blades.png");
-const RAM_BODY_PNG_BYTES: &[u8] = include_bytes!("../../assets/ram_stick_body.png");
-const RAM_DIFFUSER_PNG_BYTES: &[u8] = include_bytes!("../../assets/ram_stick_diffuser.png");
-const RAM_GLOW_PNG_BYTES: &[u8] = include_bytes!("../../assets/ram_stick_glow.png");
-const RAM_OUTLINE_PNG_BYTES: &[u8] = include_bytes!("../../assets/ram_stick_outline.png");
+const RAM_DDR5_BODY_PNG_BYTES: &[u8] = include_bytes!("../../assets/ram_ddr5_body.png");
+const RAM_DDR5_GLOW_PNG_BYTES: &[u8] = include_bytes!("../../assets/ram_ddr5_glow.png");
+const RAM_DDR5_OUTLINE_PNG_BYTES: &[u8] = include_bytes!("../../assets/ram_ddr5_outline.png");
 
 const NAV_DASHBOARD_PNG: &[u8] = include_bytes!("../../assets/icons/nav_dashboard.png");
 const NAV_COOLING_PNG: &[u8] = include_bytes!("../../assets/icons/nav_cooling.png");
@@ -44,6 +43,11 @@ const HW_RAM_DDR5_PNG: &[u8] = include_bytes!("../../assets/icons/hw_ram_ddr5.pn
 const HW_MB_MSI_PNG: &[u8] = include_bytes!("../../assets/icons/hw_mb_msi.png");
 const HW_MB_GENERIC_PNG: &[u8] = include_bytes!("../../assets/icons/hw_mb_generic.png");
 
+const DRV_WIFI_PNG: &[u8] = include_bytes!("../../assets/icons/drv_wifi.png");
+const DRV_ETHERNET_PNG: &[u8] = include_bytes!("../../assets/icons/drv_ethernet.png");
+const DRV_BLUETOOTH_PNG: &[u8] = include_bytes!("../../assets/icons/drv_bluetooth.png");
+const DRV_AUDIO_PNG: &[u8] = include_bytes!("../../assets/icons/drv_audio.png");
+
 /// GPU-uploaded supersampled textures loaded once at startup.
 pub struct UiTextures {
     pub logo: TextureHandle,
@@ -51,10 +55,9 @@ pub struct UiTextures {
     pub motherboard_msi_glow: TextureHandle,
     pub fan_ring: TextureHandle,
     pub fan_blades: TextureHandle,
-    pub ram_body: TextureHandle,
-    pub ram_diffuser: TextureHandle,
-    pub ram_glow: TextureHandle,
-    pub ram_outline: TextureHandle,
+    pub ram_ddr5_body: TextureHandle,
+    pub ram_ddr5_glow: TextureHandle,
+    pub ram_ddr5_outline: TextureHandle,
     pub nav_dashboard: TextureHandle,
     pub nav_cooling: TextureHandle,
     pub nav_lighting: TextureHandle,
@@ -74,11 +77,50 @@ pub struct UiTextures {
     pub hw_ram_ddr5: TextureHandle,
     pub hw_mb_msi: TextureHandle,
     pub hw_mb_generic: TextureHandle,
+    pub drv_shield_silver: TextureHandle,
+    pub drv_mb_msi_silver: TextureHandle,
+    pub drv_mb_generic_silver: TextureHandle,
+    pub drv_gpu_nvidia_silver: TextureHandle,
+    pub drv_gpu_generic_silver: TextureHandle,
+    pub drv_cpu_intel_silver: TextureHandle,
+    pub drv_cpu_amd_silver: TextureHandle,
+    pub drv_me_silver: TextureHandle,
+    pub drv_wifi: TextureHandle,
+    pub drv_ethernet: TextureHandle,
+    pub drv_bluetooth: TextureHandle,
+    pub drv_audio: TextureHandle,
 }
 
 fn load_png_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> TextureHandle {
     let color_image = if let Ok(img) = image::load_from_memory(bytes) {
         let rgba = img.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+    } else {
+        egui::ColorImage::new([16, 16], Color32::TRANSPARENT)
+    };
+    ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR)
+}
+
+/// Converts an embedded colored 3D app icon into a brushed cool-titanium silver variant at load time
+/// (0 extra binary bytes, 100% matching silhouette & lighting across Drivers & BIOS cards).
+fn load_silver_png_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> TextureHandle {
+    let color_image = if let Ok(img) = image::load_from_memory(bytes) {
+        let mut rgba = img.to_rgba8();
+        for px in rgba.pixels_mut() {
+            let a = px[3];
+            if a == 0 {
+                continue;
+            }
+            let lum = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32) / 255.0;
+            // Subtle metallic S-curve + cool brushed-titanium tint
+            let lifted = (lum.powf(0.88) * 1.10).clamp(0.0, 1.0);
+            let s = lifted * lifted * (3.0 - 2.0 * lifted);
+            let m = lifted * 0.65 + s * 0.35;
+            px[0] = (m * 238.0).clamp(0.0, 255.0) as u8;
+            px[1] = (m * 244.0).clamp(0.0, 255.0) as u8;
+            px[2] = (m * 255.0).clamp(0.0, 255.0) as u8;
+        }
         let size = [rgba.width() as usize, rgba.height() as usize];
         egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
     } else {
@@ -99,10 +141,9 @@ impl UiTextures {
             ),
             fan_ring: load_png_texture(ctx, "tc_fan_ring", FAN_RING_PNG_BYTES),
             fan_blades: load_png_texture(ctx, "tc_fan_blades", FAN_BLADES_PNG_BYTES),
-            ram_body: load_png_texture(ctx, "tc_ram_body", RAM_BODY_PNG_BYTES),
-            ram_diffuser: load_png_texture(ctx, "tc_ram_diffuser", RAM_DIFFUSER_PNG_BYTES),
-            ram_glow: load_png_texture(ctx, "tc_ram_glow", RAM_GLOW_PNG_BYTES),
-            ram_outline: load_png_texture(ctx, "tc_ram_outline", RAM_OUTLINE_PNG_BYTES),
+            ram_ddr5_body: load_png_texture(ctx, "tc_ram_ddr5_body", RAM_DDR5_BODY_PNG_BYTES),
+            ram_ddr5_glow: load_png_texture(ctx, "tc_ram_ddr5_glow", RAM_DDR5_GLOW_PNG_BYTES),
+            ram_ddr5_outline: load_png_texture(ctx, "tc_ram_ddr5_outline", RAM_DDR5_OUTLINE_PNG_BYTES),
             nav_dashboard: load_png_texture(ctx, "tc_nav_dashboard", NAV_DASHBOARD_PNG),
             nav_cooling: load_png_texture(ctx, "tc_nav_cooling", NAV_COOLING_PNG),
             nav_lighting: load_png_texture(ctx, "tc_nav_lighting", NAV_LIGHTING_PNG),
@@ -122,6 +163,18 @@ impl UiTextures {
             hw_ram_ddr5: load_png_texture(ctx, "tc_hw_ram_ddr5", HW_RAM_DDR5_PNG),
             hw_mb_msi: load_png_texture(ctx, "tc_hw_mb_msi", HW_MB_MSI_PNG),
             hw_mb_generic: load_png_texture(ctx, "tc_hw_mb_generic", HW_MB_GENERIC_PNG),
+            drv_shield_silver: load_silver_png_texture(ctx, "tc_drv_shield_silver", NAV_DRIVERS_PNG),
+            drv_mb_msi_silver: load_silver_png_texture(ctx, "tc_drv_mb_msi_silver", HW_MB_MSI_PNG),
+            drv_mb_generic_silver: load_silver_png_texture(ctx, "tc_drv_mb_generic_silver", HW_MB_GENERIC_PNG),
+            drv_gpu_nvidia_silver: load_silver_png_texture(ctx, "tc_drv_gpu_nvidia_silver", HW_GPU_NVIDIA_PNG),
+            drv_gpu_generic_silver: load_silver_png_texture(ctx, "tc_drv_gpu_generic_silver", HW_GPU_GENERIC_PNG),
+            drv_cpu_intel_silver: load_silver_png_texture(ctx, "tc_drv_cpu_intel_silver", HW_CPU_INTEL_PNG),
+            drv_cpu_amd_silver: load_silver_png_texture(ctx, "tc_drv_cpu_amd_silver", HW_CPU_AMD_PNG),
+            drv_me_silver: load_silver_png_texture(ctx, "tc_drv_me_silver", NAV_SETTINGS_PNG),
+            drv_wifi: load_png_texture(ctx, "tc_drv_wifi", DRV_WIFI_PNG),
+            drv_ethernet: load_png_texture(ctx, "tc_drv_ethernet", DRV_ETHERNET_PNG),
+            drv_bluetooth: load_png_texture(ctx, "tc_drv_bluetooth", DRV_BLUETOOTH_PNG),
+            drv_audio: load_png_texture(ctx, "tc_drv_audio", DRV_AUDIO_PNG),
         }
     }
 
@@ -633,13 +686,13 @@ pub fn apply_picked_color(zone: &mut ZoneLightingConfig, new_color: [u8; 3]) {
 }
 
 /// Evaluates the live rendered RGB color for a segment at normalized `phase` (`0.0..=1.0`),
-/// calibrated to realistic physical hardware LED pacing (calm, silky motion — never frantic!).
+/// calibrated to smooth, vivid physical ARGB hardware pacing.
 pub fn live_zone_color(cfg: &ZoneLightingConfig, phase: f32, time: f64) -> Color32 {
     if !cfg.enabled || cfg.effect == RgbEffect::Off {
         return Color32::from_rgb(26, 30, 44);
     }
-    // Realistic hardware LED speed: 0% -> 0.16x, 50% -> 0.53x, 75% -> 0.72x, 100% -> 0.90x
-    let speed = 0.16 + (cfg.speed as f32 / 100.0) * 0.74;
+    // Smooth, visibly fluid hardware LED pacing: 0% -> 0.28x, 50% -> 0.84x, 75% -> 1.12x, 100% -> 1.40x
+    let speed = 0.28 + (cfg.speed as f32 / 100.0) * 1.12;
     let t = (time as f32) * speed;
     let primary = Color32::from_rgb(cfg.color[0], cfg.color[1], cfg.color[2]);
     let secondary = Color32::from_rgb(cfg.color2[0], cfg.color2[1], cfg.color2[2]);
@@ -648,32 +701,43 @@ pub fn live_zone_color(cfg: &ZoneLightingConfig, phase: f32, time: f64) -> Color
         RgbEffect::Off => Color32::from_rgb(26, 30, 44),
         RgbEffect::Static => primary,
         RgbEffect::Breathing => {
-            // Smooth ~3.8s cosine breath at 70% speed
-            let breath = 0.5 - 0.5 * (t * 2.2).cos();
-            let pulse = 0.18 + 0.82 * breath;
+            // Silky deep cosine breath with gentle spatial shimmer across zones
+            let breath = 0.5 - 0.5 * (t * 2.1 - phase * 0.45).cos();
+            let pulse = 0.10 + 0.90 * breath.powf(1.25);
             scale_c32(primary, pulse)
         }
         RgbEffect::Flashing => {
-            let wave = (t * 3.0).sin();
-            let pulse = if wave >= 0.0 { 1.0 } else { 0.14 };
+            // Crisp strobe flash with quick luminous decay tail (keeps pure primary hue!)
+            let cyc = (t * 1.35).rem_euclid(1.0);
+            let pulse = if cyc < 0.24 {
+                1.0
+            } else {
+                let d = ((cyc - 0.24) / 0.76).clamp(0.0, 1.0);
+                0.10 + 0.90 * (1.0 - d).powf(2.6)
+            };
             scale_c32(primary, pulse)
         }
         RgbEffect::ColorWave => {
-            let mix = 0.5 + 0.5 * (t * 1.6 + phase * std::f32::consts::TAU).sin();
-            lerp_color(primary, secondary, mix)
+            let mix = 0.5 + 0.5 * (t * 2.1 - phase * std::f32::consts::TAU).sin();
+            let sheen = 0.86 + 0.14 * (t * 2.1 - phase * std::f32::consts::TAU * 2.0).cos();
+            scale_c32(lerp_color(primary, secondary, mix), sheen)
         }
         RgbEffect::Meteor => {
-            let head = (t * 0.55).rem_euclid(1.0);
-            let dist = (phase.rem_euclid(1.0) - head).rem_euclid(1.0);
-            let tail = (1.0 - dist * 2.6).clamp(0.12, 1.0).powf(1.4);
-            lerp_color(scale_c32(secondary, 0.20), primary, tail)
+            let head = (t * 0.68).rem_euclid(1.0);
+            let dist = (head - phase.rem_euclid(1.0)).rem_euclid(1.0);
+            let tail = (1.0 - dist * 2.35).clamp(0.0, 1.0).powf(1.85);
+            let ambient = scale_c32(secondary, 0.16);
+            lerp_color(ambient, primary, tail)
         }
-        RgbEffect::SpectrumCycle => rainbow_at(t * 0.11),
+        RgbEffect::SpectrumCycle => {
+            // Smooth continuous full-spectrum glide with a subtle spatial sheen across the hardware
+            rainbow_at(t * 0.15 + phase * 0.18)
+        }
         RgbEffect::ColorShift => {
-            let pulse = 0.42 + 0.58 * (0.5 - 0.5 * (t * 1.4).cos());
-            scale_c32(rainbow_at(t * 0.09), pulse)
+            let pulse = 0.34 + 0.66 * (0.5 - 0.5 * (t * 1.85 - phase * 0.6).cos());
+            scale_c32(rainbow_at(t * 0.14 + phase * 0.10), pulse)
         }
-        RgbEffect::RainbowWave => rainbow_at(phase * 0.85 + t * 0.15),
+        RgbEffect::RainbowWave => rainbow_at(phase * 0.92 - t * 0.32),
     };
 
     let b = (cfg.brightness as f32 / 100.0).clamp(0.12, 1.0);
@@ -689,19 +753,23 @@ fn scale_c32(c: Color32, f: f32) -> Color32 {
     )
 }
 
-/// Renders a textured LED glow mask with smooth multi-zone vertex-color tinting across a 4x4 grid,
-/// so RGB effects flow naturally across the real light channels of the titanium-gray MSI board.
+/// Renders a high-resolution multi-zone vertex-colored LED glow mask across `cols x rows`,
+/// giving silky smooth continuous color sweeps, waves, and meteors across real hardware LED channels.
+#[allow(clippy::too_many_arguments)]
 fn paint_multizone_led_mask(
     painter: &Painter,
     rect: Rect,
     glow_tex: &TextureHandle,
     cfg: &ZoneLightingConfig,
     time: f64,
+    cols: usize,
+    rows: usize,
+    phase_offset: f32,
+    phase_u: f32,
+    phase_v: f32,
     alpha_scale: f32,
     whiten_core: f32,
 ) {
-    let cols = 4usize;
-    let rows = 4usize;
     let mut mesh = Mesh::with_texture(glow_tex.id());
     for iy in 0..=rows {
         let v = iy as f32 / rows as f32;
@@ -709,15 +777,16 @@ fn paint_multizone_led_mask(
         for ix in 0..=cols {
             let u = ix as f32 / cols as f32;
             let x = rect.left() + u * rect.width();
-            // Diagonal phase across board (top-left VRM -> Dragon -> bottom-right MSI shield)
-            let phase = u * 0.55 + v * 0.45;
+            let phase = phase_offset + u * phase_u + v * phase_v;
             let base = live_zone_color(cfg, phase, time);
+            // Emphasize luminous hot-filament highlight only where LED intensity is bright
+            let intensity = base.r().max(base.g()).max(base.b()) as f32 / 255.0;
             let tinted = if whiten_core > 0.0 {
-                lerp_color(base, Color32::WHITE, whiten_core)
+                lerp_color(base, Color32::WHITE, whiten_core * intensity)
             } else {
                 base
             };
-            let a = (255.0 * alpha_scale).clamp(0.0, 255.0) as u8;
+            let a = (255.0 * alpha_scale * (0.25 + 0.75 * intensity.sqrt())).clamp(0.0, 255.0) as u8;
             mesh.vertices.push(egui::epaint::Vertex {
                 pos: pos2(x, y),
                 uv: pos2(u, v),
@@ -739,8 +808,8 @@ fn paint_multizone_led_mask(
     painter.add(Shape::mesh(mesh));
 }
 
-/// Studio-grade titanium-gunmetal MSI Dragon motherboard preview with volumetric soft underglow
-/// and real tinted LED strip overlays matching the exact hardware light channels (zero flat circles!).
+/// Studio-grade titanium-gunmetal MSI Dragon motherboard preview with animated volumetric aura
+/// and high-resolution (`12x12`) multi-zone LED channel lighting.
 pub fn paint_motherboard_preview(
     painter: &Painter,
     rect: Rect,
@@ -768,47 +837,41 @@ pub fn paint_motherboard_preview(
         Color32::from_rgb(11, 14, 28),
     );
 
-    let pad = (rect.height() * 0.03).clamp(2.0, 5.0);
+    let pad = (rect.height() * 0.035).clamp(2.5, 6.0);
     let side = (rect.width() - pad * 2.0).min(rect.height() - pad * 2.0).max(28.0);
     let board_rect = Rect::from_center_size(rect.center(), vec2(side, side));
 
     let lit = cfg.enabled && cfg.effect != RgbEffect::Off;
     let bright = (cfg.brightness as f32 / 100.0).clamp(0.15, 1.0);
 
-    // 1. Volumetric smooth-falloff ambient glow behind the board (true radial gradient -> ZERO hard edges!)
+    // 1. Dynamic volumetric case underglow behind the board (expands & shifts cleanly with live effect!)
     if lit {
-        let c_vrm = live_zone_color(cfg, 0.12, time);
-        let c_top = live_zone_color(cfg, 0.38, time);
-        let c_msi = live_zone_color(cfg, 0.72, time);
-        let amb_a = (72.0 * bright) as u8;
-        paint_soft_radial_glow(
-            &clipped,
-            pos2(board_rect.left() + side * 0.24, board_rect.top() + side * 0.42),
-            side * 0.62,
-            c_vrm,
-            amb_a,
-        );
-        paint_soft_radial_glow(
-            &clipped,
-            pos2(board_rect.left() + side * 0.56, board_rect.top() + side * 0.22),
-            side * 0.48,
-            c_top,
-            (amb_a as f32 * 0.75) as u8,
-        );
-        paint_soft_radial_glow(
-            &clipped,
-            pos2(board_rect.left() + side * 0.56, board_rect.bottom() - side * 0.20),
-            side * 0.64,
-            c_msi,
-            amb_a,
-        );
+        let anchors: [(f32, f32, f32, f32); 4] = [
+            (0.16, 0.38, 0.10, 0.64), // Left VRM & Dragon
+            (0.56, 0.16, 0.34, 0.52), // Top VRM heatsink
+            (0.54, 0.84, 0.66, 0.66), // Bottom MSI PCH shield
+            (0.84, 0.72, 0.88, 0.50), // Lower-right accent
+        ];
+        for (fx, fy, ph, rad_mult) in anchors {
+            let col = live_zone_color(cfg, ph, time);
+            let intensity = col.r().max(col.g()).max(col.b()) as f32 / 255.0;
+            let rad = side * rad_mult * (0.82 + 0.24 * intensity);
+            let amb_a = (86.0 * bright * (0.35 + 0.65 * intensity)) as u8;
+            paint_soft_radial_glow(
+                &clipped,
+                pos2(board_rect.left() + side * fx, board_rect.top() + side * fy),
+                rad,
+                col,
+                amb_a,
+            );
+        }
     }
 
     // 2. Crisp neutral titanium-gunmetal MSI Dragon + msi board
     let base_tint = if lit {
         Color32::WHITE
     } else {
-        Color32::from_rgb(188, 194, 212)
+        Color32::from_rgb(178, 184, 204)
     };
     clipped.image(
         motherboard_tex.id(),
@@ -817,7 +880,7 @@ pub fn paint_motherboard_preview(
         base_tint,
     );
 
-    // 3. Real board LED light channels illuminated with smooth multi-zone live RGB!
+    // 3. Smooth 12x12 multi-zone LED light strips + luminous white-hot LED core pass
     if lit {
         paint_multizone_led_mask(
             &clipped,
@@ -825,18 +888,27 @@ pub fn paint_motherboard_preview(
             motherboard_glow_tex,
             cfg,
             time,
-            0.95 * bright,
+            12,
+            12,
+            0.0,
+            0.55,
+            0.45,
+            1.00 * bright,
             0.0,
         );
-        // Subtle crisp luminous core so bright colors pop cleanly on dark gunmetal
         paint_multizone_led_mask(
             &clipped,
             board_rect,
             motherboard_glow_tex,
             cfg,
             time,
-            0.42 * bright,
-            0.48,
+            12,
+            12,
+            0.0,
+            0.55,
+            0.45,
+            0.52 * bright,
+            0.54,
         );
     }
 
@@ -849,7 +921,7 @@ pub fn paint_motherboard_preview(
 }
 
 /// Interactive result returned by `interactive_ram_preview`:
-/// - `ClickStick(i)` -> toggle highlight on stick `i` (clicking the already-highlighted stick returns to normal!)
+/// - `ToggleStick(i)` -> toggle highlight on stick `i` (clicking the already-highlighted stick returns to normal!)
 /// - `ClearSelection` -> clicked empty studio background -> return to normal!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RamPreviewEvent {
@@ -858,12 +930,11 @@ pub enum RamPreviewEvent {
     ClearSelection,
 }
 
-/// Crisp SVG-look 3D DDR5 RAM selector using 2x-supersampled layered GPU textures:
-/// - Shows ONLY the motherboard's detected sticks (e.g. 2 sticks: `DIMMA2` & `DIMMB2`).
-/// - Click a stick -> smoothly lifts & highlights ONLY that stick with a glowing cyan SVG outline.
+/// Studio-grade front-facing titanium DDR5 RAM selector aligned 1:1 with the MSI Motherboard preview:
+/// - Shows ONLY the motherboard's detected sticks (e.g. `DIMMA2` & `DIMMB2`).
+/// - Click a stick -> smoothly lifts & highlights ONLY that stick with a glowing cyan outline.
 /// - Click the same stick again (or empty space) -> smoothly glides back to normal.
-/// - Click the other stick -> switches highlight smoothly to that stick!
-/// - Live 10-zone horizontal UV tinting across each stick's 3D acrylic diffuser at 60 FPS!
+/// - Smooth 16x4 multi-zone live RGB lighting flowing across every LED channel + soft ambient bloom!
 #[allow(clippy::too_many_arguments)]
 pub fn interactive_ram_preview(
     ui: &mut egui::Ui,
@@ -885,74 +956,59 @@ pub fn interactive_ram_preview(
     }
     let clipped = outer_painter.with_clip_rect(clip);
 
-    // Deep obsidian studio backdrop
+    // Identical deep obsidian studio backdrop to Motherboard Lighting
     paint_shaded_quad(
         &clipped,
         rect.left_top(),
         rect.right_top(),
         rect.right_bottom(),
         rect.left_bottom(),
-        Color32::from_rgb(8, 11, 22),
+        Color32::from_rgb(9, 12, 24),
         Color32::from_rgb(13, 17, 34),
-        Color32::from_rgb(7, 9, 19),
+        Color32::from_rgb(8, 10, 21),
         Color32::from_rgb(11, 14, 28),
     );
 
     let count = sticks.len().clamp(1, 4);
-    let w = rect.width();
-    let h = rect.height();
-    let aspect = 440.0_f32 / 240.0_f32;
+    let ts = tex.ram_ddr5_body.size_vec2();
+    let aspect = if ts.y > 1.0 { ts.x / ts.y } else { 340.0 / 187.0 };
 
-    // Fit photorealistic TeamGroup T-Force Delta RGB DDR5 sprites cleanly inside the studio box
-    let stick_w = (w * 0.96).min(h * 1.48);
-    let stick_h = stick_w / aspect;
-    let total_span_y = match count {
+    let pad_x = (rect.width() * 0.05).clamp(5.0, 12.0);
+    let pad_y = (rect.height() * 0.05).clamp(4.0, 10.0);
+    let label_gutter = if rect.width() > 190.0 { 28.0 } else { 20.0 };
+    let max_w = (rect.width() - pad_x * 2.0 - label_gutter).max(48.0);
+    let gap_y = match count {
         1 => 0.0,
-        2 => (h - stick_h - 6.0).clamp(24.0, stick_h * 0.72),
-        3 => (h - stick_h - 6.0).clamp(32.0, stick_h * 1.05),
-        _ => (h - stick_h - 6.0).clamp(36.0, stick_h * 1.25),
+        2 => (rect.height() * 0.055).clamp(4.0, 10.0),
+        _ => (rect.height() * 0.03).clamp(2.0, 6.0),
     };
-    let start_y = rect.center().y - (stick_h + total_span_y) * 0.5;
-    let start_x = rect.center().x - stick_w * 0.5 - (count.saturating_sub(1) as f32) * 3.0;
+    let avail_h = (rect.height() - pad_y * 2.0 - gap_y * (count.saturating_sub(1) as f32)).max(24.0);
+    let max_each_h = avail_h / count as f32;
+
+    let stick_h = max_each_h.min(max_w / aspect);
+    let stick_w = stick_h * aspect;
+    let total_h = stick_h * count as f32 + gap_y * (count.saturating_sub(1) as f32);
+    let start_y = rect.center().y - total_h * 0.5;
+    let stick_x = rect.left() + pad_x + ((max_w - stick_w) * 0.5).max(0.0);
 
     let mut stick_rects = Vec::with_capacity(count);
-    let mut hit_polys = Vec::with_capacity(count);
-
     for idx in 0..count {
-        let frac = if count == 1 {
-            0.0
-        } else {
-            idx as f32 / (count - 1) as f32
-        };
         let lift = stick_lifts.get(idx).copied().unwrap_or(0.0);
-        let lift_px = lift * (h * 0.048).clamp(3.5, 7.0);
-        let x = start_x + frac * ((count - 1) as f32 * 6.0);
-        let y = start_y + frac * total_span_y - lift_px;
-        let r = Rect::from_min_size(pos2(x, y), vec2(stick_w, stick_h));
-
-        // Accurate angled silhouette quad matching the real T-Force Delta RGB DDR5 sprite (440x240)
-        let poly = [
-            pos2(r.left() + r.width() * 0.13, r.top() + r.height() * 0.36),
-            pos2(r.left() + r.width() * 0.86, r.top() + r.height() * 0.09),
-            pos2(r.left() + r.width() * 0.86, r.top() + r.height() * 0.58),
-            pos2(r.left() + r.width() * 0.14, r.top() + r.height() * 0.90),
-        ];
-        stick_rects.push(r);
-        hit_polys.push(poly);
+        let lift_px = lift * (rect.height() * 0.035).clamp(2.5, 5.5);
+        let y = start_y + idx as f32 * (stick_h + gap_y) - lift_px;
+        stick_rects.push(Rect::from_min_size(pos2(stick_x, y), vec2(stick_w, stick_h)));
     }
 
-    // Hit-test front-to-back so the foreground stick wins cleanly
     let pointer_pos = ui.input(|i| i.pointer.hover_pos());
     let mut hovered_idx: Option<usize> = None;
     if let Some(pt) = pointer_pos {
-        for idx in (0..count).rev() {
-            if point_in_quad(pt, &hit_polys[idx]) {
+        for (idx, r) in stick_rects.iter().enumerate() {
+            if r.expand(2.0).contains(pt) {
                 hovered_idx = Some(idx);
                 break;
             }
         }
     }
-
     if hovered_idx.is_some() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -973,109 +1029,105 @@ pub fn interactive_ram_preview(
     let uv_full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     let pulse = 0.5 + 0.5 * ((time as f32) * 4.5).sin();
 
-    // Render sticks back-to-front using layered crisp SVG textures!
     for idx in 0..count {
         let r = stick_rects[idx];
         let cfg = if sync_all { synced_cfg } else { &sticks[idx] };
         let is_selected = !sync_all && selected_stick == Some(idx);
         let is_hovered = hovered_idx == Some(idx);
         let lift = stick_lifts.get(idx).copied().unwrap_or(0.0);
+        let focus_dim = if any_selected && !is_selected { 0.62 } else { 1.0 };
+        let stick_phase_off = idx as f32 * 0.24;
 
-        // Dim non-selected sticks slightly when another stick is focused so the highlighted one pops!
-        let focus_dim = if any_selected && !is_selected {
-            0.70_f32
-        } else {
-            1.0_f32
-        };
-
-        // 1. Real Gaussian-blurred live RGB bloom behind/around the diffuser (0 bloom when Off!)
         let stick_lit = cfg.enabled && cfg.effect != RgbEffect::Off;
+        let bright = (cfg.brightness as f32 / 100.0).clamp(0.15, 1.0);
+
+        // 1. Soft animated volumetric ambient bloom behind each lit DDR5 stick
         if stick_lit {
-            let bright = (cfg.brightness as f32 / 100.0).clamp(0.15, 1.0);
-            let glow_col = live_zone_color(cfg, idx as f32 * 0.26 + 0.5, time);
-            let glow_alpha = ((if is_selected { 215.0 } else { 155.0 }) * focus_dim * bright) as u8;
-            clipped.image(
-                tex.ram_glow.id(),
-                r,
-                uv_full,
-                Color32::from_rgba_unmultiplied(glow_col.r(), glow_col.g(), glow_col.b(), glow_alpha),
-            );
+            for (fx, ph) in [(0.24_f32, 0.15_f32), (0.50, 0.50), (0.76, 0.85)] {
+                let col = live_zone_color(cfg, stick_phase_off + ph * 0.72, time);
+                let intensity = col.r().max(col.g()).max(col.b()) as f32 / 255.0;
+                let a = (74.0 * bright * focus_dim * (0.35 + 0.65 * intensity)) as u8;
+                paint_soft_radial_glow(
+                    &clipped,
+                    pos2(r.left() + r.width() * fx, r.center().y),
+                    r.height() * (0.85 + 0.25 * intensity),
+                    col,
+                    a,
+                );
+            }
         }
 
-        // 2. Crisp glowing SVG selection outline when highlighted (or gentle hover outline)
+        // 2. Crisp hover/selection halo outline matching Motherboard & sidebar aesthetic
         if lift > 0.02 || is_selected {
-            let rim_rgb = lerp_color(NEON_CYAN, Color32::from_rgb(210, 245, 255), pulse * 0.45);
-            let alpha = (245.0 * lift.max(if is_selected { 0.85 } else { 0.0 })) as u8;
+            let rim_rgb = lerp_color(NEON_CYAN, Color32::from_rgb(214, 246, 255), pulse * 0.45);
+            let alpha = (240.0 * lift.max(if is_selected { 0.88 } else { 0.0 })) as u8;
             clipped.image(
-                tex.ram_outline.id(),
+                tex.ram_ddr5_outline.id(),
                 r,
                 uv_full,
                 Color32::from_rgba_unmultiplied(rim_rgb.r(), rim_rgb.g(), rim_rgb.b(), alpha),
             );
         } else if is_hovered {
             clipped.image(
-                tex.ram_outline.id(),
+                tex.ram_ddr5_outline.id(),
                 r,
                 uv_full,
-                Color32::from_rgba_unmultiplied(195, 225, 255, 130),
+                Color32::from_rgba_unmultiplied(198, 228, 255, 135),
             );
         }
 
-        // 3. Crisp SVG dark metallic heatspreader + gold DDR5 pins
+        // 3. Front-facing brushed-titanium DDR5 RAM body (matches Motherboard 1:1!)
         let body_tint = if any_selected && !is_selected {
-            Color32::from_rgba_unmultiplied(185, 190, 210, 215)
-        } else {
+            Color32::from_rgba_unmultiplied(170, 178, 200, 210)
+        } else if stick_lit {
             Color32::WHITE
-        };
-        clipped.image(tex.ram_body.id(), r, uv_full, body_tint);
-
-        // 4. Silky 24-zone continuous vertex-colored 3D acrylic RGB diffuser bar (dark smoked when Off!)
-        if stick_lit {
-            let segs = 24usize;
-            let mut mesh = Mesh::with_texture(tex.ram_diffuser.id());
-            for s in 0..=segs {
-                let u = s as f32 / segs as f32;
-                let x = r.left() + r.width() * u;
-                let c = scale_c32(
-                    live_zone_color(cfg, idx as f32 * 0.26 + u * 0.72, time),
-                    focus_dim,
-                );
-                mesh.vertices.push(egui::epaint::Vertex {
-                    pos: pos2(x, r.top()),
-                    uv: pos2(u, 0.0),
-                    color: c,
-                });
-                mesh.vertices.push(egui::epaint::Vertex {
-                    pos: pos2(x, r.bottom()),
-                    uv: pos2(u, 1.0),
-                    color: c,
-                });
-            }
-            for s in 0..segs {
-                let a = (s * 2) as u32;
-                mesh.add_triangle(a, a + 2, a + 3);
-                mesh.add_triangle(a, a + 3, a + 1);
-            }
-            clipped.add(Shape::mesh(mesh));
         } else {
-            clipped.image(
-                tex.ram_diffuser.id(),
+            Color32::from_rgb(178, 184, 204)
+        };
+        clipped.image(tex.ram_ddr5_body.id(), r, uv_full, body_tint);
+
+        // 4. Silky 16x4 multi-zone live RGB lighting across every DDR5 LED channel!
+        if stick_lit {
+            paint_multizone_led_mask(
+                &clipped,
                 r,
-                uv_full,
-                Color32::from_rgba_unmultiplied(44, 48, 66, 175),
+                &tex.ram_ddr5_glow,
+                cfg,
+                time,
+                16,
+                4,
+                stick_phase_off,
+                0.76,
+                0.14,
+                1.00 * bright * focus_dim,
+                0.0,
+            );
+            paint_multizone_led_mask(
+                &clipped,
+                r,
+                &tex.ram_ddr5_glow,
+                cfg,
+                time,
+                16,
+                4,
+                stick_phase_off,
+                0.76,
+                0.14,
+                0.50 * bright * focus_dim,
+                0.52,
             );
         }
 
-        // Tiny clean slot indicator badge tucked unobtrusively at the right edge of the stick
+        // Clean slot label tucked neatly on the right edge (A2 / B2)
         let slot_tag = detected_sticks
             .get(idx)
             .map(|d| short_badge_label(&d.slot_name, idx))
             .unwrap_or_else(|| format!("S{}", idx + 1));
         clipped.text(
-            pos2(r.left() + r.width() * 0.90, r.top() + r.height() * 0.42),
+            pos2(r.right() + 5.0, r.center().y),
             egui::Align2::LEFT_CENTER,
             slot_tag,
-            egui::FontId::proportional(if h > 140.0 { 11.0 } else { 9.5 }),
+            egui::FontId::proportional(if rect.height() > 140.0 { 11.0 } else { 9.5 }),
             if is_selected {
                 NEON_CYAN
             } else if any_selected {
@@ -1089,7 +1141,7 @@ pub fn interactive_ram_preview(
     outer_painter.rect_stroke(
         rect,
         CornerRadius::same(10),
-        Stroke::new(1.0_f32, Color32::from_rgb(44, 55, 92)),
+        Stroke::new(1.0_f32, Color32::from_rgb(40, 48, 82)),
         egui::StrokeKind::Inside,
     );
 
@@ -1110,6 +1162,7 @@ fn short_badge_label(slot_name: &str, idx: usize) -> String {
     }
 }
 
+#[allow(dead_code)]
 fn point_in_quad(pt: Pos2, poly: &[Pos2; 4]) -> bool {
     let mut sign = 0.0_f32;
     for i in 0..4 {
@@ -1733,10 +1786,13 @@ mod tests {
         assert!(image::load_from_memory(MOTHERBOARD_MSI_PNG_BYTES).is_ok());
         assert!(image::load_from_memory(FAN_RING_PNG_BYTES).is_ok());
         assert!(image::load_from_memory(FAN_BLADES_PNG_BYTES).is_ok());
-        assert!(image::load_from_memory(RAM_BODY_PNG_BYTES).is_ok());
-        assert!(image::load_from_memory(RAM_DIFFUSER_PNG_BYTES).is_ok());
-        assert!(image::load_from_memory(RAM_GLOW_PNG_BYTES).is_ok());
-        assert!(image::load_from_memory(RAM_OUTLINE_PNG_BYTES).is_ok());
+        assert!(image::load_from_memory(RAM_DDR5_BODY_PNG_BYTES).is_ok());
+        assert!(image::load_from_memory(RAM_DDR5_GLOW_PNG_BYTES).is_ok());
+        assert!(image::load_from_memory(RAM_DDR5_OUTLINE_PNG_BYTES).is_ok());
+        for bytes in [DRV_WIFI_PNG, DRV_ETHERNET_PNG, DRV_BLUETOOTH_PNG, DRV_AUDIO_PNG] {
+            let im = image::load_from_memory(bytes).expect("decode silver driver icon");
+            assert_eq!((im.width(), im.height()), (96, 96));
+        }
         for bytes in [
             NAV_DASHBOARD_PNG,
             NAV_COOLING_PNG,

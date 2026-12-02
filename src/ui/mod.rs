@@ -737,6 +737,29 @@ impl TotalControlApp {
         self.snapshot.identity.ram_sticks.len().max(1)
     }
 
+    fn has_visible_rgb_animation(&self) -> bool {
+        let is_anim = |z: &crate::core::rgb::ZoneLightingConfig| {
+            z.enabled
+                && !matches!(
+                    z.effect,
+                    crate::core::rgb::RgbEffect::Off | crate::core::rgb::RgbEffect::Static
+                )
+        };
+        let prof = self.config.active_profile();
+        let mb_anim = is_anim(&prof.motherboard_rgb);
+        let ram_anim = if prof.ram_sync_all {
+            is_anim(&prof.ram_rgb)
+        } else {
+            prof.ram_sticks.iter().any(is_anim)
+        };
+        match self.page {
+            NavPage::Dashboard => mb_anim || ram_anim,
+            NavPage::LightingMotherboard => mb_anim,
+            NavPage::LightingRam => ram_anim,
+            _ => false,
+        }
+    }
+
     pub fn set_cooling_mode(&mut self, mode: crate::core::engine::CoolingMode) {
         self.config.active_profile_mut().cooling_mode = mode;
         if mode != crate::core::engine::CoolingMode::Custom {
@@ -1082,11 +1105,13 @@ impl eframe::App for TotalControlApp {
         let (ram_animating, tab_animating) = self.advance_animations(animate_fans);
 
         let any_fan_spinning = self.snapshot.fans.iter().any(|f| f.rpm > 0);
+        let rgb_animating = self.has_visible_rgb_animation();
         let repaint_after = choose_repaint_interval(
             minimized,
             focused,
             self.page,
             any_fan_spinning,
+            rgb_animating,
             ram_animating,
             tab_animating,
             self.config.low_gpu_mode,
@@ -1138,27 +1163,6 @@ impl eframe::App for TotalControlApp {
                                 .clicked()
                             {
                                 self.page = NavPage::DriversAndBios;
-                            }
-                        }
-
-                        // Only show a plain-text alert pill if a real conflict or high-temp alert is active
-                        let conflict_count = self.snapshot.conflicts.summary().len();
-                        let alert_count = self.snapshot.active_alerts.len() + conflict_count;
-                        if alert_count > 0 {
-                            ui.add_space(6.0);
-                            let label = if alert_count == 1 {
-                                "1 Alert".to_string()
-                            } else {
-                                format!("{alert_count} Alerts")
-                            };
-                            let btn = egui::Button::new(
-                                RichText::new(label).size(11.0).color(theme::NEON_AMBER).strong(),
-                            )
-                            .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 28))
-                            .stroke(Stroke::new(1.0_f32, theme::NEON_AMBER))
-                            .corner_radius(CornerRadius::same(10));
-                            if ui.add(btn).clicked() {
-                                self.page = NavPage::Settings;
                             }
                         }
                     });
@@ -1547,6 +1551,7 @@ pub(crate) fn choose_repaint_interval(
     _focused: bool,
     page: NavPage,
     any_fan_spinning: bool,
+    rgb_animating: bool,
     ram_animating: bool,
     tab_animating: bool,
     low_gpu_mode: bool,
@@ -1570,7 +1575,12 @@ pub(crate) fn choose_repaint_interval(
     if tab_animating || ram_animating {
         return Duration::from_millis(16);
     }
-    if matches!(page, NavPage::Dashboard | NavPage::Cooling) && any_fan_spinning {
+    if (matches!(page, NavPage::Dashboard | NavPage::Cooling) && any_fan_spinning)
+        || (matches!(
+            page,
+            NavPage::Dashboard | NavPage::LightingMotherboard | NavPage::LightingRam
+        ) && rgb_animating)
+    {
         return Duration::from_millis(33);
     }
     if checking_background {
@@ -1586,53 +1596,66 @@ mod tests {
     #[test]
     fn adaptive_repaint_drops_to_1hz_when_idle_or_minimized() {
         assert_eq!(
-            choose_repaint_interval(true, false, NavPage::Dashboard, true, false, false, false, false, false),
+            choose_repaint_interval(true, false, NavPage::Dashboard, true, true, false, false, false, false, false),
             Duration::from_secs(1)
         );
         assert_eq!(
-            choose_repaint_interval(true, true, NavPage::Cooling, true, true, true, false, false, false),
+            choose_repaint_interval(true, true, NavPage::Cooling, true, true, true, true, false, false, false),
             Duration::from_secs(1)
         );
         assert_eq!(
-            choose_repaint_interval(false, true, NavPage::Settings, true, false, false, false, false, false),
+            choose_repaint_interval(false, true, NavPage::Settings, true, true, false, false, false, false, false),
             Duration::from_secs(1)
         );
-        // Low-GPU / Lite Mode stays locked at 1 Hz even when visible on Dashboard or Cooling!
+        // Low-GPU / Lite Mode stays locked at 1 Hz even when visible on Dashboard or Lighting!
         assert_eq!(
-            choose_repaint_interval(false, true, NavPage::Dashboard, true, true, true, true, false, false),
+            choose_repaint_interval(false, true, NavPage::Dashboard, true, true, true, true, true, false, false),
             Duration::from_secs(1)
         );
         assert_eq!(
-            choose_repaint_interval(false, true, NavPage::Cooling, true, false, false, true, false, false),
+            choose_repaint_interval(false, true, NavPage::LightingMotherboard, false, true, false, false, true, false, false),
+            Duration::from_secs(1)
+        );
+        // Static/Off lighting page without animations drops cleanly to 1 Hz
+        assert_eq!(
+            choose_repaint_interval(false, true, NavPage::LightingMotherboard, false, false, false, false, false, false, false),
             Duration::from_secs(1)
         );
     }
 
     #[test]
     fn adaptive_repaint_stays_smooth_when_visible_on_animated_views() {
-        // Visible Dashboard/Cooling animates smoothly both when focused AND when visible unfocused (no startup freeze!)
+        // Visible Dashboard/Cooling/Lighting animates smoothly both when focused AND visible unfocused
         assert_eq!(
-            choose_repaint_interval(false, true, NavPage::Dashboard, true, false, false, false, false, false),
+            choose_repaint_interval(false, true, NavPage::Dashboard, true, false, false, false, false, false, false),
             Duration::from_millis(33)
         );
         assert_eq!(
-            choose_repaint_interval(false, false, NavPage::Dashboard, true, false, false, false, false, false),
+            choose_repaint_interval(false, false, NavPage::Dashboard, false, true, false, false, false, false, false),
             Duration::from_millis(33)
         );
         assert_eq!(
-            choose_repaint_interval(false, true, NavPage::Cooling, true, false, false, false, false, false),
+            choose_repaint_interval(false, true, NavPage::LightingMotherboard, false, true, false, false, false, false, false),
             Duration::from_millis(33)
         );
         assert_eq!(
-            choose_repaint_interval(false, true, NavPage::LightingRam, false, true, false, false, false, false),
+            choose_repaint_interval(false, true, NavPage::LightingRam, false, true, false, false, false, false, false),
+            Duration::from_millis(33)
+        );
+        assert_eq!(
+            choose_repaint_interval(false, true, NavPage::Cooling, true, false, false, false, false, false, false),
+            Duration::from_millis(33)
+        );
+        assert_eq!(
+            choose_repaint_interval(false, true, NavPage::LightingRam, false, false, true, false, false, false, false),
             Duration::from_millis(16)
         );
         assert_eq!(
-            choose_repaint_interval(false, true, NavPage::Settings, false, false, true, false, false, false),
+            choose_repaint_interval(false, true, NavPage::Settings, false, false, false, true, false, false, false),
             Duration::from_millis(16)
         );
         assert_eq!(
-            choose_repaint_interval(false, false, NavPage::LightingRam, false, false, false, false, true, false),
+            choose_repaint_interval(false, false, NavPage::LightingRam, false, false, false, false, false, true, false),
             Duration::from_millis(140)
         );
     }

@@ -1173,8 +1173,10 @@ pub fn install_driver_update(item: &DriverItem) -> Result<DriverInstallResult, S
             .filter(|u| u.to_ascii_lowercase().ends_with(".exe"))
             .ok_or_else(|| "No direct NVIDIA installer URL available — use Official Link.".to_string())?;
         let exe_path = dl_root.join(format!("NVIDIA-Driver-{target_ver}.exe"));
-        download_file_to_path(url, &exe_path, 900 * 1024 * 1024)?;
-        let _ = open::that(&exe_path);
+        // Modern NVIDIA Game Ready packages exceed 900 MB (~1.0-1.3 GB); allow up to 3 GB with full Content-Length verification.
+        download_file_to_path(url, &exe_path, 3 * 1024 * 1024 * 1024)?;
+        verify_windows_pe_exe(&exe_path)?;
+        open::that(&exe_path).map_err(|e| format!("Downloaded NVIDIA {target_ver}, but failed to launch installer: {e}"))?;
         return Ok(DriverInstallResult {
             kind: item.kind,
             version: target_ver.clone(),
@@ -1262,20 +1264,82 @@ pub fn install_driver_update(item: &DriverItem) -> Result<DriverInstallResult, S
 }
 
 fn download_file_to_path(url: &str, dest: &Path, max_bytes: u64) -> Result<(), String> {
-    use std::io::Read;
     let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(120))
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(60))
         .user_agent("TotalControl/0.8 (Windows NT 10.0; Win64; x64)")
         .build();
     let resp = agent
         .get(url)
         .call()
         .map_err(|e| format!("Download failed: {e}"))?;
-    let mut reader = resp.into_reader().take(max_bytes);
-    let mut file = std::fs::File::create(dest).map_err(|e| format!("create file: {e}"))?;
-    let written = std::io::copy(&mut reader, &mut file).map_err(|e| format!("write download: {e}"))?;
+    let expected_len = resp
+        .header("Content-Length")
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    copy_checked_stream(resp.into_reader(), dest, expected_len, max_bytes).map(|_| ())
+}
+
+fn copy_checked_stream<R: std::io::Read>(
+    reader: R,
+    dest: &Path,
+    expected_len: Option<u64>,
+    max_bytes: u64,
+) -> Result<u64, String> {
+    if let Some(exp) = expected_len {
+        if exp > max_bytes {
+            return Err(format!(
+                "Download size ({:.1} MB) exceeds safety limit ({:.0} MB).",
+                exp as f64 / (1024.0 * 1024.0),
+                max_bytes as f64 / (1024.0 * 1024.0),
+            ));
+        }
+    }
+    let mut limited = reader.take(max_bytes.saturating_add(1));
+    let copy_res = {
+        let mut file = std::fs::File::create(dest).map_err(|e| format!("create file: {e}"))?;
+        std::io::copy(&mut limited, &mut file)
+    };
+    let written = copy_res.map_err(|e| {
+        let _ = std::fs::remove_file(dest);
+        format!("write download: {e}")
+    })?;
+    if written > max_bytes {
+        let _ = std::fs::remove_file(dest);
+        return Err(format!(
+            "Download exceeded safety limit ({:.0} MB) and was aborted.",
+            max_bytes as f64 / (1024.0 * 1024.0),
+        ));
+    }
     if written < 1024 {
+        let _ = std::fs::remove_file(dest);
         return Err("Downloaded file was unexpectedly small.".into());
+    }
+    if let Some(exp) = expected_len {
+        if written != exp {
+            let _ = std::fs::remove_file(dest);
+            return Err(format!(
+                "Download ended early ({written} of {exp} bytes received) — please try again."
+            ));
+        }
+    }
+    Ok(written)
+}
+
+fn verify_windows_pe_exe(path: &Path) -> Result<(), String> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).map_err(|e| format!("stat installer: {e}"))?;
+    if meta.len() < 64 * 1024 {
+        let _ = std::fs::remove_file(path);
+        return Err("Downloaded installer was too small to be valid.".into());
+    }
+    let mut f = std::fs::File::open(path).map_err(|e| format!("open installer: {e}"))?;
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic)
+        .map_err(|e| format!("read installer header: {e}"))?;
+    if &magic != b"MZ" {
+        drop(f);
+        let _ = std::fs::remove_file(path);
+        return Err("Downloaded file is not a valid Windows executable — please use Official Link.".into());
     }
     Ok(())
 }
@@ -1418,5 +1482,47 @@ mod tests {
         let digest = file_sha256(&p).unwrap();
         assert_eq!(digest.len(), 64);
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn checked_download_rejects_truncation_overflow_and_non_pe() {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+
+        // 1. Exact Content-Length succeeds
+        let ok_path = base.join(format!("tc_dl_ok_{pid}.bin"));
+        let payload = vec![0xABu8; 4096];
+        let written = copy_checked_stream(&payload[..], &ok_path, Some(4096), 8192).unwrap();
+        assert_eq!(written, 4096);
+        assert!(ok_path.exists());
+        let _ = std::fs::remove_file(&ok_path);
+
+        // 2. Truncated stream (e.g. shorter than Content-Length) fails & removes partial file
+        let trunc_path = base.join(format!("tc_dl_trunc_{pid}.bin"));
+        let err = copy_checked_stream(&payload[..2048], &trunc_path, Some(4096), 8192).unwrap_err();
+        assert!(err.contains("ended early"), "unexpected err: {err}");
+        assert!(!trunc_path.exists());
+
+        // 3. Exceeding max_bytes fails explicitly instead of silently truncating!
+        let over_path = base.join(format!("tc_dl_over_{pid}.bin"));
+        let err = copy_checked_stream(&payload[..], &over_path, None, 2048).unwrap_err();
+        assert!(err.contains("safety limit"), "unexpected err: {err}");
+        assert!(!over_path.exists());
+
+        // 4. PE verification accepts MZ executable >= 64 KB and rejects HTML/corrupt payloads
+        let pe_ok = base.join(format!("tc_pe_ok_{pid}.exe"));
+        let mut pe_bytes = vec![0u8; 70 * 1024];
+        pe_bytes[0] = b'M';
+        pe_bytes[1] = b'Z';
+        std::fs::write(&pe_ok, &pe_bytes).unwrap();
+        assert!(verify_windows_pe_exe(&pe_ok).is_ok());
+        let _ = std::fs::remove_file(&pe_ok);
+
+        let pe_bad = base.join(format!("tc_pe_bad_{pid}.exe"));
+        let mut bad_bytes = vec![b' '; 70 * 1024];
+        bad_bytes[..6].copy_from_slice(b"<html>");
+        std::fs::write(&pe_bad, &bad_bytes).unwrap();
+        assert!(verify_windows_pe_exe(&pe_bad).is_err());
+        assert!(!pe_bad.exists());
     }
 }

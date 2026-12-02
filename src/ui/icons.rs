@@ -43,9 +43,13 @@ pub enum IconKind {
     ChevronRight,
     #[allow(dead_code)]
     PcTower,
+    #[allow(dead_code)]
     Wifi,
+    #[allow(dead_code)]
     Ethernet,
+    #[allow(dead_code)]
     Bluetooth,
+    #[allow(dead_code)]
     Audio,
 }
 

@@ -7,13 +7,12 @@ use crate::core::engine::{CoolingMode, preset_cpu_curve, preset_gpu_curve};
 use crate::core::rgb::RgbEffect;
 use crate::core::updater::CURRENT_VERSION;
 use crate::ui::charts::{paint_fan_curve_graph, paint_performance_chart, paint_qr_code};
-use crate::ui::icons::{IconKind, paint_icon};
 use crate::ui::logo::{
     format_rpm, interactive_ram_preview, neon_color_picker_row, neon_slider, neon_toggle,
     paint_fan_duty_bar, paint_lite_fan_gauge, paint_motherboard_preview, paint_studio_fan, status_pill,
 };
 use crate::ui::theme::{
-    BORDER_SUBTLE, CARD_BG, CARD_BG_ALT, NEON_AMBER, NEON_BLUE, NEON_CYAN, NEON_GREEN, NEON_PINK,
+    BORDER_SUBTLE, CARD_BG, CARD_BG_ALT, NEON_AMBER, NEON_BLUE, NEON_CYAN, NEON_GREEN,
     NEON_PURPLE, NEON_RED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, card_frame,
 };
 use crate::ui::{ChartWindow, TotalControlApp};
@@ -701,16 +700,66 @@ pub fn render_phone_page(app: &mut TotalControlApp, ui: &mut Ui) {
     });
 }
 
-fn driver_icon_and_accent(kind: UpdateKind) -> (IconKind, Color32) {
+fn paint_silver_driver_icon_well(
+    ui: &mut Ui,
+    tex: &egui::TextureHandle,
+    box_size: egui::Vec2,
+    rounding: u8,
+) {
+    let (icon_box, _) = ui.allocate_exact_size(box_size, egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(icon_box, CornerRadius::same(rounding), Color32::from_rgb(18, 22, 42));
+    let sheen = egui::Rect::from_min_max(icon_box.min, egui::pos2(icon_box.max.x, icon_box.center().y));
+    p.rect_filled(
+        sheen,
+        CornerRadius::same(rounding),
+        Color32::from_rgba_unmultiplied(216, 226, 245, 16),
+    );
+    p.rect_stroke(
+        icon_box,
+        CornerRadius::same(rounding),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(164, 178, 206, 95)),
+        egui::StrokeKind::Inside,
+    );
+    let inner = icon_box.shrink((box_size.x * 0.13).clamp(3.0, 5.5));
+    let ts = tex.size_vec2();
+    let draw_rect = if ts.x > 0.0 && ts.y > 0.0 {
+        let scale = (inner.width() / ts.x).min(inner.height() / ts.y);
+        egui::Rect::from_center_size(inner.center(), ts * scale)
+    } else {
+        inner
+    };
+    p.image(
+        tex.id(),
+        draw_rect,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
+fn driver_silver_texture(app: &TotalControlApp, kind: UpdateKind) -> &egui::TextureHandle {
+    let id = &app.snapshot.identity;
     match kind {
-        UpdateKind::Bios => (IconKind::Motherboard, NEON_PINK),
-        UpdateKind::Gpu => (IconKind::Gpu, NEON_PURPLE),
-        UpdateKind::Wifi => (IconKind::Wifi, NEON_CYAN),
-        UpdateKind::Lan => (IconKind::Ethernet, NEON_BLUE),
-        UpdateKind::Bluetooth => (IconKind::Bluetooth, NEON_CYAN),
-        UpdateKind::Audio => (IconKind::Audio, NEON_PINK),
-        UpdateKind::Chipset => (IconKind::Cpu, NEON_PURPLE),
-        UpdateKind::ManagementEngine => (IconKind::Shield, NEON_BLUE),
+        UpdateKind::Bios => {
+            if id.vendor_brand() == "MSI" {
+                &app.textures.drv_mb_msi_silver
+            } else {
+                &app.textures.drv_mb_generic_silver
+            }
+        }
+        UpdateKind::Gpu => match id.gpu_vendor_from(app.snapshot.gpu_name.as_deref()) {
+            crate::core::hardware::GpuVendor::Nvidia => &app.textures.drv_gpu_nvidia_silver,
+            _ => &app.textures.drv_gpu_generic_silver,
+        },
+        UpdateKind::Wifi => &app.textures.drv_wifi,
+        UpdateKind::Lan => &app.textures.drv_ethernet,
+        UpdateKind::Bluetooth => &app.textures.drv_bluetooth,
+        UpdateKind::Audio => &app.textures.drv_audio,
+        UpdateKind::Chipset => match id.cpu_vendor() {
+            crate::core::hardware::CpuVendor::Amd => &app.textures.drv_cpu_amd_silver,
+            _ => &app.textures.drv_cpu_intel_silver,
+        },
+        UpdateKind::ManagementEngine => &app.textures.drv_me_silver,
     }
 }
 
@@ -735,26 +784,7 @@ pub fn render_drivers_page(app: &mut TotalControlApp, ui: &mut Ui) {
     // 1. Clean Hero Summary Card
     card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
-            let (icon_rect, _) = ui.allocate_exact_size(vec2(38.0, 38.0), egui::Sense::hover());
-            let badge_col = if app.checking_drivers {
-                NEON_CYAN
-            } else if updates_count > 0 {
-                NEON_AMBER
-            } else {
-                NEON_GREEN
-            };
-            ui.painter().rect_filled(
-                icon_rect,
-                CornerRadius::same(11),
-                Color32::from_rgba_unmultiplied(badge_col.r(), badge_col.g(), badge_col.b(), 28),
-            );
-            ui.painter().rect_stroke(
-                icon_rect,
-                CornerRadius::same(11),
-                Stroke::new(1.1_f32, badge_col),
-                egui::StrokeKind::Inside,
-            );
-            paint_icon(ui.painter(), icon_rect.shrink(7.0), IconKind::Shield, badge_col);
+            paint_silver_driver_icon_well(ui, &app.textures.drv_shield_silver, vec2(40.0, 40.0), 11);
             ui.add_space(6.0);
 
             ui.vertical(|ui| {
@@ -891,8 +921,13 @@ pub fn render_drivers_page(app: &mut TotalControlApp, ui: &mut Ui) {
             .show(ui, |ui| {
                 // Header row
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), egui::Sense::hover());
-                    paint_icon(ui.painter(), r, IconKind::Motherboard, NEON_PINK);
+                    paint_silver_driver_icon_well(
+                        ui,
+                        driver_silver_texture(app, UpdateKind::Bios),
+                        vec2(34.0, 34.0),
+                        9,
+                    );
+                    ui.add_space(4.0);
                     ui.label(RichText::new("Motherboard BIOS").size(16.0).strong().color(TEXT_PRIMARY));
                     ui.label(
                         RichText::new(format!("· {}", bios.device_name))
@@ -1141,7 +1176,6 @@ pub fn render_drivers_page(app: &mut TotalControlApp, ui: &mut Ui) {
 }
 
 fn render_single_driver_card(app: &mut TotalControlApp, ui: &mut Ui, item: &DriverItem, card_w: f32) {
-    let (icon, accent) = driver_icon_and_accent(item.kind);
     let is_update = item.status == UpdateStatus::UpdateAvailable;
     let border_col = if is_update {
         Color32::from_rgba_unmultiplied(245, 158, 11, 145)
@@ -1159,16 +1193,16 @@ fn render_single_driver_card(app: &mut TotalControlApp, ui: &mut Ui, item: &Driv
         .show(ui, |ui| {
             ui.set_width((card_w - 26.0).max(220.0));
             ui.vertical(|ui| {
-                // Row 1: Icon + Plain-English Name + Status Pill
+                // Row 1: Brushed-Silver 3D Icon + Plain-English Name + Status Pill
                 ui.horizontal(|ui| {
-                    let (icon_box, _) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::hover());
-                    ui.painter().rect_filled(
-                        icon_box,
-                        CornerRadius::same(8),
-                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26),
+                    let icon_w = if item.kind == UpdateKind::Gpu { 44.0 } else { 32.0 };
+                    paint_silver_driver_icon_well(
+                        ui,
+                        driver_silver_texture(app, item.kind),
+                        vec2(icon_w, 32.0),
+                        8,
                     );
-                    paint_icon(ui.painter(), icon_box.shrink(5.0), icon, accent);
-                    ui.add_space(4.0);
+                    ui.add_space(5.0);
                     ui.label(RichText::new(item.kind.label()).size(14.0).strong().color(TEXT_PRIMARY));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         driver_status_badge(ui, item.status, app.checking_drivers);

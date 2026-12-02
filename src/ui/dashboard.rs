@@ -925,7 +925,7 @@ fn render_motherboard_rgb_card(app: &mut TotalControlApp, ui: &mut Ui, time: f64
 
         ui.horizontal(|ui| {
             let preview_cfg = app.config.active_profile().motherboard_rgb.clone();
-            let (rect, _) = ui.allocate_exact_size(vec2(148.0, 106.0), egui::Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(vec2(154.0, 110.0), egui::Sense::hover());
             paint_motherboard_preview(
                 ui.painter(),
                 rect,
