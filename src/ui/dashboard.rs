@@ -676,22 +676,23 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
             app.config.enable_fan_control && !app.snapshot.conflicts.fancontrol_running;
         ui.horizontal(|ui| {
             let (state_text, state_col) = if live_control_active && app.snapshot.emergency_cooling {
-                ("Thermal Boost 100%", theme::NEON_RED)
+                ("Thermal 100%", theme::NEON_RED)
             } else if live_control_active && is_custom_mode {
-                ("Custom · Drag Bars", NEON_PURPLE)
+                ("Custom", NEON_PURPLE)
             } else if live_control_active {
-                ("Auto In Control", NEON_GREEN)
+                ("Auto Cooling", NEON_GREEN)
             } else {
-                ("Monitor Only (Safe)", NEON_CYAN)
+                ("Monitor Only", NEON_CYAN)
             };
             status_pill(ui, &format!("{fan_count} Fans · {state_text}"), state_col);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut mode = active_mode;
                 let prev = mode;
+                let combo_w = ui.available_width().clamp(118.0, 148.0);
                 egui::ComboBox::from_id_salt("dash_cooling_mode")
                     .selected_text(mode.label())
-                    .width(152.0)
+                    .width(combo_w)
                     .show_ui(ui, |ui| {
                         for m in CoolingMode::ALL {
                             ui.selectable_value(&mut mode, m, m.label());
@@ -700,7 +701,9 @@ fn render_cooling_card(app: &mut TotalControlApp, ui: &mut Ui, _time: f64) {
                 if mode != prev {
                     app.set_cooling_mode(mode);
                 }
-                ui.label(RichText::new("Mode").size(11.0).color(TEXT_MUTED));
+                if ui.available_width() >= 40.0 {
+                    ui.label(RichText::new("Mode").size(11.0).color(TEXT_MUTED));
+                }
             });
         });
 

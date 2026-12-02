@@ -973,37 +973,55 @@ pub fn interactive_ram_preview(
     let ts = tex.ram_ddr5_body.size_vec2();
     let aspect = if ts.y > 1.0 { ts.x / ts.y } else { 340.0 / 187.0 };
 
-    let pad_x = (rect.width() * 0.05).clamp(5.0, 12.0);
-    let pad_y = (rect.height() * 0.05).clamp(4.0, 10.0);
-    let label_gutter = if rect.width() > 190.0 { 28.0 } else { 20.0 };
-    let max_w = (rect.width() - pad_x * 2.0 - label_gutter).max(48.0);
-    let gap_y = match count {
-        1 => 0.0,
-        2 => (rect.height() * 0.055).clamp(4.0, 10.0),
-        _ => (rect.height() * 0.03).clamp(2.0, 6.0),
-    };
-    let avail_h = (rect.height() - pad_y * 2.0 - gap_y * (count.saturating_sub(1) as f32)).max(24.0);
-    let max_each_h = avail_h / count as f32;
+    // Layered back-to-front depth layout (same feel as the previous RAM showcase, with the new DDR5 design!):
+    // large readable sticks staggered diagonally so clicking any stick unmistakably lifts it upward!
+    let w = rect.width();
+    let h = rect.height();
+    let label_gutter = if w > 200.0 { 26.0 } else { 18.0 };
+    let max_w = (w - label_gutter - 12.0).max(52.0);
+    let stick_w = (max_w * 0.90).min(h * 1.18);
+    let stick_h = stick_w / aspect;
 
-    let stick_h = max_each_h.min(max_w / aspect);
-    let stick_w = stick_h * aspect;
-    let total_h = stick_h * count as f32 + gap_y * (count.saturating_sub(1) as f32);
-    let start_y = rect.center().y - total_h * 0.5;
-    let stick_x = rect.left() + pad_x + ((max_w - stick_w) * 0.5).max(0.0);
+    let step_x = if count <= 1 {
+        0.0
+    } else {
+        ((max_w - stick_w) / (count - 1) as f32).clamp(6.0, 14.0)
+    };
+    let max_lift = (h * 0.085).clamp(6.5, 13.0);
+    let total_span_y = match count {
+        1 => 0.0,
+        2 => (h - stick_h - max_lift - 10.0).clamp(stick_h * 0.38, stick_h * 0.62),
+        3 => (h - stick_h - max_lift - 8.0).clamp(stick_h * 0.56, stick_h * 0.88),
+        _ => (h - stick_h - max_lift - 6.0).clamp(stick_h * 0.68, stick_h * 1.05),
+    };
+    let total_span_x = step_x * (count.saturating_sub(1) as f32);
+    let start_x = rect.left() + 6.0 + ((max_w - stick_w - total_span_x) * 0.5).max(0.0);
+    // Reserve breathing room at the top so a lifted back stick rises cleanly without clipping
+    let start_y = rect.center().y - (stick_h + total_span_y) * 0.5 + max_lift * 0.35;
 
     let mut stick_rects = Vec::with_capacity(count);
     for idx in 0..count {
+        let frac = if count == 1 {
+            0.0
+        } else {
+            idx as f32 / (count - 1) as f32
+        };
         let lift = stick_lifts.get(idx).copied().unwrap_or(0.0);
-        let lift_px = lift * (rect.height() * 0.035).clamp(2.5, 5.5);
-        let y = start_y + idx as f32 * (stick_h + gap_y) - lift_px;
-        stick_rects.push(Rect::from_min_size(pos2(stick_x, y), vec2(stick_w, stick_h)));
+        let lift_px = lift * max_lift;
+        let scale = 1.0 + lift * 0.045;
+        let x = start_x + idx as f32 * step_x;
+        let y = start_y + frac * total_span_y - lift_px;
+        let base_r = Rect::from_min_size(pos2(x, y), vec2(stick_w, stick_h));
+        let scaled_r = Rect::from_center_size(base_r.center(), base_r.size() * scale);
+        stick_rects.push(scaled_r);
     }
 
+    // Hit-test front-to-back so the foreground stick always wins cleanly on overlapping pixels
     let pointer_pos = ui.input(|i| i.pointer.hover_pos());
     let mut hovered_idx: Option<usize> = None;
     if let Some(pt) = pointer_pos {
-        for (idx, r) in stick_rects.iter().enumerate() {
-            if r.expand(2.0).contains(pt) {
+        for idx in (0..count).rev() {
+            if stick_rects[idx].expand(1.5).contains(pt) {
                 hovered_idx = Some(idx);
                 break;
             }
@@ -1029,38 +1047,57 @@ pub fn interactive_ram_preview(
     let uv_full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     let pulse = 0.5 + 0.5 * ((time as f32) * 4.5).sin();
 
-    for idx in 0..count {
+    // Render back-to-front (bringing a clearly selected stick cleanly forward when lifted!)
+    let mut draw_order: Vec<usize> = (0..count).collect();
+    if let Some(sel) = selected_stick.filter(|&s| !sync_all && s < count) {
+        if stick_lifts.get(sel).copied().unwrap_or(0.0) > 0.35 {
+            draw_order.retain(|&i| i != sel);
+            draw_order.push(sel);
+        }
+    }
+
+    for &idx in &draw_order {
         let r = stick_rects[idx];
         let cfg = if sync_all { synced_cfg } else { &sticks[idx] };
         let is_selected = !sync_all && selected_stick == Some(idx);
         let is_hovered = hovered_idx == Some(idx);
         let lift = stick_lifts.get(idx).copied().unwrap_or(0.0);
-        let focus_dim = if any_selected && !is_selected { 0.62 } else { 1.0 };
+        let focus_dim = if any_selected && !is_selected { 0.58 } else { 1.0 };
         let stick_phase_off = idx as f32 * 0.24;
 
         let stick_lit = cfg.enabled && cfg.effect != RgbEffect::Off;
         let bright = (cfg.brightness as f32 / 100.0).clamp(0.15, 1.0);
+
+        // Soft depth shadow behind foreground / lifted stick so layered sticks separate crisply
+        if idx > 0 || lift > 0.05 {
+            let shadow_rect = r.translate(vec2(0.0, 3.0 + lift * 4.5)).expand2(vec2(2.0, 1.0));
+            clipped.rect_filled(
+                shadow_rect,
+                CornerRadius::same(8),
+                Color32::from_rgba_unmultiplied(3, 5, 12, (110.0 + lift * 65.0) as u8),
+            );
+        }
 
         // 1. Soft animated volumetric ambient bloom behind each lit DDR5 stick
         if stick_lit {
             for (fx, ph) in [(0.24_f32, 0.15_f32), (0.50, 0.50), (0.76, 0.85)] {
                 let col = live_zone_color(cfg, stick_phase_off + ph * 0.72, time);
                 let intensity = col.r().max(col.g()).max(col.b()) as f32 / 255.0;
-                let a = (74.0 * bright * focus_dim * (0.35 + 0.65 * intensity)) as u8;
+                let a = ((if is_selected { 92.0 } else { 72.0 }) * bright * focus_dim * (0.35 + 0.65 * intensity)) as u8;
                 paint_soft_radial_glow(
                     &clipped,
                     pos2(r.left() + r.width() * fx, r.center().y),
-                    r.height() * (0.85 + 0.25 * intensity),
+                    r.height() * (0.78 + 0.24 * intensity),
                     col,
                     a,
                 );
             }
         }
 
-        // 2. Crisp hover/selection halo outline matching Motherboard & sidebar aesthetic
+        // 2. Crisp glowing cyan highlight outline when lifted/selected (or subtle hover glow)
         if lift > 0.02 || is_selected {
             let rim_rgb = lerp_color(NEON_CYAN, Color32::from_rgb(214, 246, 255), pulse * 0.45);
-            let alpha = (240.0 * lift.max(if is_selected { 0.88 } else { 0.0 })) as u8;
+            let alpha = (248.0 * lift.max(if is_selected { 0.88 } else { 0.0 })) as u8;
             clipped.image(
                 tex.ram_ddr5_outline.id(),
                 r,
@@ -1072,13 +1109,13 @@ pub fn interactive_ram_preview(
                 tex.ram_ddr5_outline.id(),
                 r,
                 uv_full,
-                Color32::from_rgba_unmultiplied(198, 228, 255, 135),
+                Color32::from_rgba_unmultiplied(198, 228, 255, 145),
             );
         }
 
         // 3. Front-facing brushed-titanium DDR5 RAM body (matches Motherboard 1:1!)
         let body_tint = if any_selected && !is_selected {
-            Color32::from_rgba_unmultiplied(170, 178, 200, 210)
+            Color32::from_rgba_unmultiplied(162, 170, 194, 212)
         } else if stick_lit {
             Color32::WHITE
         } else {
@@ -1113,8 +1150,8 @@ pub fn interactive_ram_preview(
                 stick_phase_off,
                 0.76,
                 0.14,
-                0.50 * bright * focus_dim,
-                0.52,
+                0.52 * bright * focus_dim,
+                0.54,
             );
         }
 
@@ -1124,7 +1161,7 @@ pub fn interactive_ram_preview(
             .map(|d| short_badge_label(&d.slot_name, idx))
             .unwrap_or_else(|| format!("S{}", idx + 1));
         clipped.text(
-            pos2(r.right() + 5.0, r.center().y),
+            pos2(r.right() + 4.0, r.center().y),
             egui::Align2::LEFT_CENTER,
             slot_tag,
             egui::FontId::proportional(if rect.height() > 140.0 { 11.0 } else { 9.5 }),
