@@ -1,3 +1,4 @@
+pub mod apps;
 pub mod autostart;
 pub mod config;
 pub mod driver_checker;

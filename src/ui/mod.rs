@@ -1,3 +1,4 @@
+pub mod apps_page;
 pub mod charts;
 pub mod dashboard;
 pub mod icons;
@@ -30,6 +31,7 @@ pub enum NavPage {
     LightingMotherboard,
     LightingRam,
     Performance,
+    Apps,
     PhoneMonitor,
     DriversAndBios,
     Profiles,
@@ -118,6 +120,7 @@ pub struct TotalControlApp {
     pub checking_app_update: bool,
     pub toast: Option<(String, Instant)>,
     pub new_profile_name: String,
+    pub apps: apps_page::AppsPage,
     pub hidden_to_tray: bool,
     pub allow_exit: Arc<AtomicBool>,
     pub sleep_rgb: Arc<SleepRgbController>,
@@ -442,6 +445,7 @@ impl TotalControlApp {
             checking_app_update: false,
             toast: None,
             new_profile_name: String::new(),
+            apps: apps_page::AppsPage::default(),
             hidden_to_tray: start_minimized,
             allow_exit,
             sleep_rgb,
@@ -1227,6 +1231,7 @@ impl eframe::App for TotalControlApp {
                         NavPage::LightingMotherboard => views::render_lighting_page(self, ui, true),
                         NavPage::LightingRam => views::render_lighting_page(self, ui, false),
                         NavPage::Performance => views::render_performance_page(self, ui),
+                        NavPage::Apps => apps_page::render_apps_page(self, ui),
                         NavPage::PhoneMonitor => views::render_phone_page(self, ui),
                         NavPage::DriversAndBios => views::render_drivers_page(self, ui),
                         NavPage::Profiles => views::render_profiles_page(self, ui),
@@ -1478,6 +1483,8 @@ impl TotalControlApp {
         }
         ui.add_space(4.0);
         self.nav_item(ui, IconKind::Chart, "Performance", NavPage::Performance, 0.0);
+        ui.add_space(4.0);
+        self.nav_item(ui, IconKind::Apps, "Apps", NavPage::Apps, 0.0);
         ui.add_space(4.0);
         self.nav_item(ui, IconKind::Phone, "Phone Monitor", NavPage::PhoneMonitor, 0.0);
         ui.add_space(4.0);

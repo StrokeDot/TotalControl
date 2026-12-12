@@ -1,0 +1,741 @@
+//! Groups running processes into one entry per app (for the Apps page).
+//!
+//! Rules, in order:
+//! - Command-line tools (node, python, cmd...) and WebView2 belong to the app that started them.
+//! - Everything else belongs to the app folder it runs from, so a browser opened from a chat link
+//!   keeps its own entry.
+//! - Anything under C:\Windows is one protected "Windows" entry.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub const WINDOWS_KEY: &str = "windows";
+
+/// Processes that launch everything else; being started by one of these says nothing about the app.
+const LAUNCHERS: &[&str] = &[
+    "explorer.exe", "services.exe", "svchost.exe", "sihost.exe", "userinit.exe", "winlogon.exe",
+    "wininit.exe", "smss.exe", "csrss.exe", "system", "taskhostw.exe", "runtimebroker.exe",
+];
+
+/// Folders that hold several unrelated products, so the product folder inside is used instead.
+const VENDORS: &[&str] = &[
+    "microsoft", "google", "adobe", "nvidia corporation", "bravesoftware", "common files", "intel",
+    "packages", "jetbrains", "artcraft",
+];
+
+/// Security software and this app can never be closed from the page.
+const PROTECTED: &[&str] = &["windows defender", "malwarebytes", "simplewall", "total control", "totalcontrol"];
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProcInfo {
+    pub pid: u32,
+    pub parent: u32,
+    /// Creation time (FILETIME ticks); 0 when Windows does not let us read the process.
+    pub created: u64,
+    pub exe: String,
+    pub path: Option<String>,
+    pub session: u32,
+    pub has_window: bool,
+    pub is_console: bool,
+    pub mem_bytes: u64,
+    pub cpu_ticks: u64,
+    pub cpu_pct: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IconRgba {
+    pub size: usize,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AppGroup {
+    pub key: String,
+    pub name: String,
+    pub icon: Option<Arc<IconRgba>>,
+    pub procs: Vec<ProcInfo>,
+    pub mem_bytes: u64,
+    pub cpu_pct: f32,
+    pub can_close: bool,
+    /// Every process runs as a Windows service (session 0).
+    pub background: bool,
+}
+
+/// Identifies the app a program file belongs to, from its install folder.
+pub fn app_key(path: &str) -> String {
+    let clean = path.trim_start_matches(r"\\?\").replace('/', "\\").to_lowercase();
+    let parts: Vec<&str> = clean.split('\\').filter(|p| !p.is_empty() && *p != ".").collect();
+    if parts.len() < 2 {
+        return clean;
+    }
+    if parts[1] == "windows" {
+        return WINDOWS_KEY.into();
+    }
+    if let Some(i) = parts.iter().position(|p| *p == "windowsapps") {
+        // "Claude_19.9903.1.0_x64__pzs8sxrjxfjjc" -> "claude"
+        return parts.get(i + 1).map(|p| p.split('_').next().unwrap_or(p).to_string()).unwrap_or(clean);
+    }
+    let base = if let Some(i) = parts.iter().position(|p| *p == "appdata") {
+        let after = i + 2; // skip Local / Roaming / LocalLow
+        if parts.get(after) == Some(&"programs") { after + 1 } else { after }
+    } else if matches!(parts[1], "program files" | "program files (x86)" | "programdata" | "programs") {
+        2
+    } else {
+        // Anywhere else: the folder the program sits in
+        return parts[..parts.len() - 1].join("\\");
+    };
+    let folders = &parts[..parts.len() - 1];
+    match folders.get(base) {
+        None => stem(parts[parts.len() - 1]).to_string(),
+        Some(v) if VENDORS.contains(v) => match folders.get(base + 1) {
+            Some(product) => format!("{v}\\{product}"),
+            None => v.to_string(),
+        },
+        Some(app) => app.to_string(),
+    }
+}
+
+fn stem(exe: &str) -> &str {
+    let cut = exe.len().saturating_sub(4);
+    match exe.get(cut..) {
+        Some(ext) if ext.eq_ignore_ascii_case(".exe") => &exe[..cut],
+        _ => exe,
+    }
+}
+
+fn is_launcher(p: &ProcInfo) -> bool {
+    LAUNCHERS.iter().any(|l| p.exe.eq_ignore_ascii_case(l))
+}
+
+fn own_key(p: &ProcInfo) -> String {
+    match &p.path {
+        Some(path) => app_key(path),
+        None if p.exe.eq_ignore_ascii_case("msmpeng.exe") => r"microsoft\windows defender".into(),
+        None => WINDOWS_KEY.into(),
+    }
+}
+
+fn resolve_key(p: &ProcInfo, by_pid: &HashMap<u32, &ProcInfo>, depth: usize) -> String {
+    let own = own_key(p);
+    if depth > 24 || is_launcher(p) {
+        return own;
+    }
+    // Windows reuses process numbers: a "parent" younger than its child is a different program.
+    let parent = by_pid
+        .get(&p.parent)
+        .copied()
+        .filter(|q| q.pid != p.pid && q.created > 0 && q.created <= p.created && !is_launcher(q));
+    let Some(parent) = parent else { return own };
+    let is_helper = (p.is_console && !p.has_window)
+        || p.exe.eq_ignore_ascii_case("msedgewebview2.exe")
+        || p.exe.eq_ignore_ascii_case(&parent.exe);
+    if is_helper { resolve_key(parent, by_pid, depth + 1) } else { own }
+}
+
+/// Security tools, Windows and this app stay off limits.
+fn is_protected(key: &str) -> bool {
+    key == WINDOWS_KEY || PROTECTED.iter().any(|p| key.contains(p))
+}
+
+/// Groups processes into apps, biggest memory use first. Names default to the main program's file name.
+pub fn group_processes(procs: Vec<ProcInfo>, own_pid: u32) -> Vec<AppGroup> {
+    let keys: Vec<String> = {
+        let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.pid, p)).collect();
+        procs.iter().map(|p| resolve_key(p, &by_pid, 0)).collect()
+    };
+    let mut groups: HashMap<String, AppGroup> = HashMap::new();
+    for (p, key) in procs.into_iter().zip(keys) {
+        let g = groups.entry(key.clone()).or_insert_with(|| AppGroup { key, ..Default::default() });
+        g.mem_bytes += p.mem_bytes;
+        g.cpu_pct += p.cpu_pct;
+        g.procs.push(p);
+    }
+    let mut out: Vec<AppGroup> = groups.into_values().collect();
+    for g in &mut out {
+        g.background = g.key != WINDOWS_KEY && g.procs.iter().all(|p| p.session == 0);
+        g.can_close = !is_protected(&g.key)
+            && !g.background
+            && !g.procs.iter().any(|p| p.pid == own_pid);
+        g.name = if g.key == WINDOWS_KEY {
+            "Windows".into()
+        } else {
+            main_process(g).map(|p| tidy_name(stem(&p.exe))).unwrap_or_else(|| g.key.clone())
+        };
+        if g.key.contains("windows defender") {
+            g.name = "Microsoft Defender".into();
+        }
+        g.procs.sort_by(|a, b| b.mem_bytes.cmp(&a.mem_bytes).then(a.pid.cmp(&b.pid)));
+    }
+    out.sort_by(|a, b| b.mem_bytes.cmp(&a.mem_bytes).then_with(|| a.key.cmp(&b.key)));
+    out
+}
+
+/// The process that names the app: the one called like its folder ("steam.exe" in "Steam"),
+/// else one with a window, else a non-console one, else the oldest.
+fn main_process(g: &AppGroup) -> Option<&ProcInfo> {
+    let folder = g.key.rsplit('\\').next().unwrap_or(&g.key);
+    g.procs.iter().min_by_key(|p| {
+        let same_name = stem(&p.exe).eq_ignore_ascii_case(folder);
+        (own_key(p) != g.key, !same_name, !p.has_window, p.is_console, p.created, p.pid)
+    })
+}
+
+/// "qBittorrent - A Bittorrent Client" -> "qBittorrent", "WhatsApp.Root" -> "WhatsApp"
+fn tidy_name(name: &str) -> String {
+    let short = name.split(" - ").next().unwrap_or(name).split(" — ").next().unwrap_or(name).trim();
+    let short = short.strip_suffix(".exe").or_else(|| short.strip_suffix(".Root")).unwrap_or(short);
+    if short.is_empty() { name.to_string() } else { short.to_string() }
+}
+
+/// Share of the whole processor used between two samples.
+fn cpu_percent(prev_ticks: u64, now_ticks: u64, elapsed: Duration, cores: usize) -> f32 {
+    let wall = elapsed.as_secs_f64() * 1e7 * cores.max(1) as f64;
+    if wall <= 0.0 {
+        return 0.0;
+    }
+    (now_ticks.saturating_sub(prev_ticks) as f64 / wall * 100.0).clamp(0.0, 100.0) as f32
+}
+
+/// Keeps what must survive between two measurements (processor times, names, icons).
+#[derive(Default)]
+pub struct AppSampler {
+    prev_cpu: HashMap<(u32, u64), u64>,
+    prev_at: Option<Instant>,
+    console: HashMap<String, bool>,
+    names: HashMap<String, Option<String>>,
+    icons: HashMap<String, Option<Arc<IconRgba>>>,
+}
+
+impl AppSampler {
+    pub fn sample(&mut self) -> Vec<AppGroup> {
+        let mut procs = win::list_processes(&mut self.console);
+        let now = Instant::now();
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        if let Some(at) = self.prev_at {
+            for p in &mut procs {
+                if let Some(prev) = self.prev_cpu.get(&(p.pid, p.created)) {
+                    p.cpu_pct = cpu_percent(*prev, p.cpu_ticks, now - at, cores);
+                }
+            }
+        }
+        self.prev_cpu = procs.iter().map(|p| ((p.pid, p.created), p.cpu_ticks)).collect();
+        self.prev_at = Some(now);
+
+        let mut groups = group_processes(procs, std::process::id());
+        for g in &mut groups {
+            let Some(path) = main_process(g).and_then(|p| p.path.clone()) else { continue };
+            if g.key != WINDOWS_KEY && !g.key.contains("windows defender") {
+                let name = self.names.entry(path.clone()).or_insert_with(|| win::file_description(&path));
+                if let Some(n) = name {
+                    g.name = tidy_name(n);
+                }
+            }
+            g.icon = self.icons.entry(path.clone()).or_insert_with(|| win::file_icon(&path).map(Arc::new)).clone();
+        }
+        // Forget programs that are no longer running so these caches stay small
+        let live: HashSet<&String> = groups.iter().flat_map(|g| &g.procs).filter_map(|p| p.path.as_ref()).collect();
+        self.console.retain(|k, _| live.contains(k));
+        self.names.retain(|k, _| live.contains(k));
+        self.icons.retain(|k, _| live.contains(k));
+        groups
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CloseOutcome {
+    Closed,
+    StillRunning(usize),
+    Refused,
+}
+
+/// Re-reads the running processes, so a close always acts on what belongs to the app right now.
+fn current_members(key: &str) -> Result<Vec<ProcInfo>, CloseOutcome> {
+    let groups = group_processes(win::list_processes(&mut HashMap::new()), std::process::id());
+    match groups.into_iter().find(|g| g.key == key) {
+        None => Err(CloseOutcome::Closed),
+        Some(g) if !g.can_close => Err(CloseOutcome::Refused),
+        // Services of the same product (session 0) are left alone
+        Some(g) => Ok(g.procs.into_iter().filter(|p| p.session != 0).collect()),
+    }
+}
+
+fn wait_until_closed(key: &str, limit: Duration) -> CloseOutcome {
+    let start = Instant::now();
+    loop {
+        let left = match current_members(key) {
+            Ok(m) if !m.is_empty() => m.len(),
+            Ok(_) => return CloseOutcome::Closed,
+            Err(outcome) => return outcome,
+        };
+        if start.elapsed() >= limit {
+            return CloseOutcome::StillRunning(left);
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
+/// Asks the app to close, the same as clicking X on its windows. Never forces anything.
+pub fn close_app(key: &str) -> CloseOutcome {
+    let members = match current_members(key) {
+        Ok(m) => m,
+        Err(outcome) => return outcome,
+    };
+    let pids: HashSet<u32> = members.iter().map(|p| p.pid).collect();
+    if win::ask_windows_to_close(&pids) == 0 {
+        return if pids.is_empty() { CloseOutcome::Closed } else { CloseOutcome::StillRunning(pids.len()) };
+    }
+    wait_until_closed(key, Duration::from_secs(8))
+}
+
+/// Ends every process of the app at once. Only called after a second confirmation.
+pub fn force_close_app(key: &str) -> CloseOutcome {
+    let mut members = match current_members(key) {
+        Ok(m) => m,
+        Err(outcome) => return outcome,
+    };
+    members.sort_by_key(|p| p.created);
+    for p in &members {
+        win::terminate(p.pid, p.created);
+    }
+    wait_until_closed(key, Duration::from_secs(4))
+}
+
+#[cfg(windows)]
+mod win {
+    use super::{IconRgba, ProcInfo};
+    use std::collections::{HashMap, HashSet};
+    use std::io::{Read, Seek, SeekFrom};
+    use windows_sys::Win32::Foundation::{BOOL, CloseHandle, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, ReleaseDC,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2,
+    };
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+        TerminateProcess,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DestroyIcon, EnumWindows, GW_OWNER, GetIconInfo, GetWindow, GetWindowTextLengthW, GetWindowThreadProcessId,
+        ICONINFO, IsWindowVisible, PostMessageW, PrivateExtractIconsW, WM_CLOSE,
+    };
+
+    struct Handle(HANDLE);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn open(pid: u32, access: u32) -> Option<Handle> {
+        let h = unsafe { OpenProcess(access, 0, pid) };
+        if h.is_null() { None } else { Some(Handle(h)) }
+    }
+
+    fn ticks(t: &FILETIME) -> u64 {
+        ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64
+    }
+
+    /// (creation time, processor time used so far)
+    fn times(h: &Handle) -> Option<(u64, u64)> {
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        let ok = unsafe { GetProcessTimes(h.0, &mut created, &mut exited, &mut kernel, &mut user) };
+        (ok != 0).then(|| (ticks(&created), ticks(&kernel) + ticks(&user)))
+    }
+
+    fn image_path(h: &Handle) -> Option<String> {
+        let mut buf = vec![0u16; 32768];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(h.0, 0, buf.as_mut_ptr(), &mut len) };
+        (ok != 0 && len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+
+    /// The same "Memory" figure Task Manager shows (private working set).
+    fn memory(h: &Handle) -> u64 {
+        unsafe {
+            let mut m: PROCESS_MEMORY_COUNTERS_EX2 = std::mem::zeroed();
+            let size = std::mem::size_of_val(&m) as u32;
+            m.cb = size;
+            if K32GetProcessMemoryInfo(h.0, (&mut m as *mut PROCESS_MEMORY_COUNTERS_EX2).cast::<PROCESS_MEMORY_COUNTERS>(), size) != 0 {
+                return m.PrivateWorkingSetSize as u64;
+            }
+            // Older Windows versions do not know that figure
+            let mut m: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+            let size = std::mem::size_of_val(&m) as u32;
+            m.cb = size;
+            if K32GetProcessMemoryInfo(h.0, (&mut m as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(), size) != 0 {
+                return m.PrivateUsage as u64;
+            }
+        }
+        0
+    }
+
+    /// True for command-line programs (PE subsystem 3).
+    fn is_console_program(path: &str) -> bool {
+        fn read(path: &str) -> std::io::Result<bool> {
+            let mut f = std::fs::File::open(path)?;
+            let mut dos = [0u8; 64];
+            f.read_exact(&mut dos)?;
+            if &dos[..2] != b"MZ" {
+                return Ok(false);
+            }
+            let pe = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]) as u64;
+            f.seek(SeekFrom::Start(pe))?;
+            let mut hdr = [0u8; 94];
+            f.read_exact(&mut hdr)?;
+            Ok(&hdr[..4] == b"PE\0\0" && u16::from_le_bytes([hdr[92], hdr[93]]) == 3)
+        }
+        read(path).unwrap_or(false)
+    }
+
+    unsafe extern "system" fn collect_windows(hwnd: HWND, out: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(out as *mut Vec<(isize, u32)>) };
+        unsafe {
+            if IsWindowVisible(hwnd) != 0 && GetWindow(hwnd, GW_OWNER).is_null() && GetWindowTextLengthW(hwnd) > 0 {
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                out.push((hwnd as isize, pid));
+            }
+        }
+        1
+    }
+
+    fn app_windows() -> Vec<(isize, u32)> {
+        let mut out: Vec<(isize, u32)> = Vec::new();
+        unsafe { EnumWindows(Some(collect_windows), &mut out as *mut _ as LPARAM) };
+        out
+    }
+
+    pub fn list_processes(console: &mut HashMap<String, bool>) -> Vec<ProcInfo> {
+        let windowed: HashSet<u32> = app_windows().into_iter().map(|(_, pid)| pid).collect();
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return Vec::new();
+        }
+        let snap = Handle(snap);
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut out = Vec::with_capacity(400);
+        let mut more = unsafe { Process32FirstW(snap.0, &mut entry) };
+        while more != 0 {
+            let pid = entry.th32ProcessID;
+            // 0 is the idle counter, not a program
+            if pid != 0 {
+                let len = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
+                let mut p = ProcInfo {
+                    pid,
+                    parent: entry.th32ParentProcessID,
+                    exe: String::from_utf16_lossy(&entry.szExeFile[..len]),
+                    has_window: windowed.contains(&pid),
+                    ..Default::default()
+                };
+                unsafe { ProcessIdToSessionId(pid, &mut p.session) };
+                if let Some(h) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) {
+                    if let Some((created, cpu)) = times(&h) {
+                        p.created = created;
+                        p.cpu_ticks = cpu;
+                    }
+                    p.mem_bytes = memory(&h);
+                    p.path = image_path(&h);
+                }
+                if let Some(path) = &p.path {
+                    p.is_console = *console.entry(path.clone()).or_insert_with(|| is_console_program(path));
+                }
+                out.push(p);
+            }
+            more = unsafe { Process32NextW(snap.0, &mut entry) };
+        }
+        out
+    }
+
+    pub fn ask_windows_to_close(pids: &HashSet<u32>) -> usize {
+        app_windows()
+            .into_iter()
+            .filter(|(hwnd, pid)| pids.contains(pid) && unsafe { PostMessageW(*hwnd as HWND, WM_CLOSE, 0, 0) } != 0)
+            .count()
+    }
+
+    /// Ends one process, only if it is still the same one (Windows reuses process numbers).
+    pub fn terminate(pid: u32, created: u64) -> bool {
+        let Some(h) = open(pid, PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION) else { return false };
+        match times(&h) {
+            Some((c, _)) if c == created && created > 0 => unsafe { TerminateProcess(h.0, 1) != 0 },
+            _ => false,
+        }
+    }
+
+    /// The program's own display name ("Opera Internet Browser"), from its version info.
+    pub fn file_description(path: &str) -> Option<String> {
+        let file = wide(path);
+        unsafe {
+            let size = GetFileVersionInfoSizeW(file.as_ptr(), std::ptr::null_mut());
+            if size == 0 {
+                return None;
+            }
+            let mut data = vec![0u8; size as usize];
+            if GetFileVersionInfoW(file.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0 {
+                return None;
+            }
+            let query = |sub: &str| -> Option<(*const u16, usize)> {
+                let sub = wide(sub);
+                let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+                let mut len = 0u32;
+                let ok = VerQueryValueW(data.as_ptr().cast(), sub.as_ptr(), &mut ptr, &mut len);
+                (ok != 0 && !ptr.is_null() && len > 0).then_some((ptr as *const u16, len as usize))
+            };
+            let (lang, bytes) = query(r"\VarFileInfo\Translation")?;
+            if bytes < 4 {
+                return None;
+            }
+            let (l, c) = (lang.read_unaligned(), lang.add(1).read_unaligned());
+            let (text, chars) = query(&format!(r"\StringFileInfo\{l:04x}{c:04x}\FileDescription"))?;
+            let raw: Vec<u16> = (0..chars).map(|i| text.add(i).read_unaligned()).take_while(|c| *c != 0).collect();
+            let name: String = String::from_utf16_lossy(&raw).trim().chars().take(60).collect();
+            (!name.is_empty()).then_some(name)
+        }
+    }
+
+    pub fn file_icon(path: &str) -> Option<IconRgba> {
+        const SIZE: i32 = 32;
+        let file = wide(path);
+        unsafe {
+            let mut icon = std::ptr::null_mut();
+            let found = PrivateExtractIconsW(file.as_ptr(), 0, SIZE, SIZE, &mut icon, std::ptr::null_mut(), 1, 0);
+            if found == 0 || found == u32::MAX || icon.is_null() {
+                return None;
+            }
+            let mut info: ICONINFO = std::mem::zeroed();
+            let mut out = None;
+            if GetIconInfo(icon, &mut info) != 0 {
+                if !info.hbmColor.is_null() {
+                    let mut bmi: BITMAPINFO = std::mem::zeroed();
+                    bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                    bmi.bmiHeader.biWidth = SIZE;
+                    bmi.bmiHeader.biHeight = -SIZE; // top-down rows
+                    bmi.bmiHeader.biPlanes = 1;
+                    bmi.bmiHeader.biBitCount = 32;
+                    bmi.bmiHeader.biCompression = BI_RGB;
+                    let mut px = vec![0u8; (SIZE * SIZE * 4) as usize];
+                    let dc = GetDC(std::ptr::null_mut());
+                    let rows = GetDIBits(dc, info.hbmColor, 0, SIZE as u32, px.as_mut_ptr().cast(), &mut bmi, DIB_RGB_COLORS);
+                    ReleaseDC(std::ptr::null_mut(), dc);
+                    if rows == SIZE {
+                        px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2)); // BGRA -> RGBA
+                        // Very old icons carry no transparency channel; those fall back to the letter badge
+                        if px.chunks_exact(4).any(|p| p[3] != 0) {
+                            out = Some(IconRgba { size: SIZE as usize, rgba: px });
+                        }
+                    }
+                    DeleteObject(info.hbmColor);
+                }
+                if !info.hbmMask.is_null() {
+                    DeleteObject(info.hbmMask);
+                }
+            }
+            DestroyIcon(icon);
+            out
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win {
+    use super::{IconRgba, ProcInfo};
+    use std::collections::{HashMap, HashSet};
+    pub fn list_processes(_: &mut HashMap<String, bool>) -> Vec<ProcInfo> { Vec::new() }
+    pub fn ask_windows_to_close(_: &HashSet<u32>) -> usize { 0 }
+    pub fn terminate(_: u32, _: u64) -> bool { false }
+    pub fn file_description(_: &str) -> Option<String> { None }
+    pub fn file_icon(_: &str) -> Option<IconRgba> { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXPLORER: &str = r"C:\Windows\explorer.exe";
+    const OPERA: &str = r"C:\Users\me\AppData\Local\Programs\Opera\opera.exe";
+    const DISCORD: &str = r"C:\Users\me\AppData\Local\Discord\app-1.0.9271\Discord.exe";
+    const CLAUDE: &str = r"C:\Program Files\WindowsApps\Claude_19.9903.1.0_x64__pzs8sxrjxfjjc\app\claude.exe";
+    const CLAUDE_CODE: &str = r"C:\Users\me\AppData\Local\Claude-Data\claude_x\claude-code\2.1\claude.exe";
+    const CODEX: &str = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1209_x64__2p2\app\ChatGPT.exe";
+    const NODE: &str = r"C:\Program Files\nodejs\node.exe";
+    const WEBVIEW: &str = r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\140.0\msedgewebview2.exe";
+
+    fn proc(pid: u32, parent: u32, path: &str, console: bool) -> ProcInfo {
+        ProcInfo {
+            pid,
+            parent,
+            created: pid as u64, // in these tests a higher pid simply started later
+            exe: path.rsplit('\\').next().unwrap().into(),
+            path: Some(path.into()),
+            session: 1,
+            is_console: console,
+            mem_bytes: 100,
+            ..Default::default()
+        }
+    }
+
+    fn find<'a>(g: &'a [AppGroup], key: &str) -> &'a AppGroup {
+        g.iter().find(|x| x.key == key).unwrap_or_else(|| panic!("no group {key}: {:?}", g.iter().map(|x| &x.key).collect::<Vec<_>>()))
+    }
+
+    #[test]
+    fn install_folders_identify_the_app() {
+        assert_eq!(app_key(OPERA), "opera");
+        assert_eq!(app_key(r"C:\Users\me\AppData\Local\Programs\Opera\141.0\opera_crashreporter.exe"), "opera");
+        assert_eq!(app_key(CLAUDE), "claude");
+        assert_eq!(app_key(CODEX), "openai.codex");
+        assert_eq!(app_key(r"C:\Users\me\AppData\Local\Google\Gemini\app-1.26.0\Gemini.exe"), r"google\gemini");
+        assert_eq!(app_key(r"C:\Program Files\Google\Chrome\Application\chrome.exe"), r"google\chrome");
+        assert_eq!(app_key(r"D:\Programs\StrokeScribe\runtime\StrokeScribe.exe"), "strokescribe");
+        assert_eq!(app_key(r"\\?\C:\WINDOWS\system32\conhost.exe"), WINDOWS_KEY);
+        assert_eq!(app_key(r"C:\Program Files\tool.exe"), "tool");
+    }
+
+    #[test]
+    fn helpers_count_under_the_app_that_started_them() {
+        let g = group_processes(
+            vec![
+                proc(1, 0, EXPLORER, false),
+                proc(2, 1, CLAUDE, false),
+                proc(3, 2, CLAUDE_CODE, true),
+                proc(4, 3, NODE, true),
+                proc(5, 1, CODEX, false),
+                proc(6, 5, NODE, true),
+                proc(7, 1, r"C:\Users\me\AppData\Local\GameVault\gamevault.exe", false),
+                proc(8, 7, WEBVIEW, false),
+                proc(9, 8, WEBVIEW, false),
+            ],
+            999,
+        );
+        assert_eq!(find(&g, "claude").procs.len(), 3);
+        assert_eq!(find(&g, "openai.codex").procs.len(), 2);
+        assert_eq!(find(&g, "gamevault").procs.len(), 3);
+        assert_eq!(g.len(), 4, "three apps plus Windows");
+    }
+
+    #[test]
+    fn browser_opened_from_a_chat_link_keeps_its_own_entry() {
+        let g = group_processes(
+            vec![proc(1, 0, EXPLORER, false), proc(2, 1, DISCORD, false), proc(3, 2, OPERA, false), proc(4, 3, OPERA, false)],
+            999,
+        );
+        assert_eq!(find(&g, "opera").procs.len(), 2);
+        assert_eq!(find(&g, "discord").procs.len(), 1);
+    }
+
+    #[test]
+    fn reused_process_number_is_not_treated_as_the_parent() {
+        let mut node = proc(10, 50, NODE, true);
+        node.created = 10;
+        let g = group_processes(vec![node, proc(50, 0, OPERA, false)], 999);
+        assert_eq!(find(&g, "opera").procs.len(), 1);
+        assert_eq!(find(&g, "nodejs").procs.len(), 1);
+    }
+
+    #[test]
+    fn windows_security_services_and_ourselves_cannot_be_closed() {
+        let mut service = proc(6, 0, r"C:\Program Files\LGHUB\lghub_updater.exe", false);
+        service.session = 0;
+        let unreadable = ProcInfo { pid: 7, exe: "csrss.exe".into(), session: 1, ..Default::default() };
+        let g = group_processes(
+            vec![
+                proc(1, 0, EXPLORER, false),
+                proc(2, 0, r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18\MsMpEng.exe", false),
+                proc(3, 1, r"C:\Program Files\Malwarebytes\Anti-Malware\Malwarebytes.exe", false),
+                proc(4, 1, r"C:\Program Files\simplewall\simplewall.exe", false),
+                proc(5, 1, r"E:\Anywhere\Renamed.exe", false),
+                service,
+                unreadable,
+                proc(8, 1, OPERA, false),
+            ],
+            5, // pretend E:\Anywhere\Renamed.exe is this app
+        );
+        for x in &g {
+            assert_eq!(x.can_close, x.key == "opera", "{}", x.key);
+        }
+        assert!(find(&g, "lghub").background);
+        assert_eq!(find(&g, WINDOWS_KEY).procs.len(), 2);
+    }
+
+    #[test]
+    fn apps_are_named_after_their_main_program() {
+        let mut web = proc(3, 2, r"C:\Program Files (x86)\Steam\bin\cef\steamwebhelper.exe", false);
+        web.has_window = true;
+        let g = group_processes(vec![proc(2, 1, r"C:\Program Files (x86)\Steam\steam.exe", false), web], 999);
+        assert_eq!(g[0].name, "steam");
+        assert_eq!(tidy_name("qBittorrent - A Bittorrent Client"), "qBittorrent");
+        assert_eq!(tidy_name("WhatsApp.Root"), "WhatsApp");
+    }
+
+    #[test]
+    fn totals_and_order() {
+        let mut big = proc(3, 1, OPERA, false);
+        big.mem_bytes = 5000;
+        big.cpu_pct = 2.5;
+        let mut big2 = proc(4, 3, OPERA, false);
+        big2.mem_bytes = 1000;
+        big2.cpu_pct = 1.5;
+        let g = group_processes(vec![proc(2, 1, DISCORD, false), big, big2], 999);
+        assert_eq!((g[0].key.as_str(), g[0].mem_bytes), ("opera", 6000));
+        assert!((g[0].cpu_pct - 4.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn cpu_percent_is_a_share_of_the_whole_processor() {
+        let sec = Duration::from_secs(1);
+        assert!((cpu_percent(0, 10_000_000, sec, 4) - 25.0).abs() < 0.01);
+        assert_eq!(cpu_percent(500, 100, sec, 4), 0.0);
+    }
+
+    /// Uses a throwaway program started by this test, nothing else.
+    #[cfg(windows)]
+    #[test]
+    fn force_close_only_ends_the_exact_process() {
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let me = win::list_processes(&mut HashMap::new()).into_iter().find(|p| p.pid == pid).unwrap();
+        assert!(me.is_console && me.created > 0 && me.mem_bytes > 0);
+        assert!(!win::terminate(pid, me.created + 1), "a different start time means a different program");
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(win::terminate(pid, me.created));
+        child.wait().unwrap();
+    }
+
+    /// Read-only look at this PC: `cargo test live_app_list -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_app_list() {
+        let mut s = AppSampler::default();
+        let t = Instant::now();
+        s.sample();
+        let first = t.elapsed();
+        std::thread::sleep(Duration::from_secs(1));
+        let t = Instant::now();
+        let groups = s.sample();
+        println!("first sample {first:?}, next {:?}", t.elapsed());
+        for g in &groups {
+            println!(
+                "{:8.0} MB {:5.1}% x{:<3} close={:5} bg={:5} icon={:5} {} [{}]",
+                g.mem_bytes as f64 / 1048576.0, g.cpu_pct, g.procs.len(), g.can_close, g.background, g.icon.is_some(), g.name, g.key
+            );
+        }
+    }
+}

@@ -32,6 +32,7 @@ pub enum IconKind {
     Cpu,
     Gpu,
     Chart,
+    Apps,
     Phone,
     Shield,
     Profiles,
@@ -424,6 +425,15 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
             let ck = Stroke::new((sw * 1.15).clamp(1.4, 2.0), dt.accent);
             painter.line_segment([p(-0.15, 0.01), p(-0.03, 0.14)], ck);
             painter.line_segment([p(-0.03, 0.14), p(0.18, -0.12)], ck);
+        }
+
+        IconKind::Apps => {
+            // Four app tiles, one lit
+            for (i, (x, y)) in [(-0.2, -0.2), (0.2, -0.2), (-0.2, 0.2), (0.2, 0.2)].into_iter().enumerate() {
+                let tile = Rect::from_center_size(p(x, y), vec2(s * 0.31, s * 0.31));
+                let fill = if i == 1 { dt.accent } else { dt.fill_top };
+                painter.rect(tile, CornerRadius::same(2), fill, st, egui::StrokeKind::Inside);
+            }
         }
 
         IconKind::Profiles => {
