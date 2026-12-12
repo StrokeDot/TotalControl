@@ -188,6 +188,96 @@ fn tidy_name(name: &str) -> String {
     if short.is_empty() { name.to_string() } else { short.to_string() }
 }
 
+const ICON_SIZE: usize = 48;
+
+/// Microsoft Store apps keep their real logo in a picture next to the program; others inside it.
+fn app_icon(path: &str) -> Option<IconRgba> {
+    store_logo(path).or_else(|| win::file_icon(path)).or_else(|| loose_icon(path))
+}
+
+/// Some programs (Ollama) ship their logo as a separate .ico file beside them.
+fn loose_icon(path: &str) -> Option<IconRgba> {
+    let (dir, exe) = path.rsplit_once('\\')?;
+    [stem(exe), "app", "icon"]
+        .iter()
+        .map(|name| format!(r"{dir}\{name}.ico"))
+        .filter(|file| std::path::Path::new(file).is_file())
+        .find_map(|file| win::file_icon(&file))
+}
+
+/// Package folder and the program's path inside it, for programs under WindowsApps.
+fn split_package(path: &str) -> Option<(&str, &str)> {
+    const DIR: &str = r"\windowsapps\";
+    let start = path.to_ascii_lowercase().find(DIR)? + DIR.len();
+    let end = start + path[start..].find('\\')?;
+    Some((&path[..end], &path[end + 1..]))
+}
+
+fn attribute<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    let start = xml.find(&format!("{name}=\""))? + name.len() + 2;
+    xml[start..].split('"').next()
+}
+
+/// The small logo the package declares for this program (its first app when the program is a helper).
+fn manifest_logo(xml: &str, program: &str) -> Option<String> {
+    let same = |e: &str| e.replace('/', "\\").eq_ignore_ascii_case(program);
+    let apps: Vec<&str> = xml.split("<Application ").skip(1).collect();
+    let app = apps.iter().find(|a| attribute(a, "Executable").is_some_and(same)).or_else(|| apps.first())?;
+    attribute(app, "Square44x44Logo").map(|l| l.replace('/', "\\"))
+}
+
+/// Ranks the size variants of a logo ("AppList.targetsize-48_altform-unplated.png"); lowest wins.
+/// `None` when the file is not a variant of `stem`, or is meant for high contrast or light screens.
+fn logo_rank(file: &str, stem: &str) -> Option<(bool, bool, u32)> {
+    let file = file.to_ascii_lowercase();
+    let tags = file.strip_prefix(&stem.to_ascii_lowercase())?.strip_suffix(".png")?;
+    if !(tags.is_empty() || tags.starts_with('.')) || tags.contains("contrast") || tags.contains("light") {
+        return None;
+    }
+    let number = |tag: &str| -> Option<u32> {
+        let rest = &tags[tags.find(tag)? + tag.len()..];
+        rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())].parse().ok()
+    };
+    let size = number("targetsize-").or_else(|| number("scale-").map(|s| 44 * s / 100)).unwrap_or(44);
+    Some((!tags.contains("unplated"), size < ICON_SIZE as u32, size.abs_diff(ICON_SIZE as u32)))
+}
+
+fn store_logo(path: &str) -> Option<IconRgba> {
+    let (root, program) = split_package(path)?;
+    let xml = std::fs::read_to_string(format!(r"{root}\AppxManifest.xml")).ok()?;
+    let logo = std::path::Path::new(root).join(manifest_logo(&xml, program)?);
+    let stem = logo.file_stem()?.to_str()?;
+    let (_, file) = std::fs::read_dir(logo.parent()?)
+        .ok()?
+        .flatten()
+        .filter_map(|e| Some((logo_rank(e.file_name().to_str()?, stem)?, e.path())))
+        .min()?;
+    let img = image::load_from_memory(&std::fs::read(file).ok()?).ok()?.into_rgba8();
+    Some(fit_icon(img))
+}
+
+/// Cuts away empty edges and scales to the size the page draws.
+fn fit_icon(img: image::RgbaImage) -> IconRgba {
+    use image::imageops::{self, FilterType};
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for (x, y, p) in img.enumerate_pixels() {
+        if p[3] > 8 {
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+    }
+    let n = ICON_SIZE as u32;
+    let mut out = image::RgbaImage::new(n, n);
+    if x0 <= x1 && y0 <= y1 {
+        let (w, h) = (x1 - x0 + 1, y1 - y0 + 1);
+        let part = imageops::crop_imm(&img, x0, y0, w, h).to_image();
+        let side = w.max(h);
+        let (w, h) = ((w * n / side).max(1), (h * n / side).max(1));
+        let part = if part.dimensions() == (w, h) { part } else { imageops::resize(&part, w, h, FilterType::CatmullRom) };
+        imageops::replace(&mut out, &part, ((n - w) / 2) as i64, ((n - h) / 2) as i64);
+    }
+    IconRgba { size: ICON_SIZE, rgba: out.into_raw() }
+}
+
 /// Share of the whole processor used between two samples.
 fn cpu_percent(prev_ticks: u64, now_ticks: u64, elapsed: Duration, cores: usize) -> f32 {
     let wall = elapsed.as_secs_f64() * 1e7 * cores.max(1) as f64;
@@ -205,6 +295,7 @@ pub struct AppSampler {
     console: HashMap<String, bool>,
     names: HashMap<String, Option<String>>,
     icons: HashMap<String, Option<Arc<IconRgba>>>,
+    defender_icon: Option<Option<Arc<IconRgba>>>,
 }
 
 impl AppSampler {
@@ -224,14 +315,32 @@ impl AppSampler {
 
         let mut groups = group_processes(procs, std::process::id());
         for g in &mut groups {
+            if g.key.contains("windows defender") {
+                // Windows hides Defender's own program file; its tray program carries the shield
+                let shield = || win::file_icon(r"C:\Windows\System32\SecurityHealthSystray.exe").map(Arc::new);
+                g.icon = self.defender_icon.get_or_insert_with(shield).clone();
+                continue;
+            }
             let Some(path) = main_process(g).and_then(|p| p.path.clone()) else { continue };
-            if g.key != WINDOWS_KEY && !g.key.contains("windows defender") {
+            if g.key != WINDOWS_KEY {
                 let name = self.names.entry(path.clone()).or_insert_with(|| win::file_description(&path));
                 if let Some(n) = name {
                     g.name = tidy_name(n);
                 }
             }
-            g.icon = self.icons.entry(path.clone()).or_insert_with(|| win::file_icon(&path).map(Arc::new)).clone();
+            g.icon = self.icons.entry(path.clone()).or_insert_with(|| app_icon(&path).map(Arc::new)).clone();
+            if g.icon.is_none() {
+                // The main program has no picture: borrow one from another program of the same app
+                let others: HashSet<&String> =
+                    g.procs.iter().filter(|p| own_key(p) == g.key).filter_map(|p| p.path.as_ref()).collect();
+                for other in others {
+                    let icon = self.icons.entry(other.clone()).or_insert_with(|| app_icon(other).map(Arc::new));
+                    if icon.is_some() {
+                        g.icon = icon.clone();
+                        break;
+                    }
+                }
+            }
         }
         // Forget programs that are no longer running so these caches stay small
         let live: HashSet<&String> = groups.iter().flat_map(|g| &g.procs).filter_map(|p| p.path.as_ref()).collect();
@@ -508,7 +617,7 @@ mod win {
     }
 
     pub fn file_icon(path: &str) -> Option<IconRgba> {
-        const SIZE: i32 = 32;
+        const SIZE: i32 = super::ICON_SIZE as i32;
         let file = wide(path);
         unsafe {
             let mut icon = std::ptr::null_mut();
@@ -530,12 +639,19 @@ mod win {
                     let mut px = vec![0u8; (SIZE * SIZE * 4) as usize];
                     let dc = GetDC(std::ptr::null_mut());
                     let rows = GetDIBits(dc, info.hbmColor, 0, SIZE as u32, px.as_mut_ptr().cast(), &mut bmi, DIB_RGB_COLORS);
+                    let mut mask = vec![0u8; px.len()];
+                    let mask_rows = GetDIBits(dc, info.hbmMask, 0, SIZE as u32, mask.as_mut_ptr().cast(), &mut bmi, DIB_RGB_COLORS);
                     ReleaseDC(std::ptr::null_mut(), dc);
                     if rows == SIZE {
                         px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2)); // BGRA -> RGBA
-                        // Very old icons carry no transparency channel; those fall back to the letter badge
+                        // Old icons carry no transparency channel; their shape is in the separate mask
+                        if px.chunks_exact(4).all(|p| p[3] == 0) && mask_rows == SIZE {
+                            for (p, m) in px.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+                                p[3] = if m[0] == 0 { 255 } else { 0 };
+                            }
+                        }
                         if px.chunks_exact(4).any(|p| p[3] != 0) {
-                            out = Some(IconRgba { size: SIZE as usize, rgba: px });
+                            out = image::RgbaImage::from_raw(SIZE as u32, SIZE as u32, px).map(super::fit_icon);
                         }
                     }
                     DeleteObject(info.hbmColor);
@@ -682,6 +798,32 @@ mod tests {
     }
 
     #[test]
+    fn store_apps_use_the_logo_their_package_declares() {
+        let path = r"C:\Program Files\WindowsApps\5319275A.WhatsAppDesktop_2.26_x64__cv1\WhatsApp.Root.exe";
+        let (root, program) = split_package(path).unwrap();
+        assert!(root.ends_with("__cv1"));
+        assert_eq!(program, "WhatsApp.Root.exe");
+        assert!(split_package(OPERA).is_none());
+        let xml = r#"<Applications><Application Id="A" Executable="a/a.exe"><uap:VisualElements Square44x44Logo="Assets/A.png"/></Application>
+            <Application Id="B" Executable="b.exe"><uap:VisualElements Square44x44Logo="Assets\B.png"/></Application></Applications>"#;
+        assert_eq!(manifest_logo(xml, "B.exe").unwrap(), r"Assets\B.png");
+        assert_eq!(manifest_logo(xml, r"A\a.exe").unwrap(), r"Assets\A.png");
+        assert_eq!(manifest_logo(xml, "helper.exe").unwrap(), r"Assets\A.png");
+    }
+
+    #[test]
+    fn best_logo_variant_wins() {
+        let files = [
+            "AppList.png", "AppList.scale-200.png", "AppList.targetsize-16_altform-unplated.png",
+            "AppList.targetsize-48_altform-unplated.png", "AppList.targetsize-48_altform-lightunplated.png",
+            "AppList.targetsize-48_altform-unplated_contrast-black.png", "AppListWide.png",
+        ];
+        let best = files.iter().filter_map(|f| Some((logo_rank(f, "AppList")?, *f))).min().unwrap().1;
+        assert_eq!(best, "AppList.targetsize-48_altform-unplated.png");
+        assert!(logo_rank("AppListWide.png", "AppList").is_none());
+    }
+
+    #[test]
     fn totals_and_order() {
         let mut big = proc(3, 1, OPERA, false);
         big.mem_bytes = 5000;
@@ -731,6 +873,18 @@ mod tests {
         let t = Instant::now();
         let groups = s.sample();
         println!("first sample {first:?}, next {:?}", t.elapsed());
+        if let Ok(file) = std::env::var("TC_ICON_SHEET") {
+            let shown: Vec<_> = groups.iter().filter(|g| !g.background).collect();
+            let mut sheet = image::RgbaImage::from_pixel(8 * 64, shown.len().div_ceil(8) as u32 * 64, image::Rgba([24, 24, 36, 255]));
+            for (i, g) in shown.iter().enumerate() {
+                println!("icon row {} col {}: {}", i / 8 + 1, i % 8 + 1, g.name);
+                if let Some(icon) = &g.icon {
+                    let img = image::RgbaImage::from_raw(icon.size as u32, icon.size as u32, icon.rgba.clone()).unwrap();
+                    image::imageops::overlay(&mut sheet, &img, (i % 8 * 64 + 8) as i64, (i / 8 * 64 + 8) as i64);
+                }
+            }
+            sheet.save(file).unwrap();
+        }
         for g in &groups {
             println!(
                 "{:8.0} MB {:5.1}% x{:<3} close={:5} bg={:5} icon={:5} {} [{}]",
