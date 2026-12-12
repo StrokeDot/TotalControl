@@ -59,6 +59,13 @@ const WM_UPDATE_TOOLTIP: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_A
 #[cfg(windows)]
 const CMD_OPEN: u32 = 1001;
 #[cfg(windows)]
+const CMD_TASKS: u32 = 1002;
+/// The two icons next to the clock.
+#[cfg(windows)]
+const ICON_MAIN: u32 = 1;
+#[cfg(windows)]
+const ICON_TASKS: u32 = 2;
+#[cfg(windows)]
 const CMD_MODE_QUIET: u32 = 1010;
 #[cfg(windows)]
 const CMD_MODE_STEADY_SILENT: u32 = 1011;
@@ -168,6 +175,7 @@ struct TrayShared {
     current_mode: AtomicU8,
     taskbar_created_msg: std::sync::atomic::AtomicU32,
     hicon_raw: AtomicIsize,
+    tasks_icon_raw: AtomicIsize,
     tray_hwnd_raw: AtomicIsize,
     power_notify_raw: AtomicIsize,
     last_show_ms: AtomicU64,
@@ -264,6 +272,7 @@ impl SystemTray {
             current_mode: AtomicU8::new(mode_to_u8(initial_mode)),
             taskbar_created_msg: std::sync::atomic::AtomicU32::new(0),
             hicon_raw: AtomicIsize::new(0),
+            tasks_icon_raw: AtomicIsize::new(0),
             tray_hwnd_raw: AtomicIsize::new(0),
             power_notify_raw: AtomicIsize::new(0),
             last_show_ms: AtomicU64::new(0),
@@ -610,6 +619,7 @@ fn fill_tip_buf(dst: &mut [u16; 128], text: &str) {
 #[cfg(windows)]
 unsafe fn add_or_modify_tray_icon(
     hwnd: windows_sys::Win32::Foundation::HWND,
+    id: u32,
     action: u32,
     hicon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
     tooltip: &str,
@@ -620,7 +630,7 @@ unsafe fn add_or_modify_tray_icon(
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
-    nid.uID = 1;
+    nid.uID = id;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY_ICON;
     nid.hIcon = hicon;
@@ -630,15 +640,43 @@ unsafe fn add_or_modify_tray_icon(
     }
 }
 
+/// Draws the Task Manager icon at the size Windows uses next to the clock.
 #[cfg(windows)]
-unsafe fn remove_tray_icon(hwnd: windows_sys::Win32::Foundation::HWND) {
+unsafe fn create_tasks_icon(
+    hinstance: windows_sys::Win32::Foundation::HINSTANCE,
+) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+    use windows_sys::Win32::UI::WindowsAndMessaging::CreateIcon;
+    const SIZE: usize = 32;
+    let mut bgra = crate::core::task_manager::icon_rgba(SIZE);
+    bgra.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+    let mut mask = [0u8; SIZE * SIZE / 8];
+    for (i, p) in bgra.chunks_exact(4).enumerate() {
+        if p[3] == 0 {
+            mask[i / 8] |= 0x80 >> (i % 8);
+        }
+    }
+    unsafe { CreateIcon(hinstance, SIZE as i32, SIZE as i32, 1, 32, mask.as_ptr(), bgra.as_ptr()) }
+}
+
+#[cfg(windows)]
+unsafe fn add_tasks_icon(hwnd: windows_sys::Win32::Foundation::HWND, shared: &TrayShared) {
+    let icon = shared.tasks_icon_raw.load(Ordering::Relaxed) as windows_sys::Win32::UI::WindowsAndMessaging::HICON;
+    if !icon.is_null() {
+        unsafe { add_or_modify_tray_icon(hwnd, ICON_TASKS, windows_sys::Win32::UI::Shell::NIM_ADD, icon, "Task Manager") };
+    }
+}
+
+#[cfg(windows)]
+unsafe fn remove_tray_icons(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Shell::{NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW};
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
-    nid.uID = 1;
-    unsafe {
-        Shell_NotifyIconW(NIM_DELETE, &nid);
+    for id in [ICON_MAIN, ICON_TASKS] {
+        nid.uID = id;
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
     }
 }
 
@@ -669,6 +707,7 @@ unsafe fn show_tray_context_menu(
     };
 
     add_item(CMD_OPEN, "Open Total Control", false);
+    add_item(CMD_TASKS, "Open Task Manager", false);
     unsafe { SetMenuDefaultItem(hmenu, CMD_OPEN, 0) };
     add_sep();
     add_item(CMD_MODE_QUIET, "Quiet (Auto)", active_mode == CoolingMode::Quiet);
@@ -719,6 +758,10 @@ unsafe fn show_tray_context_menu(
     }
 
     match selected {
+        CMD_TASKS => {
+            crate::core::task_manager::open();
+            None
+        }
         CMD_OPEN => Some(TrayCommand::ShowWindow),
         CMD_MODE_QUIET => Some(TrayCommand::SetCoolingMode(CoolingMode::Quiet)),
         CMD_MODE_STEADY_SILENT => Some(TrayCommand::SetCoolingMode(CoolingMode::SteadySilent)),
@@ -772,7 +815,7 @@ fn dispatch_tray_command(
         TrayCommand::QuitApp => {
             shared.allow_exit_flag.store(true, Ordering::SeqCst);
             shared.hidden_flag.store(false, Ordering::SeqCst);
-            unsafe { remove_tray_icon(tray_hwnd) };
+            unsafe { remove_tray_icons(tray_hwnd) };
             // Wake main eframe loop AND post WM_CLOSE directly so Quit runs on_exit() cleanly
             // even when the window was SW_HIDE (SW_SHOWMINNOACTIVE sets WS_VISIBLE without flashing on screen).
             if let Some(main_hwnd) = find_our_main_window(tray_hwnd as isize) {
@@ -823,13 +866,22 @@ unsafe extern "system" fn tray_wnd_proc(
                 .unwrap_or_else(|_| "Total Control".into());
             let hicon = shared.hicon_raw.load(Ordering::Relaxed)
                 as windows_sys::Win32::UI::WindowsAndMessaging::HICON;
-            unsafe { add_or_modify_tray_icon(hwnd, NIM_ADD, hicon, &tip) };
+            unsafe {
+                add_or_modify_tray_icon(hwnd, ICON_MAIN, NIM_ADD, hicon, &tip);
+                add_tasks_icon(hwnd, &shared);
+            }
             return 0;
         }
 
         match msg {
             WM_TRAY_ICON => {
                 let ev = (lparam as u32) & 0xFFFF;
+                if wparam as u32 == ICON_TASKS {
+                    if ev == WM_LBUTTONUP || ev == WM_RBUTTONUP {
+                        crate::core::task_manager::open();
+                    }
+                    return 0;
+                }
                 if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                     dispatch_tray_command(&shared, hwnd, TrayCommand::ShowWindow);
                     return 0;
@@ -854,7 +906,7 @@ unsafe extern "system" fn tray_wnd_proc(
                     .unwrap_or_else(|_| "Total Control".into());
                 let hicon = shared.hicon_raw.load(Ordering::Relaxed)
                     as windows_sys::Win32::UI::WindowsAndMessaging::HICON;
-                unsafe { add_or_modify_tray_icon(hwnd, NIM_MODIFY, hicon, &tip) };
+                unsafe { add_or_modify_tray_icon(hwnd, ICON_MAIN, NIM_MODIFY, hicon, &tip) };
                 return 0;
             }
             WM_POWERBROADCAST => {
@@ -887,7 +939,7 @@ unsafe extern "system" fn tray_wnd_proc(
                         UnregisterSuspendResumeNotification(pn);
                     }
                 }
-                remove_tray_icon(hwnd);
+                remove_tray_icons(hwnd);
                 DestroyWindow(hwnd);
             }
             0
@@ -969,7 +1021,9 @@ fn run_win32_tray_loop(shared: Arc<TrayShared>) {
             .lock()
             .map(|s| s.clone())
             .unwrap_or_else(|_| "Total Control".into());
-        add_or_modify_tray_icon(hwnd, NIM_ADD, hicon, &initial_tip);
+        add_or_modify_tray_icon(hwnd, ICON_MAIN, NIM_ADD, hicon, &initial_tip);
+        shared.tasks_icon_raw.store(create_tasks_icon(hinstance) as isize, Ordering::SeqCst);
+        add_tasks_icon(hwnd, &shared);
 
         // Register for both S3 Standby and Modern Standby (S0ix) suspend/resume broadcasts
         let pn = windows_sys::Win32::System::Power::RegisterSuspendResumeNotification(

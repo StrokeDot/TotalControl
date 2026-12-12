@@ -6,6 +6,7 @@
 //!   keeps its own entry.
 //! - Anything under C:\Windows is one protected "Windows" entry.
 
+use crate::core::usage::{self, EngineLoad, PcTotals, UsageReader};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,6 +42,12 @@ pub struct ProcInfo {
     pub mem_bytes: u64,
     pub cpu_ticks: u64,
     pub cpu_pct: f32,
+    /// Bytes per second; `None` when Windows does not tell.
+    pub disk_rate: Option<f64>,
+    pub net_rate: Option<f64>,
+    pub gpu: EngineLoad,
+    /// Its window does not react.
+    pub hung: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +64,10 @@ pub struct AppGroup {
     pub procs: Vec<ProcInfo>,
     pub mem_bytes: u64,
     pub cpu_pct: f32,
+    pub disk_rate: Option<f64>,
+    pub net_rate: Option<f64>,
+    pub gpu_pct: f32,
+    pub hung: bool,
     pub can_close: bool,
     /// Every process runs as a Windows service (session 0).
     pub background: bool,
@@ -149,6 +160,12 @@ pub fn group_processes(procs: Vec<ProcInfo>, own_pid: u32) -> Vec<AppGroup> {
         let g = groups.entry(key.clone()).or_insert_with(|| AppGroup { key, ..Default::default() });
         g.mem_bytes += p.mem_bytes;
         g.cpu_pct += p.cpu_pct;
+        g.hung |= p.hung;
+        for (sum, part) in [(&mut g.disk_rate, p.disk_rate), (&mut g.net_rate, p.net_rate)] {
+            if let Some(v) = part {
+                *sum = Some(sum.unwrap_or(0.0) + v);
+            }
+        }
         g.procs.push(p);
     }
     let mut out: Vec<AppGroup> = groups.into_values().collect();
@@ -165,6 +182,7 @@ pub fn group_processes(procs: Vec<ProcInfo>, own_pid: u32) -> Vec<AppGroup> {
         if g.key.contains("windows defender") {
             g.name = "Microsoft Defender".into();
         }
+        g.gpu_pct = usage::busiest_engine(g.procs.iter().flat_map(|p| &p.gpu));
         g.procs.sort_by(|a, b| b.mem_bytes.cmp(&a.mem_bytes).then(a.pid.cmp(&b.pid)));
     }
     out.sort_by(|a, b| b.mem_bytes.cmp(&a.mem_bytes).then_with(|| a.key.cmp(&b.key)));
@@ -287,10 +305,23 @@ fn cpu_percent(prev_ticks: u64, now_ticks: u64, elapsed: Duration, cores: usize)
     (now_ticks.saturating_sub(prev_ticks) as f64 / wall * 100.0).clamp(0.0, 100.0) as f32
 }
 
-/// Keeps what must survive between two measurements (processor times, names, icons).
-#[derive(Default)]
+/// Speed from two running totals; a process seen for the first time has no speed yet.
+fn rate(prev: Option<u64>, now: Option<u64>, elapsed: Duration) -> Option<f64> {
+    let now = now?;
+    Some(prev.map_or(0.0, |p| now.saturating_sub(p) as f64 / elapsed.as_secs_f64().max(0.001)))
+}
+
+#[derive(Clone, Copy)]
+struct Previous {
+    cpu: u64,
+    disk: Option<u64>,
+    net: Option<u64>,
+}
+
+/// Keeps what must survive between two measurements (running totals, names, icons).
 pub struct AppSampler {
-    prev_cpu: HashMap<(u32, u64), u64>,
+    usage: UsageReader,
+    prev: HashMap<(u32, u64), Previous>,
     prev_at: Option<Instant>,
     console: HashMap<String, bool>,
     names: HashMap<String, Option<String>>,
@@ -299,19 +330,49 @@ pub struct AppSampler {
 }
 
 impl AppSampler {
-    pub fn sample(&mut self) -> Vec<AppGroup> {
+    /// `net_session` names the network feed; without one, network use is not measured.
+    pub fn new(net_session: Option<&'static str>) -> Self {
+        Self {
+            usage: UsageReader::new(net_session),
+            prev: HashMap::new(),
+            prev_at: None,
+            console: HashMap::new(),
+            names: HashMap::new(),
+            icons: HashMap::new(),
+            defender_icon: None,
+        }
+    }
+
+    pub fn sample(&mut self) -> (Vec<AppGroup>, PcTotals) {
+        let mut reading = self.usage.read();
         let mut procs = win::list_processes(&mut self.console);
         let now = Instant::now();
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-        if let Some(at) = self.prev_at {
-            for p in &mut procs {
-                if let Some(prev) = self.prev_cpu.get(&(p.pid, p.created)) {
-                    p.cpu_pct = cpu_percent(*prev, p.cpu_ticks, now - at, cores);
-                }
+        let elapsed = self.prev_at.map(|at| now - at).unwrap_or(Duration::from_secs(1));
+        let mut seen = HashMap::with_capacity(procs.len());
+        for p in &mut procs {
+            let prev = self.prev.get(&(p.pid, p.created));
+            let disk = reading.disk.as_ref().map(|m| m.get(&p.pid).copied().unwrap_or(0));
+            let net = reading.net.as_ref().map(|m| m.get(&p.pid).copied().unwrap_or(0));
+            if let Some(prev) = prev {
+                p.cpu_pct = cpu_percent(prev.cpu, p.cpu_ticks, elapsed, cores);
             }
+            p.disk_rate = rate(prev.and_then(|x| x.disk), disk, elapsed);
+            p.net_rate = rate(prev.and_then(|x| x.net), net, elapsed);
+            p.gpu = reading.gpu.as_mut().and_then(|m| m.remove(&p.pid)).unwrap_or_default();
+            seen.insert((p.pid, p.created), Previous { cpu: p.cpu_ticks, disk, net });
         }
-        self.prev_cpu = procs.iter().map(|p| ((p.pid, p.created), p.cpu_ticks)).collect();
+        self.prev = seen;
         self.prev_at = Some(now);
+        self.usage.keep_only(&procs.iter().map(|p| p.pid).collect());
+        let totals = PcTotals {
+            cpu_pct: reading.cpu_pct,
+            mem_used: reading.mem_used,
+            mem_total: reading.mem_total,
+            disk_pct: reading.disk_pct,
+            net_rate: reading.net.as_ref().map(|_| procs.iter().filter_map(|p| p.net_rate).sum()),
+            gpu_pct: reading.gpu.as_ref().map(|_| usage::busiest_engine(procs.iter().flat_map(|p| &p.gpu))),
+        };
 
         let mut groups = group_processes(procs, std::process::id());
         for g in &mut groups {
@@ -347,7 +408,7 @@ impl AppSampler {
         self.console.retain(|k, _| live.contains(k));
         self.names.retain(|k, _| live.contains(k));
         self.icons.retain(|k, _| live.contains(k));
-        groups
+        (groups, totals)
     }
 }
 
@@ -433,7 +494,7 @@ mod win {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DestroyIcon, EnumWindows, GW_OWNER, GetIconInfo, GetWindow, GetWindowTextLengthW, GetWindowThreadProcessId,
-        ICONINFO, IsWindowVisible, PostMessageW, PrivateExtractIconsW, WM_CLOSE,
+        ICONINFO, IsHungAppWindow, IsWindowVisible, PostMessageW, PrivateExtractIconsW, WM_CLOSE,
     };
 
     struct Handle(HANDLE);
@@ -528,7 +589,10 @@ mod win {
     }
 
     pub fn list_processes(console: &mut HashMap<String, bool>) -> Vec<ProcInfo> {
-        let windowed: HashSet<u32> = app_windows().into_iter().map(|(_, pid)| pid).collect();
+        let mut windowed: HashMap<u32, bool> = HashMap::new(); // pid -> not responding
+        for (hwnd, pid) in app_windows() {
+            *windowed.entry(pid).or_default() |= unsafe { IsHungAppWindow(hwnd as HWND) != 0 };
+        }
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snap == INVALID_HANDLE_VALUE {
             return Vec::new();
@@ -547,7 +611,8 @@ mod win {
                     pid,
                     parent: entry.th32ParentProcessID,
                     exe: String::from_utf16_lossy(&entry.szExeFile[..len]),
-                    has_window: windowed.contains(&pid),
+                    has_window: windowed.contains_key(&pid),
+                    hung: windowed.get(&pid).copied().unwrap_or(false),
                     ..Default::default()
                 };
                 unsafe { ProcessIdToSessionId(pid, &mut p.session) };
@@ -837,6 +902,18 @@ mod tests {
     }
 
     #[test]
+    fn rates_come_from_two_totals_and_unknown_stays_unknown() {
+        let two = Duration::from_secs(2);
+        assert_eq!(rate(Some(100), Some(300), two), Some(100.0));
+        assert_eq!(rate(None, Some(5_000_000), two), Some(0.0), "old totals are not a burst");
+        assert_eq!(rate(Some(1), None, two), None);
+        let (mut a, b) = (proc(2, 1, OPERA, false), proc(3, 2, OPERA, false));
+        assert_eq!(group_processes(vec![a.clone(), b.clone()], 999)[0].net_rate, None);
+        a.net_rate = Some(10.0);
+        assert_eq!(group_processes(vec![a, b], 999)[0].net_rate, Some(10.0));
+    }
+
+    #[test]
     fn cpu_percent_is_a_share_of_the_whole_processor() {
         let sec = Duration::from_secs(1);
         assert!((cpu_percent(0, 10_000_000, sec, 4) - 25.0).abs() < 0.01);
@@ -865,13 +942,14 @@ mod tests {
     #[test]
     #[ignore]
     fn live_app_list() {
-        let mut s = AppSampler::default();
+        let mut s = AppSampler::new(None);
         let t = Instant::now();
         s.sample();
         let first = t.elapsed();
         std::thread::sleep(Duration::from_secs(1));
         let t = Instant::now();
-        let groups = s.sample();
+        let (groups, totals) = s.sample();
+        println!("{totals:?}");
         println!("first sample {first:?}, next {:?}", t.elapsed());
         if let Ok(file) = std::env::var("TC_ICON_SHEET") {
             let shown: Vec<_> = groups.iter().filter(|g| !g.background).collect();
@@ -887,8 +965,8 @@ mod tests {
         }
         for g in &groups {
             println!(
-                "{:8.0} MB {:5.1}% x{:<3} close={:5} bg={:5} icon={:5} {} [{}]",
-                g.mem_bytes as f64 / 1048576.0, g.cpu_pct, g.procs.len(), g.can_close, g.background, g.icon.is_some(), g.name, g.key
+                "{:8.0} MB cpu{:5.1}% gpu{:5.1}% x{:<3} close={:5} bg={:5} icon={:5} {} [{}]",
+                g.mem_bytes as f64 / 1048576.0, g.cpu_pct, g.gpu_pct, g.procs.len(), g.can_close, g.background, g.icon.is_some(), g.name, g.key
             );
         }
     }

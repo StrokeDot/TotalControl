@@ -21,6 +21,9 @@ fn main() -> ExitCode {
             "--relaunch" => {
                 wait_for_relaunch = true;
             }
+            "--tasks" => {
+                return ui::task_window::run();
+            }
             "--install-autostart" => {
                 match std::env::current_exe()
                     .map_err(|e| format!("current_exe: {e}"))

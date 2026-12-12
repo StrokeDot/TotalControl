@@ -1,4 +1,5 @@
 pub mod apps_page;
+pub mod task_window;
 pub mod charts;
 pub mod dashboard;
 pub mod icons;
@@ -445,7 +446,7 @@ impl TotalControlApp {
             checking_app_update: false,
             toast: None,
             new_profile_name: String::new(),
-            apps: apps_page::AppsPage::default(),
+            apps: apps_page::AppsPage::new(crate::core::task_manager::NET_PAGE),
             hidden_to_tray: start_minimized,
             allow_exit,
             sleep_rgb,
@@ -1288,6 +1289,7 @@ impl eframe::App for TotalControlApp {
         self.phone.stop();
         self.tray.shutdown();
         let _ = self.config.save_default();
+        crate::core::usage::stop_network(crate::core::task_manager::NET_PAGE);
     }
 }
 

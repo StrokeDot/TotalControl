@@ -7,5 +7,7 @@ pub mod hardware;
 pub mod logger;
 pub mod phone_server;
 pub mod rgb;
+pub mod task_manager;
 pub mod tray;
+pub mod usage;
 pub mod updater;
