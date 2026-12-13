@@ -37,6 +37,7 @@ fn main() -> ExitCode {
                 }
             }
             "--uninstall-autostart" => {
+                core::cpu_speed::remove_limit(); // also the uninstaller's last chance to clean up
                 match std::env::current_exe()
                     .map_err(|e| format!("current_exe: {e}"))
                     .and_then(|exe| core::autostart::set_autostart(false, &exe))

@@ -505,6 +505,9 @@ impl AppsPage {
                 groups.iter().for_each(|g| draw(ui, g));
             }
         }
+        if !searching {
+            memory_outside_programs(ui, look, &page.totals, page.groups.iter().map(|g| g.mem_bytes).sum());
+        }
 
         page.show_background = show_background;
         if let Some((key, name, a)) = action {
@@ -555,6 +558,34 @@ fn section_title(ui: &mut Ui, look: Look, title: &str, groups: &[&AppGroup], ope
         p.text(pos2(title.right() + 30.0, y), Align2::LEFT_CENTER, format_memory(sum), FontId::proportional(12.5), look.text_faint);
     }
     resp.clicked()
+}
+
+/// The rest of the used memory, so the column adds up to the total in the heading.
+fn memory_outside_programs(ui: &mut Ui, look: Look, t: &PcTotals, programs: u64) {
+    let rest = t.mem_used.saturating_sub(programs);
+    let windows = t.mem_windows.min(rest);
+    let lines = [
+        ("All programs above, together", programs),
+        ("Windows' core and drivers", windows),
+        ("Shared memory and bookkeeping", rest - windows),
+        ("Memory in use", t.mem_used),
+    ];
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+    let title = pos2(rect.left() + 12.0, rect.center().y + 5.0);
+    ui.painter().text(title, Align2::LEFT_CENTER, "Where the memory goes", FontId::proportional(14.5), look.text);
+    for (i, (name, bytes)) in lines.into_iter().enumerate() {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        let (p, cols, last) = (ui.painter(), columns(rect), i == lines.len() - 1);
+        let cell = cols.cells[1];
+        if last {
+            p.hline(rect.x_range(), rect.top(), Stroke::new(1.0_f32, look.line));
+        }
+        let color = if last { look.text } else { look.text_soft };
+        let (x, y) = (rect.left() + 58.0, rect.center().y);
+        fit_text(p, pos2(x, y), Align2::LEFT_CENTER, name, FontId::proportional(13.0), color, cell.left() - x - 8.0);
+        p.text(pos2(cell.right() - 10.0, y), Align2::RIGHT_CENTER, format_memory(bytes), FontId::proportional(13.0), color);
+    }
+    ui.add_space(10.0);
 }
 
 struct RowState {

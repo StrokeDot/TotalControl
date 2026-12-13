@@ -439,6 +439,7 @@ impl AppSampler {
             cpu_pct: reading.cpu_pct,
             mem_used: reading.mem_used,
             mem_total: reading.mem_total,
+            mem_windows: windows_memory(),
             disk_pct: reading.disk_pct,
             net_rate: reading.net.as_ref().map(|_| procs.iter().filter_map(|p| p.net_rate).sum()),
             gpu_pct: reading.gpu.as_ref().map(|_| usage::busiest_engine(procs.iter().flat_map(|p| &p.gpu))),
@@ -860,6 +861,18 @@ mod win {
     pub fn terminate(_: u32, _: u64) -> bool { false }
     pub fn file_description(_: &str) -> Option<String> { None }
     pub fn file_icon(_: &str) -> Option<IconRgba> { None }
+}
+
+/// Windows' own memory pools, which belong to no program.
+#[cfg(windows)]
+fn windows_memory() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    let mut p: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
+    p.cb = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
+    if unsafe { K32GetPerformanceInfo(&mut p, p.cb) } == 0 {
+        return 0;
+    }
+    (p.KernelTotal * p.PageSize) as u64
 }
 
 #[cfg(test)]

@@ -205,6 +205,16 @@ impl TotalControlApp {
                         }
                         mode_changed.store(true, Ordering::SeqCst);
                     }
+                    TrayCommand::SetCpuCool(cool) => {
+                        if let Ok(mut c) = cfg.lock() {
+                            c.cpu_cool = cool;
+                        }
+                    }
+                    TrayCommand::SetCpuFullInGames(on) => {
+                        if let Ok(mut c) = cfg.lock() {
+                            c.cpu_full_in_games = on;
+                        }
+                    }
                     TrayCommand::SystemResumed => resumed.store(true, Ordering::SeqCst),
                     _ => return,
                 }
@@ -266,6 +276,7 @@ impl TotalControlApp {
                 .name("tc-hw-worker".into())
                 .spawn(move || {
                     let mut last_emergency = false;
+                    let mut cpu_speed = crate::core::cpu_speed::Controller::default();
                     let mut last_fan_err: Option<String> = None;
                     let (ref lock, ref cvar) = *wake_bg;
                     loop {
@@ -283,6 +294,7 @@ impl TotalControlApp {
                             Ok(g) => g.clone(),
                             Err(_) => continue,
                         };
+                        cpu_speed.tick(cfg.cpu_cool, cfg.cpu_full_in_games);
                         let poll_t0 = Instant::now();
                         let snap = {
                             let mut hw_guard = match hw_shared_bg.lock() {
@@ -551,6 +563,14 @@ impl TotalControlApp {
                     crate::core::logger::info("tray", format!("Cooling mode changed from tray: {}", mode.label()));
                     self.set_cooling_mode(mode);
                     self.sync_tray_tooltip();
+                }
+                TrayCommand::SetCpuCool(cool) => {
+                    self.config.cpu_cool = cool;
+                    self.mark_dirty();
+                }
+                TrayCommand::SetCpuFullInGames(on) => {
+                    self.config.cpu_full_in_games = on;
+                    self.mark_dirty();
                 }
                 TrayCommand::SystemResumed => {
                     crate::core::logger::info("power", "SystemResumed -> nudging background hardware worker");
@@ -1285,6 +1305,9 @@ impl eframe::App for TotalControlApp {
         if let Some(h) = self.hw_thread.take() {
             let _ = h.join();
         }
+        if self.config.cpu_cool {
+            crate::core::cpu_speed::remove_limit();
+        }
         if self.config.restore_fans_on_exit && self.config.enable_fan_control {
             if let Ok(mut hw) = self.hw_shared.lock() {
                 hw.restore_fans_to_default();
@@ -1516,11 +1539,71 @@ impl TotalControlApp {
                     .size(11.0)
                     .color(theme::TEXT_MUTED),
             );
+            ui.add_space(8.0);
+            let shown = crate::core::cpu_speed::Status {
+                cool: self.config.cpu_cool,
+                full_in_games: self.config.cpu_full_in_games,
+                game: crate::core::cpu_speed::status().game,
+            };
+            if let Some((cool, full_in_games)) = cpu_speed_switch(ui, shown) {
+                (self.config.cpu_cool, self.config.cpu_full_in_games) = (cool, full_in_games);
+                self.mark_dirty();
+            }
         });
     }
 }
 
 /// Clamps a custom Dashboard fan slider value safely (AIO pump is floored at 65% so it never stalls).
+/// Cool or Full speed, always in view at the bottom of the sidebar. Returns the new choice.
+fn cpu_speed_switch(ui: &mut egui::Ui, now: crate::core::cpu_speed::Status) -> Option<(bool, bool)> {
+    use egui::{Align2, FontId, Sense, pos2};
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 94.0), Sense::hover());
+    let p = ui.painter().clone();
+    let font = FontId::proportional;
+    p.text(pos2(rect.left(), rect.top() + 8.0), Align2::LEFT_CENTER, "Processor speed", font(12.5), theme::TEXT_PRIMARY);
+
+    let mut choice = None;
+    let track = egui::Rect::from_min_size(pos2(rect.left(), rect.top() + 21.0), vec2(rect.width(), 32.0));
+    p.rect(track, CornerRadius::same(9), theme::CARD_BG, Stroke::new(1.0_f32, theme::BORDER_SUBTLE), egui::StrokeKind::Inside);
+    let half = vec2(track.width() / 2.0, track.height());
+    let sides = [
+        (true, "Cool", theme::NEON_CYAN, "Top speed 4.5 GHz: much less heat and fan noise. For everyday use."),
+        (false, "Full speed", theme::NEON_PURPLE, "No limit: fastest, but hotter and louder."),
+    ];
+    for (i, (cool, label, color, help)) in sides.into_iter().enumerate() {
+        let at = egui::Rect::from_min_size(track.min + vec2(half.x * i as f32, 0.0), half);
+        let resp = ui.interact(at, ui.id().with(("cpu_speed", i)), Sense::click());
+        let chosen = now.cool == cool;
+        if chosen {
+            let fill = color.gamma_multiply(0.24);
+            p.rect(at.shrink(3.0), CornerRadius::same(7), fill, Stroke::new(1.0_f32, color), egui::StrokeKind::Inside);
+        }
+        let text = if chosen || resp.hovered() { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY };
+        p.text(at.center(), Align2::CENTER_CENTER, label, font(12.5), text);
+        if resp.clicked() && !chosen {
+            choice = Some((cool, now.full_in_games));
+        }
+        resp.on_hover_text(help);
+    }
+
+    let row = egui::Rect::from_min_max(pos2(rect.left(), track.bottom() + 7.0), rect.max);
+    if !now.cool {
+        p.text(pos2(row.left(), row.top() + 10.0), Align2::LEFT_CENTER, "No limit", font(11.5), theme::TEXT_MUTED);
+        return choice;
+    }
+    let mut line = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::top_down(egui::Align::LEFT)));
+    line.spacing_mut().item_spacing.y = 1.0;
+    let mut games = now.full_in_games;
+    let text = RichText::new("Full speed in games").size(11.5).color(theme::TEXT_SECONDARY);
+    if line.checkbox(&mut games, text).on_hover_text("Unlocks by itself while a game is in front.").changed() {
+        choice = Some((now.cool, games));
+    }
+    if now.game {
+        line.label(RichText::new("Game on: full speed now").size(11.0).color(theme::NEON_GREEN));
+    }
+    choice
+}
+
 pub(crate) fn clamp_custom_fan_percent(is_pump: bool, raw_pct: f32) -> f32 {
     let min_p = if is_pump { 65.0 } else { 0.0 };
     raw_pct.clamp(min_p, 100.0).round()
@@ -1691,5 +1774,25 @@ mod tests {
         // Low-GPU Lite mode snaps immediately without requesting extra frames
         assert!(!step_smooth_metrics(&mut cur, tgt, 0.033, true));
         assert_eq!(cur, tgt);
+    }
+
+    /// Picture of the switch in its three states: `TC_SHOTS=<folder> cargo test switch_picture -- --ignored`
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn switch_picture() {
+        use crate::core::cpu_speed::Status;
+        let file = std::path::PathBuf::from(std::env::var("TC_SHOTS").unwrap()).join("switch.png");
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        snapshot::save(&ctx, &mut Default::default(), &file, vec2(192.0, 340.0), 3.0, None, |ctx| {
+            let frame = egui::Frame::NONE.fill(theme::BG_SIDEBAR).inner_margin(Margin::symmetric(10, 10));
+            egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+                for (i, (cool, game)) in [(true, false), (true, true), (false, false)].into_iter().enumerate() {
+                    ui.push_id(i, |ui| cpu_speed_switch(ui, Status { cool, full_in_games: true, game }));
+                    ui.add_space(14.0);
+                }
+            });
+        });
     }
 }

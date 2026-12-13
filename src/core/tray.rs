@@ -36,6 +36,9 @@ pub(crate) fn should_debounce_show(last_ms: u64, now_ms: u64) -> bool {
 pub enum TrayCommand {
     ShowWindow,
     SetCoolingMode(CoolingMode),
+    /// true = Cool, false = Full speed.
+    SetCpuCool(bool),
+    SetCpuFullInGames(bool),
     SystemResumed,
     QuitApp,
 }
@@ -75,6 +78,12 @@ const CMD_MODE_STEADY_BALANCED: u32 = 1012;
 const CMD_MODE_BALANCED: u32 = 1013;
 #[cfg(windows)]
 const CMD_MODE_PERFORMANCE: u32 = 1014;
+#[cfg(windows)]
+const CMD_CPU_COOL: u32 = 1020;
+#[cfg(windows)]
+const CMD_CPU_FULL: u32 = 1021;
+#[cfg(windows)]
+const CMD_CPU_GAMES: u32 = 1022;
 #[cfg(windows)]
 const CMD_QUIT: u32 = 1099;
 
@@ -732,6 +741,11 @@ unsafe fn show_tray_context_menu(
         active_mode == CoolingMode::Performance,
     );
     add_sep();
+    let cpu = crate::core::cpu_speed::status();
+    add_item(CMD_CPU_COOL, "Processor: Cool", cpu.cool);
+    add_item(CMD_CPU_FULL, "Processor: Full speed", !cpu.cool);
+    add_item(CMD_CPU_GAMES, "Full speed in games", cpu.full_in_games);
+    add_sep();
     add_item(CMD_QUIT, "Quit Total Control", false);
 
     let mut pt = POINT { x: 0, y: 0 };
@@ -768,6 +782,9 @@ unsafe fn show_tray_context_menu(
         CMD_MODE_STEADY_BALANCED => Some(TrayCommand::SetCoolingMode(CoolingMode::SteadyBalanced)),
         CMD_MODE_BALANCED => Some(TrayCommand::SetCoolingMode(CoolingMode::Balanced)),
         CMD_MODE_PERFORMANCE => Some(TrayCommand::SetCoolingMode(CoolingMode::Performance)),
+        CMD_CPU_COOL => Some(TrayCommand::SetCpuCool(true)),
+        CMD_CPU_FULL => Some(TrayCommand::SetCpuCool(false)),
+        CMD_CPU_GAMES => Some(TrayCommand::SetCpuFullInGames(!cpu.full_in_games)),
         CMD_QUIT => Some(TrayCommand::QuitApp),
         _ => None,
     }
@@ -805,7 +822,10 @@ fn dispatch_tray_command(
     }
     match cmd {
         TrayCommand::ShowWindow => {}
-        TrayCommand::SetCoolingMode(_) | TrayCommand::SystemResumed => {
+        TrayCommand::SetCoolingMode(_)
+        | TrayCommand::SetCpuCool(_)
+        | TrayCommand::SetCpuFullInGames(_)
+        | TrayCommand::SystemResumed => {
             (shared.hw_notify)(cmd);
             // Only poke the UI thread when visible; while hidden the background worker owns hardware.
             if !shared.hidden_flag.load(Ordering::Relaxed) {

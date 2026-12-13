@@ -363,6 +363,7 @@ mod tests {
         };
         let normal = vec2(1240.0, 800.0);
         shot(&mut w, "processes", normal, Some(pos2(500.0, 160.0)));
+        shot(&mut w, "all", vec2(1000.0, 2100.0), None);
         w.apps.open_for_pictures("opera");
         shot(&mut w, "pieces", normal, Some(pos2(500.0, 260.0)));
         w.run.show_box();

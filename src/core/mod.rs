@@ -1,6 +1,7 @@
 pub mod apps;
 pub mod autostart;
 pub mod config;
+pub mod cpu_speed;
 pub mod driver_checker;
 pub mod engine;
 pub mod hardware;

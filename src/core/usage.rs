@@ -18,6 +18,8 @@ pub struct PcTotals {
     pub cpu_pct: f32,
     pub mem_used: u64,
     pub mem_total: u64,
+    /// Used by Windows itself and its drivers, outside any program.
+    pub mem_windows: u64,
     /// How busy the busiest disk is.
     pub disk_pct: Option<f32>,
     pub net_rate: Option<f64>,

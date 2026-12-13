@@ -258,6 +258,11 @@ pub struct AppConfig {
     /// 1 Hz static radial gauges so older laptops stay near ~0% GPU even while the window is open.
     #[serde(default)]
     pub low_gpu_mode: bool,
+    /// Processor speed switch: true = Cool (limited), false = Full speed. See `cpu_speed`.
+    #[serde(default = "crate::core::cpu_speed::is_limited")]
+    pub cpu_cool: bool,
+    #[serde(default = "default_true")]
+    pub cpu_full_in_games: bool,
 }
 
 impl Default for AppConfig {
@@ -282,6 +287,8 @@ impl Default for AppConfig {
             start_with_windows: false,
             minimize_to_tray: true,
             low_gpu_mode: false,
+            cpu_cool: false,
+            cpu_full_in_games: true,
         }
     }
 }
