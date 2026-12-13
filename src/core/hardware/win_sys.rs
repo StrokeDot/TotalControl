@@ -148,19 +148,22 @@ fn read_ram_gb() -> (f32, f32, f32) {
 }
 
 #[cfg(windows)]
-fn read_reg_string(subkey: &str, value_name: &str) -> Option<String> {
+pub fn read_reg_string(subkey: &str, value_name: &str) -> Option<String> {
+    read_reg_string_in(windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE, subkey, value_name)
+}
+
+#[cfg(windows)]
+pub fn read_reg_string_in(root: windows_sys::Win32::System::Registry::HKEY, subkey: &str, value_name: &str) -> Option<String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::Registry::{
-        HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
-    };
+    use windows_sys::Win32::System::Registry::{RRF_RT_REG_SZ, RegGetValueW};
 
     let sub_w: Vec<u16> = OsStr::new(subkey).encode_wide().chain(Some(0)).collect();
     let val_w: Vec<u16> = OsStr::new(value_name).encode_wide().chain(Some(0)).collect();
     let mut size: u32 = 0;
     let status = unsafe {
         RegGetValueW(
-            HKEY_LOCAL_MACHINE,
+            root,
             sub_w.as_ptr(),
             val_w.as_ptr(),
             RRF_RT_REG_SZ,
@@ -175,7 +178,7 @@ fn read_reg_string(subkey: &str, value_name: &str) -> Option<String> {
     let mut buf = vec![0u16; (size as usize / 2) + 1];
     let status = unsafe {
         RegGetValueW(
-            HKEY_LOCAL_MACHINE,
+            root,
             sub_w.as_ptr(),
             val_w.as_ptr(),
             RRF_RT_REG_SZ,

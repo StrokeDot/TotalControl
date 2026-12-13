@@ -34,7 +34,7 @@ pub fn busiest_engine<'a>(loads: impl Iterator<Item = &'a (Arc<str>, f32)>) -> f
 }
 
 /// "pid_12_luid_0x0_0xC85A_phys_0_eng_3_engtype_3D" -> (12, "luid_0x0_0xC85A_phys_0_eng_3_engtype_3D")
-fn split_engine(instance: &str) -> Option<(u32, &str)> {
+pub fn split_engine(instance: &str) -> Option<(u32, &str)> {
     let (pid, engine) = instance.strip_prefix("pid_")?.split_once('_')?;
     Some((pid.parse().ok()?, engine))
 }
@@ -95,7 +95,9 @@ pub struct Reading {
 }
 
 #[cfg(windows)]
-pub use win::{UsageReader, stop_network};
+pub use win::{Pdh, UsageReader, stop_network};
+
+pub const GPU_ENGINES: &str = r"\GPU Engine(*)\Utilization Percentage";
 
 #[cfg(windows)]
 mod win {
@@ -140,47 +142,42 @@ mod win {
         None
     }
 
-    /// Performance counters for the graphics card and the disks.
-    struct Counters {
-        query: isize,
-        gpu: isize,
-        disk_idle: isize,
-    }
+    /// A set of Windows performance counters that are measured together.
+    pub struct Pdh(isize);
 
-    impl Counters {
-        fn open() -> Option<Self> {
-            let mut c = Self { query: 0, gpu: 0, disk_idle: 0 };
-            unsafe {
-                if PdhOpenQueryW(std::ptr::null(), 0, &mut c.query) != 0 {
-                    return None;
-                }
-                let gpu = wide(r"\GPU Engine(*)\Utilization Percentage");
-                if PdhAddEnglishCounterW(c.query, gpu.as_ptr(), 0, &mut c.gpu) != 0 {
-                    c.gpu = 0;
-                }
-                let disk = wide(r"\PhysicalDisk(*)\% Idle Time");
-                if PdhAddEnglishCounterW(c.query, disk.as_ptr(), 0, &mut c.disk_idle) != 0 {
-                    c.disk_idle = 0;
-                }
-                PdhCollectQueryData(c.query);
-            }
-            Some(c)
+    impl Pdh {
+        pub fn open() -> Option<Self> {
+            let mut query = 0;
+            (unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) } == 0).then_some(Self(query))
         }
 
-        fn values(&self, counter: isize) -> Option<Vec<(String, f64)>> {
+        /// 0 when this PC does not have the counter.
+        pub fn add(&self, path: &str) -> isize {
+            let mut counter = 0;
+            let ok = unsafe { PdhAddEnglishCounterW(self.0, wide(path).as_ptr(), 0, &mut counter) } == 0;
+            if ok { counter } else { 0 }
+        }
+
+        pub fn collect(&self) {
+            unsafe { PdhCollectQueryData(self.0) };
+        }
+
+        /// (instance name, value) for every instance of the counter.
+        pub fn values(&self, counter: isize) -> Option<Vec<(String, f64)>> {
             if counter == 0 {
                 return None;
             }
+            const FORMAT: u32 = PDH_FMT_DOUBLE | 0x8000; // PDH_FMT_NOCAP100: no limit at 100
             let (mut bytes, mut count) = (0u32, 0u32);
             unsafe {
-                let first = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, std::ptr::null_mut());
+                let first = PdhGetFormattedCounterArrayW(counter, FORMAT, &mut bytes, &mut count, std::ptr::null_mut());
                 if first != PDH_MORE_DATA {
                     return None;
                 }
                 // u64 storage keeps the structures aligned; the names live in the same block
                 let mut buf = vec![0u64; bytes as usize / 8 + 1];
                 let items = buf.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
-                if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, items) != 0 {
+                if PdhGetFormattedCounterArrayW(counter, FORMAT, &mut bytes, &mut count, items) != 0 {
                     return None;
                 }
                 let mut out = Vec::with_capacity(count as usize);
@@ -198,9 +195,26 @@ mod win {
         }
     }
 
-    impl Drop for Counters {
+    impl Drop for Pdh {
         fn drop(&mut self) {
-            unsafe { PdhCloseQuery(self.query) };
+            unsafe { PdhCloseQuery(self.0) };
+        }
+    }
+
+    /// Performance counters for the graphics card and the disks.
+    struct Counters {
+        pdh: Pdh,
+        gpu: isize,
+        disk_idle: isize,
+    }
+
+    impl Counters {
+        fn open() -> Option<Self> {
+            let pdh = Pdh::open()?;
+            let gpu = pdh.add(GPU_ENGINES);
+            let disk_idle = pdh.add(r"\PhysicalDisk(*)\% Idle Time");
+            pdh.collect();
+            Some(Self { pdh, gpu, disk_idle })
         }
     }
 
@@ -359,7 +373,7 @@ mod win {
         }
 
         fn read_gpu(&mut self) -> Option<HashMap<u32, EngineLoad>> {
-            let values = self.counters.as_ref().and_then(|c| c.values(c.gpu))?;
+            let values = self.counters.as_ref().and_then(|c| c.pdh.values(c.gpu))?;
             let mut out: HashMap<u32, EngineLoad> = HashMap::new();
             for (instance, pct) in values {
                 if pct < 0.01 {
@@ -397,9 +411,9 @@ mod win {
 
         pub fn read(&mut self) -> Reading {
             if let Some(c) = &self.counters {
-                unsafe { PdhCollectQueryData(c.query) };
+                c.pdh.collect();
             }
-            let disk_pct = self.counters.as_ref().and_then(|c| c.values(c.disk_idle)).map(|v| {
+            let disk_pct = self.counters.as_ref().and_then(|c| c.pdh.values(c.disk_idle)).map(|v| {
                 let idle = v.iter().filter(|(n, _)| n != "_Total").map(|(_, p)| *p).fold(100.0, f64::min);
                 (100.0 - idle).clamp(0.0, 100.0) as f32
             });

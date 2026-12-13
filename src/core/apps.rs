@@ -28,6 +28,60 @@ const VENDORS: &[&str] = &[
 /// Security software and this app can never be closed from the page.
 const PROTECTED: &[&str] = &["windows defender", "malwarebytes", "simplewall", "total control", "totalcontrol"];
 
+/// What a process does inside its app. Browsers and Electron apps say so when they start a piece.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PieceKind {
+    /// Nothing known: an ordinary program.
+    #[default]
+    Plain,
+    /// Runs the other pieces; when it ends, they all end.
+    Main,
+    /// The same, for the web part inside another app.
+    WebMain,
+    Page,
+    Extension,
+    Graphics,
+    Helper(&'static str),
+}
+
+impl PieceKind {
+    pub fn label(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Plain => return None,
+            Self::Main => "Main part",
+            Self::WebMain => "Web view",
+            Self::Page => "Tab or page",
+            Self::Extension => "Extension",
+            Self::Graphics => "Graphics",
+            Self::Helper(name) => name,
+        })
+    }
+
+    fn is_child(self) -> bool {
+        !matches!(self, Self::Plain | Self::Main | Self::WebMain)
+    }
+}
+
+/// Reads the kind from a command line. Only the kind is kept: command lines can hold private data.
+fn piece_kind(command: &str) -> PieceKind {
+    let words = || command.split_whitespace().map(|w| w.trim_matches('"'));
+    let value = |name: &str| words().find_map(|w| w.strip_prefix(name));
+    match value("--type=") {
+        None => PieceKind::Plain,
+        Some("renderer") if words().any(|w| w == "--extension-process") => PieceKind::Extension,
+        Some("renderer") => PieceKind::Page,
+        Some("gpu-process") => PieceKind::Graphics,
+        Some("crashpad-handler") => PieceKind::Helper("Crash reporter"),
+        Some(_) => PieceKind::Helper(match value("--utility-sub-type=").unwrap_or("") {
+            t if t.starts_with("network.") => "Internet",
+            t if t.starts_with("storage.") => "Storage",
+            t if t.starts_with("audio.") => "Sound",
+            t if t.starts_with("video_capture.") => "Camera",
+            _ => "Helper",
+        }),
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProcInfo {
     pub pid: u32,
@@ -48,6 +102,15 @@ pub struct ProcInfo {
     pub gpu: EngineLoad,
     /// Its window does not react.
     pub hung: bool,
+    pub kind: PieceKind,
+}
+
+/// What was already found out about running programs, so it is read only once.
+#[derive(Default)]
+pub struct Known {
+    console: HashMap<String, bool>,
+    /// By process number and start time.
+    kinds: HashMap<(u32, u64), PieceKind>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -183,7 +246,13 @@ pub fn group_processes(procs: Vec<ProcInfo>, own_pid: u32) -> Vec<AppGroup> {
             g.name = "Microsoft Defender".into();
         }
         g.gpu_pct = usage::busiest_engine(g.procs.iter().flat_map(|p| &p.gpu));
-        g.procs.sort_by(|a, b| b.mem_bytes.cmp(&a.mem_bytes).then(a.pid.cmp(&b.pid)));
+        let bosses: HashSet<u32> = g.procs.iter().filter(|p| p.kind.is_child()).map(|p| p.parent).collect();
+        for p in g.procs.iter_mut().filter(|p| p.kind == PieceKind::Plain && bosses.contains(&p.pid)) {
+            let web = p.exe.eq_ignore_ascii_case("msedgewebview2.exe");
+            p.kind = if web { PieceKind::WebMain } else { PieceKind::Main };
+        }
+        // The main part first, then by memory
+        g.procs.sort_by_key(|p| (p.kind != PieceKind::Main, std::cmp::Reverse(p.mem_bytes), p.pid));
     }
     out.sort_by(|a, b| b.mem_bytes.cmp(&a.mem_bytes).then_with(|| a.key.cmp(&b.key)));
     out
@@ -323,7 +392,7 @@ pub struct AppSampler {
     usage: UsageReader,
     prev: HashMap<(u32, u64), Previous>,
     prev_at: Option<Instant>,
-    console: HashMap<String, bool>,
+    known: Known,
     names: HashMap<String, Option<String>>,
     icons: HashMap<String, Option<Arc<IconRgba>>>,
     defender_icon: Option<Option<Arc<IconRgba>>>,
@@ -336,7 +405,7 @@ impl AppSampler {
             usage: UsageReader::new(net_session),
             prev: HashMap::new(),
             prev_at: None,
-            console: HashMap::new(),
+            known: Known::default(),
             names: HashMap::new(),
             icons: HashMap::new(),
             defender_icon: None,
@@ -345,7 +414,7 @@ impl AppSampler {
 
     pub fn sample(&mut self) -> (Vec<AppGroup>, PcTotals) {
         let mut reading = self.usage.read();
-        let mut procs = win::list_processes(&mut self.console);
+        let mut procs = win::list_processes(&mut self.known);
         let now = Instant::now();
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
         let elapsed = self.prev_at.map(|at| now - at).unwrap_or(Duration::from_secs(1));
@@ -362,6 +431,7 @@ impl AppSampler {
             p.gpu = reading.gpu.as_mut().and_then(|m| m.remove(&p.pid)).unwrap_or_default();
             seen.insert((p.pid, p.created), Previous { cpu: p.cpu_ticks, disk, net });
         }
+        self.known.kinds.retain(|id, _| seen.contains_key(id));
         self.prev = seen;
         self.prev_at = Some(now);
         self.usage.keep_only(&procs.iter().map(|p| p.pid).collect());
@@ -405,7 +475,7 @@ impl AppSampler {
         }
         // Forget programs that are no longer running so these caches stay small
         let live: HashSet<&String> = groups.iter().flat_map(|g| &g.procs).filter_map(|p| p.path.as_ref()).collect();
-        self.console.retain(|k, _| live.contains(k));
+        self.known.console.retain(|k, _| live.contains(k));
         self.names.retain(|k, _| live.contains(k));
         self.icons.retain(|k, _| live.contains(k));
         (groups, totals)
@@ -421,7 +491,7 @@ pub enum CloseOutcome {
 
 /// Re-reads the running processes, so a close always acts on what belongs to the app right now.
 fn current_members(key: &str) -> Result<Vec<ProcInfo>, CloseOutcome> {
-    let groups = group_processes(win::list_processes(&mut HashMap::new()), std::process::id());
+    let groups = group_processes(win::list_processes(&mut Known::default()), std::process::id());
     match groups.into_iter().find(|g| g.key == key) {
         None => Err(CloseOutcome::Closed),
         Some(g) if !g.can_close => Err(CloseOutcome::Refused),
@@ -471,9 +541,31 @@ pub fn force_close_app(key: &str) -> CloseOutcome {
     wait_until_closed(key, Duration::from_secs(4))
 }
 
+/// Ends one piece of an app and nothing else. Pieces that depend on it may stop by themselves.
+pub fn end_piece(key: &str, pid: u32, created: u64) -> CloseOutcome {
+    let is_it = |p: &ProcInfo| p.pid == pid && p.created == created;
+    let start = Instant::now();
+    let mut asked = false;
+    loop {
+        match current_members(key) {
+            Err(outcome) => return outcome,
+            Ok(m) if !m.iter().any(is_it) => return CloseOutcome::Closed,
+            Ok(_) if !asked => {
+                if !win::terminate(pid, created) {
+                    return CloseOutcome::StillRunning(1);
+                }
+                asked = true;
+            }
+            Ok(_) if start.elapsed() > Duration::from_secs(4) => return CloseOutcome::StillRunning(1),
+            Ok(_) => {}
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 #[cfg(windows)]
 mod win {
-    use super::{IconRgba, ProcInfo};
+    use super::{IconRgba, Known, ProcInfo, piece_kind};
     use std::collections::{HashMap, HashSet};
     use std::io::{Read, Seek, SeekFrom};
     use windows_sys::Win32::Foundation::{BOOL, CloseHandle, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
@@ -532,6 +624,30 @@ mod win {
         (ok != 0 && len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
     }
 
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(h: HANDLE, class: i32, buf: *mut core::ffi::c_void, len: u32, needed: *mut u32) -> i32;
+    }
+
+    /// The command a process was started with.
+    fn command_line(h: &Handle) -> Option<String> {
+        const COMMAND_LINE: i32 = 60;
+        let mut needed = 0u32;
+        unsafe { NtQueryInformationProcess(h.0, COMMAND_LINE, std::ptr::null_mut(), 0, &mut needed) };
+        if !(16..=1 << 20).contains(&needed) {
+            return None;
+        }
+        let mut buf = vec![0u64; needed as usize / 8 + 1];
+        if unsafe { NtQueryInformationProcess(h.0, COMMAND_LINE, buf.as_mut_ptr().cast(), needed, &mut needed) } != 0 {
+            return None;
+        }
+        // Text length in bytes, then (after a 16-byte header) the text itself
+        let chars = (buf[0] & 0xFFFF) as usize / 2;
+        let chars = chars.min((buf.len() * 8 - 16) / 2);
+        let text = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u16>().add(8), chars) };
+        Some(String::from_utf16_lossy(text))
+    }
+
     /// The same "Memory" figure Task Manager shows (private working set).
     fn memory(h: &Handle) -> u64 {
         unsafe {
@@ -588,7 +704,7 @@ mod win {
         out
     }
 
-    pub fn list_processes(console: &mut HashMap<String, bool>) -> Vec<ProcInfo> {
+    pub fn list_processes(known: &mut Known) -> Vec<ProcInfo> {
         let mut windowed: HashMap<u32, bool> = HashMap::new(); // pid -> not responding
         for (hwnd, pid) in app_windows() {
             *windowed.entry(pid).or_default() |= unsafe { IsHungAppWindow(hwnd as HWND) != 0 };
@@ -623,9 +739,13 @@ mod win {
                     }
                     p.mem_bytes = memory(&h);
                     p.path = image_path(&h);
+                    p.kind = *known
+                        .kinds
+                        .entry((pid, p.created))
+                        .or_insert_with(|| command_line(&h).map(|c| piece_kind(&c)).unwrap_or_default());
                 }
                 if let Some(path) = &p.path {
-                    p.is_console = *console.entry(path.clone()).or_insert_with(|| is_console_program(path));
+                    p.is_console = *known.console.entry(path.clone()).or_insert_with(|| is_console_program(path));
                 }
                 out.push(p);
             }
@@ -735,7 +855,7 @@ mod win {
 mod win {
     use super::{IconRgba, ProcInfo};
     use std::collections::{HashMap, HashSet};
-    pub fn list_processes(_: &mut HashMap<String, bool>) -> Vec<ProcInfo> { Vec::new() }
+    pub fn list_processes(_: &mut super::Known) -> Vec<ProcInfo> { Vec::new() }
     pub fn ask_windows_to_close(_: &HashSet<u32>) -> usize { 0 }
     pub fn terminate(_: u32, _: u64) -> bool { false }
     pub fn file_description(_: &str) -> Option<String> { None }
@@ -920,6 +1040,26 @@ mod tests {
         assert_eq!(cpu_percent(500, 100, sec, 4), 0.0);
     }
 
+    #[test]
+    fn browser_pieces_are_recognized() {
+        assert_eq!(piece_kind(r#""C:\x y\opera.exe" --type=renderer --lang=en"#), PieceKind::Page);
+        assert_eq!(piece_kind("opera.exe --type=renderer --extension-process"), PieceKind::Extension);
+        assert_eq!(piece_kind("opera.exe --type=gpu-process"), PieceKind::Graphics);
+        let sound = "opera.exe --type=utility --utility-sub-type=audio.mojom.AudioService";
+        assert_eq!(piece_kind(sound).label(), Some("Sound"));
+        assert_eq!(piece_kind("notepad.exe https://x.y/?a--type=renderer"), PieceKind::Plain);
+    }
+
+    #[test]
+    fn the_process_that_started_the_pieces_is_the_main_one() {
+        let mut tab = proc(20, 10, OPERA, false);
+        tab.kind = PieceKind::Page;
+        tab.mem_bytes = 9999;
+        let g = group_processes(vec![tab, proc(10, 1, OPERA, false)], 1);
+        assert_eq!((g[0].procs[0].pid, g[0].procs[0].kind), (10, PieceKind::Main));
+        assert_eq!(g[0].procs[1].kind, PieceKind::Page);
+    }
+
     /// Uses a throwaway program started by this test, nothing else.
     #[cfg(windows)]
     #[test]
@@ -930,8 +1070,9 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id();
-        let me = win::list_processes(&mut HashMap::new()).into_iter().find(|p| p.pid == pid).unwrap();
+        let me = win::list_processes(&mut Known::default()).into_iter().find(|p| p.pid == pid).unwrap();
         assert!(me.is_console && me.created > 0 && me.mem_bytes > 0);
+        assert!(me.kind == PieceKind::Plain);
         assert!(!win::terminate(pid, me.created + 1), "a different start time means a different program");
         assert!(child.try_wait().unwrap().is_none());
         assert!(win::terminate(pid, me.created));
@@ -968,6 +1109,11 @@ mod tests {
                 "{:8.0} MB cpu{:5.1}% gpu{:5.1}% x{:<3} close={:5} bg={:5} icon={:5} {} [{}]",
                 g.mem_bytes as f64 / 1048576.0, g.cpu_pct, g.gpu_pct, g.procs.len(), g.can_close, g.background, g.icon.is_some(), g.name, g.key
             );
+            let mut kinds: std::collections::BTreeMap<&str, usize> = Default::default();
+            g.procs.iter().filter_map(|p| p.kind.label()).for_each(|k| *kinds.entry(k).or_default() += 1);
+            if !kinds.is_empty() {
+                println!("             pieces: {kinds:?}");
+            }
         }
     }
 }

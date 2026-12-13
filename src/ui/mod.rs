@@ -1,4 +1,5 @@
 pub mod apps_page;
+pub mod perf_page;
 pub mod task_window;
 pub mod charts;
 pub mod dashboard;

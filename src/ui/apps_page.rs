@@ -1,15 +1,15 @@
 //! The list of apps: one row per app, click to see its processes, close it with a confirmation.
 //! Shown on the Apps page and in the Task Manager window.
 
-use crate::core::apps::{self, AppGroup, AppSampler, CloseOutcome, ProcInfo};
+use crate::core::apps::{self, AppGroup, AppSampler, CloseOutcome, PieceKind, ProcInfo};
 use crate::core::usage::{PcTotals, busiest_engine};
 use crate::ui::TotalControlApp;
 use crate::ui::icons::{IconKind, paint_icon};
 use crate::ui::theme::{
-    self, BORDER_SUBTLE, CARD_BG, CARD_BG_ALT, NEON_CYAN, NEON_PURPLE, NEON_RED, TEXT_MUTED, TEXT_PRIMARY,
+    self, BORDER_SUBTLE, CARD_BG, CARD_BG_ALT, NEON_BLUE, NEON_CYAN, NEON_RED, TEXT_MUTED, TEXT_PRIMARY,
     TEXT_SECONDARY, card_frame,
 };
-use egui::{Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -41,6 +41,69 @@ struct Confirm {
     key: String,
     name: String,
     force: bool,
+    /// Set when only this piece of the app is to be ended.
+    piece: Option<Piece>,
+}
+
+#[derive(Clone)]
+struct Piece {
+    pid: u32,
+    created: u64,
+    kind: PieceKind,
+    /// What the list calls it.
+    label: String,
+    /// How many other pieces it started.
+    started: usize,
+    only_one: bool,
+}
+
+impl Piece {
+    fn new(p: &ProcInfo, g: &AppGroup) -> Self {
+        Self {
+            pid: p.pid,
+            created: p.created,
+            kind: p.kind,
+            label: p.kind.label().unwrap_or(&p.exe).to_string(),
+            started: g.procs.iter().filter(|q| q.parent == p.pid && q.pid != p.pid).count(),
+            only_one: g.procs.len() == 1,
+        }
+    }
+
+    /// What ending it does, in plain words.
+    fn warning(&self, app: &str) -> String {
+        match self.kind {
+            PieceKind::Main => format!(
+                "This part runs all the others, so ALL of {app} closes at once and anything you have not saved in it is lost. To close {app} normally, use Close app instead."
+            ),
+            PieceKind::WebMain => format!("Everything {app} shows as a web page stops. {app} may need to be restarted."),
+            PieceKind::Page => format!(
+                "Only this tab or page should crash; reload it to bring it back. Text you typed in it and did not send is lost. Tabs of the same website can share one piece. The rest of {app} stays open."
+            ),
+            PieceKind::Extension => "This extension stops until you turn it on again or restart the browser.".into(),
+            PieceKind::Graphics => format!("The picture may flicker. {app} normally starts this part again by itself."),
+            PieceKind::Helper(_) => format!("{app} normally starts this part again by itself. Sound, video or downloads may be interrupted."),
+            PieceKind::Plain if self.only_one => format!("This is all of {app}. It ends at once and anything not saved is lost."),
+            PieceKind::Plain if self.started > 0 => format!(
+                "It ends at once and anything not saved in it is lost. It started {} other piece{}, which may stop too.",
+                self.started,
+                if self.started == 1 { "" } else { "s" }
+            ),
+            PieceKind::Plain => format!("It ends at once and anything not saved in it is lost. {app} may stop working properly."),
+        }
+    }
+}
+
+/// A close that is under way.
+struct Closing {
+    id: String,
+    key: String,
+    name: String,
+    piece: Option<Piece>,
+    rx: Receiver<CloseOutcome>,
+}
+
+fn piece_id(key: &str, pid: u32) -> String {
+    format!("{key}|{pid}")
 }
 
 /// State of the list. Measuring only happens while it is being drawn.
@@ -61,7 +124,9 @@ pub struct AppsPage {
     closing: HashSet<String>,
     /// Apps that ignored a normal close; these get the "Force close" button.
     stubborn: HashSet<String>,
-    close_rx: Vec<(String, String, Receiver<CloseOutcome>)>,
+    close_rx: Vec<Closing>,
+    /// Apps whose whole list of pieces is shown, not only the biggest.
+    show_all: HashSet<String>,
     textures: HashMap<String, egui::TextureHandle>,
 }
 
@@ -84,6 +149,7 @@ impl AppsPage {
                 let live: HashSet<&String> = self.groups.iter().map(|g| &g.key).collect();
                 self.expanded.retain(|k| live.contains(k));
                 self.stubborn.retain(|k| live.contains(k));
+                self.show_all.retain(|k| live.contains(k));
                 self.textures.retain(|k, _| live.contains(k));
             }
             Some(Err(TryRecvError::Disconnected)) => self.sample_rx = None,
@@ -91,26 +157,34 @@ impl AppsPage {
         }
 
         let mut finished = Vec::new();
-        self.close_rx.retain(|(key, name, rx)| match rx.try_recv() {
-            Err(TryRecvError::Empty) => true,
-            res => {
-                finished.push((key.clone(), name.clone(), res.unwrap_or(CloseOutcome::StillRunning(0))));
-                false
+        let mut waiting = Vec::new();
+        for c in std::mem::take(&mut self.close_rx) {
+            match c.rx.try_recv() {
+                Err(TryRecvError::Empty) => waiting.push(c),
+                res => finished.push((c, res.unwrap_or(CloseOutcome::StillRunning(0)))),
             }
-        });
-        for (key, name, outcome) in finished {
-            self.closing.remove(&key);
-            message = Some(match outcome {
-                CloseOutcome::Closed => {
+        }
+        self.close_rx = waiting;
+        for (Closing { id, key, name, piece, .. }, outcome) in finished {
+            self.closing.remove(&id);
+            message = Some(match (outcome, piece) {
+                (CloseOutcome::Closed, Some(p)) => {
+                    if let Some(g) = self.groups.iter_mut().find(|g| g.key == key) {
+                        g.procs.retain(|q| q.pid != p.pid);
+                    }
+                    format!("{} of {name} was ended.", p.label)
+                }
+                (CloseOutcome::StillRunning(_), Some(p)) => format!("Windows did not let {} of {name} be ended.", p.label),
+                (CloseOutcome::Closed, None) => {
                     self.stubborn.remove(&key);
                     self.groups.retain(|g| g.key != key);
                     format!("{name} is closed.")
                 }
-                CloseOutcome::StillRunning(_) => {
+                (CloseOutcome::StillRunning(_), None) => {
                     self.stubborn.insert(key);
                     format!("{name} is still running. It may be asking you to save, or it stays in the tray. You can use Force close.")
                 }
-                CloseOutcome::Refused => format!("{name} is protected and was not closed."),
+                (CloseOutcome::Refused, _) => format!("{name} is protected and was not closed."),
             });
         }
 
@@ -139,15 +213,22 @@ impl AppsPage {
     }
 
     fn start_close(&mut self, ctx: &egui::Context, c: Confirm) {
-        if !self.closing.insert(c.key.clone()) {
+        let id = c.piece.as_ref().map_or_else(|| c.key.clone(), |p| piece_id(&c.key, p.pid));
+        if !self.closing.insert(id.clone()) {
             return;
         }
-        crate::core::logger::info("apps", format!("Closing {} (force={})", c.key, c.force));
+        let what = c.piece.as_ref().map_or(String::new(), |p| format!(", only {}", p.label));
+        crate::core::logger::info("apps", format!("Closing {}{what} (force={})", c.key, c.force));
         let (tx, rx) = mpsc::channel();
-        self.close_rx.push((c.key.clone(), c.name, rx));
+        let (key, force, piece) = (c.key.clone(), c.force, c.piece.clone());
+        self.close_rx.push(Closing { id, key: c.key, name: c.name, piece: c.piece, rx });
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let outcome = if c.force { apps::force_close_app(&c.key) } else { apps::close_app(&c.key) };
+            let outcome = match piece {
+                Some(p) => apps::end_piece(&key, p.pid, p.created),
+                None if force => apps::force_close_app(&key),
+                None => apps::close_app(&key),
+            };
             let _ = tx.send(outcome);
             ctx.request_repaint();
         });
@@ -254,6 +335,8 @@ fn columns(row: Rect) -> Columns {
 
 enum RowAction {
     Toggle,
+    ShowAll,
+    AskEnd(Piece),
     AskClose { force: bool },
 }
 
@@ -378,11 +461,14 @@ impl AppsPage {
                 action = Some((g.key.clone(), g.name.clone(), a));
             }
             if open {
-                process_list(ui, g, &state);
+                let all = page.show_all.contains(&g.key);
+                if let Some(a) = process_list(ui, g, &state, all, &page.closing) {
+                    action = Some((g.key.clone(), g.name.clone(), a));
+                }
             }
         };
 
-        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.spacing_mut().item_spacing.y = 1.0;
         for g in &main {
             draw(ui, g);
         }
@@ -425,7 +511,11 @@ impl AppsPage {
                         page.expanded.insert(key);
                     }
                 }
-                RowAction::AskClose { force } => page.confirm = Some(Confirm { key, name, force }),
+                RowAction::ShowAll => {
+                    page.show_all.insert(key);
+                }
+                RowAction::AskClose { force } => page.confirm = Some(Confirm { key, name, force, piece: None }),
+                RowAction::AskEnd(p) => page.confirm = Some(Confirm { key, name, force: true, piece: Some(p) }),
             }
         }
     }
@@ -445,7 +535,7 @@ struct RowState {
 }
 
 fn app_row(ui: &mut Ui, g: &AppGroup, st: &RowState) -> Option<RowAction> {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let mut action = resp.clicked().then_some(RowAction::Toggle);
     if !ui.is_rect_visible(rect) {
@@ -454,8 +544,7 @@ fn app_row(ui: &mut Ui, g: &AppGroup, st: &RowState) -> Option<RowAction> {
     let y = rect.center().y;
     let painter = ui.painter().clone();
     let fill = if resp.hovered() || st.open { CARD_BG_ALT } else { CARD_BG };
-    let edge = if st.open { NEON_PURPLE.gamma_multiply(0.6) } else { BORDER_SUBTLE };
-    painter.rect(rect, CornerRadius::same(10), fill, Stroke::new(1.0_f32, edge), StrokeKind::Inside);
+    painter.rect_filled(rect, CornerRadius::same(3), fill);
 
     let chevron = if st.open { IconKind::ChevronDown } else { IconKind::ChevronRight };
     paint_icon(&painter, Rect::from_center_size(pos2(rect.left() + 18.0, y), vec2(12.0, 12.0)), chevron, TEXT_MUTED);
@@ -506,67 +595,95 @@ fn app_row(ui: &mut Ui, g: &AppGroup, st: &RowState) -> Option<RowAction> {
 fn paint_figures(painter: &egui::Painter, cols: &Columns, f: &Figures, st: &RowState, size: f32) {
     for ((text, weight), cell) in f.cells(st.mem_total, st.ready).into_iter().zip(cols.cells) {
         let weight = weight.clamp(0.0, 1.0).sqrt();
-        if weight > 0.05 {
-            let tint = NEON_PURPLE.gamma_multiply(0.08 + weight * 0.5);
-            painter.rect_filled(cell.shrink2(vec2(2.0, 3.0)), CornerRadius::same(5), tint);
-        }
+        painter.rect_filled(cell, CornerRadius::ZERO, NEON_BLUE.gamma_multiply(0.14 + weight * 0.5));
+        painter.vline(cell.left(), cell.y_range(), Stroke::new(1.0_f32, BORDER_SUBTLE.gamma_multiply(0.7)));
         let idle = text.starts_with("0 ") || text == "0%" || text == "–" || text == "...";
         let col = if idle { TEXT_MUTED } else { TEXT_PRIMARY };
         painter.text(pos2(cell.right() - 10.0, cell.center().y), Align2::RIGHT_CENTER, text, FontId::proportional(size), col);
     }
 }
 
-fn process_list(ui: &mut Ui, g: &AppGroup, st: &RowState) {
+/// The pieces inside one app, each with its own End button.
+fn process_list(ui: &mut Ui, g: &AppGroup, st: &RowState, all: bool, closing: &HashSet<String>) -> Option<RowAction> {
     // Same program many times (browser tabs) reads better with the biggest ones first and a cut-off
     const SHOWN: usize = 25;
-    for p in g.procs.iter().take(SHOWN) {
-        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
-        if let Some(path) = &p.path {
-            resp.on_hover_text(path);
-        }
+    let shown = if all { g.procs.len() } else { SHOWN.min(g.procs.len()) };
+    let mut action = None;
+    for p in &g.procs[..shown] {
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 27.0), Sense::hover());
         if !ui.is_rect_visible(rect) {
             continue;
         }
+        if resp.contains_pointer() {
+            ui.painter().rect_filled(rect, CornerRadius::same(3), CARD_BG_ALT.gamma_multiply(0.7));
+        }
+        if let Some(path) = &p.path {
+            resp.on_hover_text(path);
+        }
         let cols = columns(rect);
-        let x = rect.left() + 70.0;
+        let (x, y) = (rect.left() + 70.0, rect.center().y);
         let names = ui.painter().with_clip_rect(Rect::from_min_max(pos2(x, rect.top()), pos2(cols.name_right, rect.bottom())));
-        let name = names.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, &p.exe, FontId::proportional(12.0), TEXT_SECONDARY);
-        let id = format!("ID {}", p.pid);
-        names.text(pos2(name.right() + 10.0, rect.center().y), Align2::LEFT_CENTER, id, FontId::proportional(11.0), TEXT_MUTED);
+        let (name, id) = match p.kind.label() {
+            Some(label) => (label, format!("{} · ID {}", p.exe, p.pid)),
+            None => (p.exe.as_str(), format!("ID {}", p.pid)),
+        };
+        let col = if matches!(p.kind, PieceKind::Main) { NEON_CYAN } else { TEXT_PRIMARY };
+        let name = names.text(pos2(x, y), Align2::LEFT_CENTER, name, FontId::proportional(12.5), col);
+        names.text(pos2(name.right() + 10.0, y), Align2::LEFT_CENTER, id, FontId::proportional(11.0), TEXT_MUTED);
         paint_figures(ui.painter(), &cols, &Figures::process(p), st, 12.0);
+
+        let button = Rect::from_center_size(cols.button.center(), vec2(64.0, 22.0));
+        if st.closing || closing.contains(&piece_id(&g.key, p.pid)) {
+            ui.painter().text(button.center(), Align2::CENTER_CENTER, "Ending...", FontId::proportional(11.5), TEXT_MUTED);
+        } else if g.can_close && p.session != 0 && p.created > 0 {
+            let mut place = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("tc_end", p.pid, p.created))
+                    .max_rect(button)
+                    .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)),
+            );
+            place.spacing_mut().button_padding.y = 1.0;
+            if place.add(egui::Button::new(RichText::new("End").size(12.0))).clicked() {
+                action = Some(RowAction::AskEnd(Piece::new(p, g)));
+            }
+        }
     }
-    if g.procs.len() > SHOWN {
-        let rest: u64 = g.procs[SHOWN..].iter().map(|p| p.mem_bytes).sum();
+    if g.procs.len() > shown {
+        let rest: u64 = g.procs[shown..].iter().map(|p| p.mem_bytes).sum();
         ui.horizontal(|ui| {
             ui.add_space(70.0);
-            ui.label(
-                RichText::new(format!("and {} smaller ones, {} together", g.procs.len() - SHOWN, format_memory(rest)))
-                    .size(12.0)
-                    .color(TEXT_MUTED),
-            );
+            let text = format!("Show {} smaller ones, {} together", g.procs.len() - shown, format_memory(rest));
+            if ui.link(RichText::new(text).size(12.0)).clicked() {
+                action = Some(RowAction::ShowAll);
+            }
         });
     }
     ui.add_space(6.0);
+    action
 }
 
 fn confirm_dialog(page: &mut AppsPage, ctx: &egui::Context) {
     let Some(c) = &page.confirm else { return };
-    let (title, text, button) = if c.force {
+    let (title, text, button) = if let Some(p) = &c.piece {
+        let all = p.kind == PieceKind::Main || p.only_one;
+        let title = if all { format!("End all of {}?", c.name) } else { format!("End {} of {}?", p.label, c.name) };
+        (title, p.warning(&c.name), if all { "End everything" } else { "End this one" })
+    } else if c.force {
         (
             format!("Force close {}?", c.name),
-            "It ends immediately. Anything you have not saved in it is lost.",
+            "It ends immediately. Anything you have not saved in it is lost.".to_string(),
             "Force close",
         )
     } else {
         (
             format!("Close {}?", c.name),
-            "All its windows are asked to close, the same as clicking X. Save your work first.",
+            "All its windows are asked to close, the same as clicking X. Save your work first.".to_string(),
             "Close app",
         )
     };
     let mut answer: Option<bool> = None;
     let modal = egui::Modal::new(egui::Id::new("tc_close_app")).show(ctx, |ui| {
-        ui.set_width(340.0);
+        ui.set_width(380.0);
         ui.label(RichText::new(title).size(17.0).strong());
         ui.add_space(6.0);
         ui.label(RichText::new(text).size(13.0).color(TEXT_SECONDARY));
@@ -639,6 +756,20 @@ mod tests {
         assert_eq!(order(SortBy::Disk), "opera", "ties fall back to memory");
     }
 
+    #[test]
+    fn ending_a_piece_says_what_happens_to_the_rest() {
+        let p = |pid, parent, kind| ProcInfo { pid, parent, kind, exe: "opera.exe".into(), ..Default::default() };
+        let g = AppGroup {
+            procs: vec![p(1, 0, PieceKind::Main), p(2, 1, PieceKind::Page), p(3, 1, PieceKind::Plain)],
+            ..Default::default()
+        };
+        let warning = |i: usize| Piece::new(&g.procs[i], &g).warning("Opera");
+        assert!(warning(0).contains("ALL of Opera closes"));
+        assert!(warning(1).contains("The rest of Opera stays open"));
+        assert_eq!(Piece::new(&g.procs[0], &g).started, 2);
+        assert_eq!(Piece::new(&g.procs[2], &g).label, "opera.exe");
+    }
+
     /// Draws the page off-screen with real row widths, at the smallest window the app allows.
     #[test]
     fn rows_draw_without_panicking() {
@@ -660,6 +791,7 @@ mod tests {
                 for (closing, force) in [(false, false), (true, false), (false, true)] {
                     let st = RowState { open: true, closing, force, ready: true, mem_total: 1, icon: None };
                     app_row(ui, &group, &st);
+                    process_list(ui, &group, &st, force, &HashSet::new());
                 }
                 page.heading(ui, 760.0);
                 page.rows(ui);
