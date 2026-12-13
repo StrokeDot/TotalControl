@@ -61,6 +61,12 @@ fn disk(s: &Snapshot, number: u32) -> Option<&Disk> {
     s.disks.iter().find(|d| d.number == number)
 }
 
+/// How full the card's own memory is: the same height as in the big "Dedicated GPU memory" graph.
+fn gpu_memory_pct(s: &Snapshot) -> Option<f64> {
+    let g = s.gpu.as_ref()?;
+    (g.dedicated_total > 0).then(|| g.dedicated as f64 * 100.0 / g.dedicated_total as f64)
+}
+
 fn net(s: &Snapshot, index: u32) -> Option<&Net> {
     s.nets.iter().find(|n| n.index == index)
 }
@@ -393,9 +399,11 @@ impl PerfPage {
             self.entry(ui, Part::Net(i), &n.name, text, &series, top);
         }
         if let Some(g) = &now.gpu {
-            let text = [g.name.clone(), format!("{:.0}%{}", g.pct, warm(g.temp))];
-            let read = |s: &Snapshot| s.gpu.as_ref().map(|g| g.pct as f64);
-            self.entry(ui, Part::Gpu, "GPU 0", text, &[line("", &read, look::GPU)], 100.0);
+            let memory = if g.dedicated_total > 0 { format!("  {}", gib_of(g.dedicated, g.dedicated_total)) } else { String::new() };
+            let text = [g.name.clone(), format!("{:.0}%{memory}{}", g.pct, warm(g.temp))];
+            let busy = |s: &Snapshot| s.gpu.as_ref().map(|g| g.pct as f64);
+            let series = [line("", &gpu_memory_pct, look::GPU), line("", &busy, look::GPU_BUSY)];
+            self.entry(ui, Part::Gpu, "GPU 0", text, &series, 100.0);
         }
     }
 
@@ -687,6 +695,18 @@ pub mod tests {
             egui::CentralPanel::default().show(ctx, |ui| page.show(ui));
         });
         assert_eq!(page.part, Part::Cpu, "an unplugged disk is not kept selected");
+    }
+
+    #[test]
+    fn small_gpu_graph_follows_the_memory_not_only_the_activity() {
+        let card = |dedicated, dedicated_total| Snapshot {
+            gpu: Some(Gpu { pct: 1.0, dedicated, dedicated_total, ..Default::default() }),
+            ..Default::default()
+        };
+        assert_eq!(gpu_memory_pct(&card(12 << 30, 16 << 30)), Some(75.0), "nearly idle, but the memory is in use");
+        assert_eq!(gpu_memory_pct(&card(4 << 30, 16 << 30)), Some(25.0));
+        assert_eq!(gpu_memory_pct(&card(4 << 30, 0)), None, "size of the card unknown");
+        assert_eq!(gpu_memory_pct(&Snapshot::default()), None);
     }
 
     #[test]

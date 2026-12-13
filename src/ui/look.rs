@@ -64,6 +64,8 @@ pub const NET: Color32 = Color32::from_rgb(222, 98, 138);
 pub const NET_SEND: Color32 = Color32::from_rgb(240, 170, 90);
 pub const DISK_WRITE: Color32 = Color32::from_rgb(230, 200, 90);
 pub const GPU: Color32 = Color32::from_rgb(186, 88, 206);
+/// GPU activity, drawn over the memory in the small graph.
+pub const GPU_BUSY: Color32 = Color32::from_rgb(240, 200, 250);
 
 /// Characters of Windows' icon font.
 pub mod glyph {
