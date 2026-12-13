@@ -549,6 +549,24 @@ impl TelemetryHistory {
     }
 }
 
+/// Gives every fan back to the motherboard and the graphics card, without having been the one that
+/// took them. Used when the app was cut off. Returns what was done, for the log.
+pub fn hand_fans_back() -> Result<String, String> {
+    if win_sys::check_service_conflicts().fancontrol_running {
+        return Ok("Another fan program is in charge, fans left alone".into());
+    }
+    if let Ok(card) = nvidia::NvidiaMonitor::open() {
+        card.restore_all_defaults();
+    }
+    let pawn = pawnio::PawnIo::open().map_err(|e| format!("{e:?}"))?;
+    let mut chip = nct6687d::Nct6687d::probe(&pawn).map_err(|e| format!("{e:?}"))?;
+    let (before, after) = chip.hand_back(&pawn)?;
+    if after != 0 {
+        return Err(format!("the motherboard kept manual fans (before {before:08b}, after {after:08b})"));
+    }
+    Ok(format!("Fans handed back to the motherboard ({} were manual)", before.count_ones()))
+}
+
 pub struct HardwareManager {
     win_sampler: win_sys::WindowsSystemSampler,
     pawn: Option<Arc<pawnio::PawnIo>>,

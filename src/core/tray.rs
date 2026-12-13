@@ -160,6 +160,21 @@ impl SingleInstanceGuard {
     }
 }
 
+/// True while a Total Control is open (or in the tray).
+#[cfg(windows)]
+pub fn is_running() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenMutexW, PROCESS_SYNCHRONIZE};
+    unsafe {
+        let handle = OpenMutexW(PROCESS_SYNCHRONIZE, 0, to_wide(MUTEX_NAME).as_ptr());
+        if handle.is_null() {
+            return false;
+        }
+        CloseHandle(handle);
+        true
+    }
+}
+
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         #[cfg(windows)]

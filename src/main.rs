@@ -9,6 +9,12 @@ fn main() -> ExitCode {
     core::logger::init();
     let mut start_minimized = false;
     let mut wait_for_relaunch = false;
+    if let [_, what, pid] = std::env::args().collect::<Vec<_>>().as_slice() {
+        if what == "--guard" || what == "--guard-start" {
+            core::guard::run(what, pid);
+            return ExitCode::SUCCESS;
+        }
+    }
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--version" | "-v" => {
@@ -138,6 +144,7 @@ fn main() -> ExitCode {
         Some(g) => g,
         None => return ExitCode::SUCCESS,
     };
+    core::guard::start();
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("Total Control")
@@ -167,6 +174,7 @@ fn main() -> ExitCode {
         Box::new(move |cc| Ok(Box::new(ui::TotalControlApp::new(cc, start_minimized)))),
     ) {
         Ok(()) => {
+            core::guard::say_goodbye();
             core::logger::info("app", "Total Control exited cleanly");
             ExitCode::SUCCESS
         }

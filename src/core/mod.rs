@@ -4,6 +4,7 @@ pub mod config;
 pub mod cpu_speed;
 pub mod driver_checker;
 pub mod engine;
+pub mod guard;
 pub mod hardware;
 pub mod logger;
 pub mod perf;

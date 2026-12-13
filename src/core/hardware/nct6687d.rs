@@ -241,9 +241,10 @@ impl Nct6687d {
 
         let bit_mask = 1u8 << index;
         if self.saved_mode_bits[index].is_none() {
-            let orig_mode = self.read_ec_byte(pawn, FAN_CONTROL_MODE_REG)?;
+            // The motherboard's own state is always "automatic" (0). Reading it here would take the
+            // "manual" left by a Total Control that was cut off for the original.
             let orig_cmd = self.read_ec_byte(pawn, FAN_PWM_CMD_REGS[index])?;
-            self.saved_mode_bits[index] = Some(orig_mode & bit_mask);
+            self.saved_mode_bits[index] = Some(0);
             self.saved_pwm_cmd[index] = Some(orig_cmd);
         }
 
@@ -287,6 +288,21 @@ impl Nct6687d {
         } else {
             self.drift_ticks[index] = 0;
         }
+    }
+
+    /// Puts every channel that is still on manual back on automatic, whoever set it.
+    /// Returns the manual channels before and after, one bit each.
+    pub fn hand_back(&mut self, pawn: &PawnIo) -> Result<(u8, u8), String> {
+        let lock = NamedBusMutex::acquire_isa(2000).ok_or_else(|| "Timed out acquiring ISA bus mutex".to_string())?;
+        let before = self.read_ec_byte(pawn, FAN_CONTROL_MODE_REG)?;
+        for i in (0..8).filter(|i| before & (1 << i) != 0) {
+            self.saved_mode_bits[i] = Some(0);
+            self.saved_pwm_cmd[i] = Some(self.read_ec_byte(pawn, FAN_PWM_CMD_REGS[i])?);
+        }
+        drop(lock);
+        self.restore_all_defaults(pawn);
+        let _lock = NamedBusMutex::acquire_isa(2000).ok_or_else(|| "Timed out acquiring ISA bus mutex".to_string())?;
+        Ok((before, self.read_ec_byte(pawn, FAN_CONTROL_MODE_REG)?))
     }
 
     pub fn restore_all_defaults(&mut self, pawn: &PawnIo) {

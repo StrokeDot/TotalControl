@@ -48,6 +48,7 @@ pub fn render_dashboard(app: &mut TotalControlApp, ui: &mut Ui) {
                             match crate::core::hardware::win_sys::relaunch_as_admin() {
                                 Ok(()) => {
                                     app.tray.shutdown();
+                                    crate::core::guard::say_goodbye();
                                     std::process::exit(0);
                                 }
                                 Err(e) => app.notify(e),
