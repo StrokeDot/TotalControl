@@ -3,16 +3,15 @@
 
 use crate::core::{logger, run_task, task_manager, usage};
 use crate::ui::apps_page::AppsPage;
-use crate::ui::icons::{IconKind, paint_icon};
+use crate::ui::look::{self, ACCENT, BG, Look, MENU, SELECTED, glyph};
 use crate::ui::perf_page::PerfPage;
-use crate::ui::theme::{
-    self, BG_DEEP, BG_SIDEBAR, BG_TOPBAR, CARD_BG_ALT, NEON_AMBER, NEON_BLUE, NEON_RED, TEXT_PRIMARY, TEXT_SECONDARY,
-};
-use egui::{Align2, Color32, CornerRadius, FontId, Margin, Painter, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
+use crate::ui::theme::{NEON_AMBER, NEON_RED};
+use egui::{Align2, CornerRadius, FontId, Margin, Rect, RichText, Sense, Ui, pos2, vec2};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+const LOOK: Look = Look::WINDOWS;
 const MESSAGE_TIME: Duration = Duration::from_secs(7);
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -80,37 +79,39 @@ impl RunBox {
             return done;
         }
         let mut go = false;
-        let modal = egui::Modal::new(egui::Id::new("tc_run_task")).show(ctx, |ui| {
+        let modal = look::dialog(ctx, "tc_run_task").show(ctx, |ui| {
             ui.set_width(440.0);
-            ui.label(RichText::new("Run new task").size(17.0).strong());
-            ui.add_space(4.0);
+            ui.label(RichText::new("Run new task").size(19.0).color(LOOK.text));
+            ui.add_space(6.0);
             let help = "Type the name of a program, folder, document or web address, and Windows will open it.";
-            ui.label(RichText::new(help).size(13.0).color(TEXT_SECONDARY));
-            ui.add_space(8.0);
-            let edit = egui::TextEdit::singleline(&mut self.command).hint_text("For example: notepad").desired_width(f32::INFINITY);
+            ui.label(RichText::new(help).size(13.5).color(LOOK.text_soft));
+            ui.add_space(12.0);
+            let edit = egui::TextEdit::singleline(&mut self.command)
+                .hint_text(RichText::new("For example: notepad").color(LOOK.text_faint))
+                .margin(Margin::symmetric(10, 7))
+                .desired_width(f32::INFINITY);
             let field = ui.add(edit);
             if std::mem::take(&mut self.focus) {
                 field.request_focus();
             }
             go |= field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.checkbox(&mut self.as_admin, "Run as administrator");
             if self.as_admin {
                 let warning = "It will be able to change anything on this PC. Only for commands you trust.";
-                ui.label(RichText::new(warning).size(12.0).color(NEON_AMBER));
+                ui.label(RichText::new(warning).size(12.5).color(NEON_AMBER));
             }
             if let Some(e) = &self.error {
                 ui.add_space(4.0);
-                ui.label(RichText::new(e).size(12.5).color(NEON_RED));
+                ui.label(RichText::new(e).size(13.0).color(NEON_RED));
             }
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
-                    self.open = false;
-                }
-                let ready = !self.command.trim().is_empty() && self.started.is_none();
-                go |= ui.add_enabled(ready, egui::Button::new("Run")).clicked();
-            });
+            ui.add_space(18.0);
+            let ready = !self.command.trim().is_empty() && self.started.is_none();
+            match look::dialog_buttons(ui, LOOK, "Run", ACCENT, ready) {
+                Some(true) => go = true,
+                Some(false) => self.open = false,
+                None => {}
+            }
         });
         if go {
             self.start(ctx);
@@ -132,22 +133,19 @@ struct TaskWindow {
 }
 
 /// One line of the menu on the left. The button that folds the menu has no name.
-fn menu_item(ui: &mut Ui, name: &str, small: bool, active: bool, icon: impl Fn(&Painter, Rect, Color32)) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+fn menu_item(ui: &mut Ui, name: &str, small: bool, active: bool, icon: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
     let p = ui.painter();
-    let bright = active || resp.hovered();
-    if bright {
-        p.rect_filled(rect, CornerRadius::same(4), CARD_BG_ALT);
+    if active || resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(4), if active { SELECTED } else { LOOK.row_open });
     }
     if active {
-        let mark = Rect::from_min_size(pos2(rect.left() + 1.0, rect.center().y - 8.0), vec2(3.0, 16.0));
-        p.rect_filled(mark, CornerRadius::same(2), NEON_BLUE);
+        let mark = Rect::from_min_size(pos2(rect.left(), rect.center().y - 8.0), vec2(3.0, 16.0));
+        p.rect_filled(mark, CornerRadius::same(2), ACCENT);
     }
-    let col = if bright { TEXT_PRIMARY } else { TEXT_SECONDARY };
-    icon(p, Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), vec2(17.0, 17.0)), col);
+    p.text(pos2(rect.left() + 20.0, rect.center().y), Align2::CENTER_CENTER, icon, look::icon(16.0), LOOK.text);
     if !small {
-        p.text(pos2(rect.left() + 42.0, rect.center().y), Align2::LEFT_CENTER, name, FontId::proportional(14.0), col);
+        p.text(pos2(rect.left() + 42.0, rect.center().y), Align2::LEFT_CENTER, name, FontId::proportional(14.0), LOOK.text);
     }
     let clicked = resp.clicked();
     if small && !name.is_empty() {
@@ -156,8 +154,27 @@ fn menu_item(ui: &mut Ui, name: &str, small: bool, active: bool, icon: impl Fn(&
     clicked
 }
 
+/// Icon and text without a frame until the pointer is on it, like Windows' command bar.
+fn command_button(ui: &mut Ui, icon: &str, label: &str) -> bool {
+    let text = ui.painter().layout_no_wrap(label.into(), FontId::proportional(13.5), LOOK.text);
+    let (rect, resp) = ui.allocate_exact_size(vec2(text.size().x + 48.0, 32.0), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(4), SELECTED);
+    }
+    p.text(pos2(rect.left() + 18.0, rect.center().y), Align2::CENTER_CENTER, icon, look::icon(15.0), LOOK.text);
+    p.galley(pos2(rect.left() + 34.0, rect.center().y - text.size().y / 2.0), text, LOOK.text);
+    resp.clicked()
+}
+
 impl TaskWindow {
-    fn draw(&mut self, ctx: &egui::Context) {
+    fn new() -> Self {
+        let mut apps = AppsPage::new(task_manager::NET_WINDOW);
+        apps.look = LOOK;
+        Self { apps, ..Default::default() }
+    }
+
+    fn update_figures(&mut self, ctx: &egui::Context) {
         self.perf.refresh(ctx);
         // The app list is only measured while it is on screen
         if self.tab == Tab::Processes {
@@ -165,25 +182,39 @@ impl TaskWindow {
                 self.message = Some((msg, Instant::now()));
             }
         }
+    }
+
+    fn draw(&mut self, ctx: &egui::Context) {
         self.menu(ctx);
 
         egui::TopBottomPanel::top("tasks_top")
-            .frame(egui::Frame::NONE.fill(BG_TOPBAR).inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 6 }))
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(BG).inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 0 }))
             .show(ctx, |ui| {
                 let processes = self.tab == Tab::Processes;
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(if processes { "Processes" } else { "Performance" }).size(18.0).strong());
+                // A fixed height first, so the title, search and button share one center line
+                let row = vec2(ui.available_width(), 32.0);
+                ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_height(row.y);
+                    ui.add_space(4.0);
+                    let name = if processes { "Processes" } else { "Performance" };
+                    ui.label(RichText::new(name).font(look::semibold(15.0)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Run new task").clicked() {
+                        if command_button(ui, glyph::RUN, "Run new task") {
                             self.run.show_box();
                         }
                         if processes {
                             self.apps.search_box(ui);
+                            ui.label(RichText::new(glyph::SEARCH).font(look::icon(14.0)).color(LOOK.text_faint));
                         }
                     });
                 });
-                if processes {
-                    ui.add_space(4.0);
+                if !processes {
+                    let y = ui.min_rect().bottom() + 6.0;
+                    ui.painter().hline(ui.clip_rect().x_range(), y, egui::Stroke::new(1.0_f32, LOOK.line));
+                    ui.add_space(8.0);
+                } else {
+                    ui.add_space(2.0);
                     // The list below gives up room for its scroll bar; keep the columns lined up with it
                     let width = ui.available_width() - ui.spacing().scroll.allocated_width();
                     self.apps.heading(ui, width);
@@ -193,15 +224,15 @@ impl TaskWindow {
         self.message = self.message.take().filter(|(_, at)| at.elapsed() < MESSAGE_TIME);
         if let Some((text, _)) = &self.message {
             egui::TopBottomPanel::bottom("tasks_message")
-                .frame(egui::Frame::NONE.fill(CARD_BG_ALT).inner_margin(Margin::symmetric(14, 8)))
-                .show(ctx, |ui| ui.label(RichText::new(text).size(13.0).color(TEXT_PRIMARY)));
+                .frame(egui::Frame::NONE.fill(SELECTED).inner_margin(Margin::symmetric(14, 8)))
+                .show(ctx, |ui| ui.label(RichText::new(text).size(13.0).color(LOOK.text)));
         }
 
-        let frame = egui::Frame::NONE.fill(BG_DEEP).inner_margin(Margin::symmetric(14, 0));
+        let frame = egui::Frame::NONE.fill(BG).inner_margin(Margin::symmetric(12, 0));
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| match self.tab {
             Tab::Processes => self.processes(ui),
             Tab::Performance => {
-                ui.add_space(8.0);
+                ui.add_space(4.0);
                 self.perf.show(ui);
             }
         });
@@ -214,23 +245,18 @@ impl TaskWindow {
     fn menu(&mut self, ctx: &egui::Context) {
         let small = self.menu_small;
         egui::SidePanel::left("tasks_menu")
-            .exact_width(if small { 56.0 } else { 172.0 })
+            .exact_width(if small { 52.0 } else { 188.0 })
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::NONE.fill(BG_SIDEBAR).inner_margin(Margin::symmetric(8, 8)))
+            .frame(egui::Frame::NONE.fill(MENU).inner_margin(Margin::symmetric(6, 8)))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
-                let bars = |p: &Painter, r: Rect, col: Color32| {
-                    for y in [-5.0, 0.0, 5.0] {
-                        p.hline(r.left() + 1.0..=r.right() - 1.0, r.center().y + y, Stroke::new(1.5_f32, col));
-                    }
-                };
-                if menu_item(ui, "", small, false, bars) {
+                if menu_item(ui, "", small, false, glyph::MENU) {
                     self.menu_small = !small;
                 }
-                let tabs = [(Tab::Processes, "Processes", IconKind::Apps), (Tab::Performance, "Performance", IconKind::Chart)];
+                let tabs = [(Tab::Processes, "Processes", glyph::PROCESSES), (Tab::Performance, "Performance", glyph::PERFORMANCE)];
                 for (tab, name, icon) in tabs {
-                    if menu_item(ui, name, small, self.tab == tab, |p, r, col| paint_icon(p, r, icon, col)) {
+                    if menu_item(ui, name, small, self.tab == tab, icon) {
                         self.tab = tab;
                     }
                 }
@@ -242,11 +268,13 @@ impl TaskWindow {
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
             .show(ui, |ui| {
-                ui.add_space(4.0);
                 self.apps.rows(ui);
                 ui.add_space(8.0);
                 let help = "Click an app to see the pieces inside it and end just one. Click a heading to sort.";
-                ui.label(RichText::new(help).size(12.0).color(TEXT_SECONDARY));
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new(help).size(12.0).color(LOOK.text_faint));
+                });
                 ui.add_space(10.0);
             });
     }
@@ -254,10 +282,11 @@ impl TaskWindow {
 
 impl eframe::App for TaskWindow {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        BG_DEEP.to_normalized_gamma_f32()
+        BG.to_normalized_gamma_f32()
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_figures(ctx);
         self.draw(ctx);
     }
 
@@ -276,16 +305,16 @@ pub fn run() -> ExitCode {
     let icon = egui::IconData { rgba: task_manager::icon_rgba(ICON), width: ICON as u32, height: ICON as u32 };
     let viewport = egui::ViewportBuilder::default()
         .with_title(task_manager::TITLE)
-        .with_inner_size([1200.0, 780.0])
-        .with_min_inner_size([990.0, 480.0])
+        .with_inner_size([1240.0, 800.0])
+        .with_min_inner_size([1000.0, 520.0])
         .with_icon(icon);
     let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
     let started = eframe::run_native(
         task_manager::TITLE,
         options,
         Box::new(|cc| {
-            theme::apply_theme(&cc.egui_ctx);
-            Ok(Box::new(TaskWindow { apps: AppsPage::new(task_manager::NET_WINDOW), ..Default::default() }))
+            look::apply(&cc.egui_ctx);
+            Ok(Box::new(TaskWindow::new()))
         }),
     );
     match started {
@@ -301,31 +330,67 @@ pub fn run() -> ExitCode {
 mod tests {
     use super::*;
 
-    /// Draws both tabs and the run box off-screen at the smallest size. Nothing is started or measured.
     #[test]
     fn the_window_draws_at_its_smallest_size() {
-        let mut w = TaskWindow { perf: crate::ui::perf_page::tests::sample_page(), ..Default::default() };
+        let mut w = TaskWindow { perf: crate::ui::perf_page::tests::sample_page(), ..TaskWindow::new() };
         w.run.show_box();
         w.run.as_admin = true;
         w.run.error = Some("Windows cannot find it.".into());
         let ctx = egui::Context::default();
-        theme::apply_theme(&ctx);
-        for small in [false, true] {
-            w.menu_small = small;
-            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(990.0, 480.0));
-            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-            let _ = ctx.run(input, |ctx| {
-                w.menu(ctx);
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    let width = ui.available_width();
-                    assert!(width >= 760.0, "the list needs 760 points, got {width}");
-                    w.apps.heading(ui, width);
-                    w.processes(ui);
-                    w.perf.show(ui);
-                });
-                w.run.draw(ctx);
-            });
+        look::apply(&ctx);
+        for (small, tab) in [(false, Tab::Processes), (true, Tab::Performance)] {
+            (w.menu_small, w.tab) = (small, tab);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 520.0));
+            let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| w.draw(ctx));
         }
         assert!(w.run.open && w.run.started.is_none());
+    }
+
+    /// Pictures of the window with this PC's real figures, without opening it:
+    /// `TC_SHOTS=<folder> cargo test window_pictures -- --ignored`
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn window_pictures() {
+        let folder = std::path::PathBuf::from(std::env::var("TC_SHOTS").unwrap());
+        let mut w = TaskWindow { perf: crate::ui::perf_page::tests::live_page(25), ..TaskWindow::new() };
+        w.apps.measure_for_pictures();
+        let ctx = egui::Context::default();
+        look::apply(&ctx);
+        let mut textures = Default::default();
+        let mut shot = |w: &mut TaskWindow, name: &str, size: egui::Vec2, pointer| {
+            crate::ui::snapshot::save(&ctx, &mut textures, &folder.join(format!("{name}.png")), size, 1.5, pointer, |ctx| w.draw(ctx));
+        };
+        let normal = vec2(1240.0, 800.0);
+        shot(&mut w, "processes", normal, Some(pos2(500.0, 160.0)));
+        w.apps.open_for_pictures("opera");
+        shot(&mut w, "pieces", normal, Some(pos2(500.0, 260.0)));
+        w.run.show_box();
+        w.run.as_admin = true;
+        shot(&mut w, "run", normal, None);
+        w.run.open = false;
+        w.apps.ask_for_pictures("opera");
+        shot(&mut w, "ask", normal, None);
+        w.apps.cancel_for_pictures();
+        w.tab = Tab::Performance;
+        for part in ["cpu", "memory", "disk", "net", "gpu"] {
+            w.perf.select(part);
+            shot(&mut w, part, normal, None);
+        }
+        shot(&mut w, "gpu-small", vec2(1000.0, 520.0), None);
+        shot(&mut w, "gpu-large", vec2(1700.0, 1000.0), None);
+        // The same list inside Total Control, with its own colors
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply_theme(&ctx);
+        w.apps.look = Look::NEON;
+        w.apps.forget_icons_for_pictures();
+        let file = folder.join("inside.png");
+        crate::ui::snapshot::save(&ctx, &mut Default::default(), &file, vec2(1000.0, 500.0), 1.5, None, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let width = ui.available_width();
+                w.apps.heading(ui, width);
+                w.apps.rows(ui);
+            });
+        });
     }
 }

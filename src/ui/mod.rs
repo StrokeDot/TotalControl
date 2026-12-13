@@ -1,5 +1,8 @@
 pub mod apps_page;
+pub mod look;
 pub mod perf_page;
+#[cfg(test)]
+mod snapshot;
 pub mod task_window;
 pub mod charts;
 pub mod dashboard;

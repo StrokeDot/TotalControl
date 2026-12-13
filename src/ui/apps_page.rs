@@ -4,12 +4,9 @@
 use crate::core::apps::{self, AppGroup, AppSampler, CloseOutcome, PieceKind, ProcInfo};
 use crate::core::usage::{PcTotals, busiest_engine};
 use crate::ui::TotalControlApp;
-use crate::ui::icons::{IconKind, paint_icon};
-use crate::ui::theme::{
-    self, BORDER_SUBTLE, CARD_BG, CARD_BG_ALT, NEON_BLUE, NEON_CYAN, NEON_RED, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, card_frame,
-};
-use egui::{Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
+use crate::ui::look::{Look, dialog, dialog_buttons, fit_text};
+use crate::ui::theme::{self, NEON_RED, TEXT_SECONDARY};
+use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -30,11 +27,11 @@ enum SortBy {
 
 /// The measured columns, left to right.
 const COLUMNS: [(SortBy, &str); 5] = [
-    (SortBy::Cpu, "Processor"),
+    (SortBy::Cpu, "CPU"),
     (SortBy::Memory, "Memory"),
     (SortBy::Disk, "Disk"),
     (SortBy::Network, "Network"),
-    (SortBy::Graphics, "Graphics"),
+    (SortBy::Graphics, "GPU"),
 ];
 
 struct Confirm {
@@ -110,6 +107,7 @@ fn piece_id(key: &str, pid: u32) -> String {
 #[derive(Default)]
 pub struct AppsPage {
     net_session: &'static str,
+    pub look: Look,
     groups: Vec<AppGroup>,
     totals: PcTotals,
     search: String,
@@ -323,14 +321,20 @@ struct Columns {
 }
 
 fn columns(row: Rect) -> Columns {
-    let button = Rect::from_min_max(pos2(row.right() - 108.0, row.top()), pos2(row.right() - 10.0, row.bottom()));
-    let width = ((row.width() - 108.0 - 256.0) / 5.0).clamp(74.0, 112.0);
-    let first = button.left() - 8.0 - width * 5.0;
+    let button = Rect::from_min_max(pos2(row.right() - 104.0, row.top()), row.max);
+    let width = ((row.width() - 104.0 - 264.0) / 5.0).clamp(74.0, 104.0);
+    let first = (button.left() - width * 5.0).round();
     let cells = std::array::from_fn(|i| {
         let left = first + width * i as f32;
         Rect::from_min_max(pos2(left, row.top()), pos2(left + width, row.bottom()))
     });
-    Columns { name_right: first - 8.0, cells, button }
+    Columns { name_right: first - 12.0, cells, button }
+}
+
+/// A thin arrow, like Windows draws them: down when open, right when closed.
+fn chevron(p: &Painter, c: Pos2, open: bool, color: Color32) {
+    let points = if open { [(-4.0, -2.0), (0.0, 2.0), (4.0, -2.0)] } else { [(-2.0, -4.0), (2.0, 0.0), (-2.0, 4.0)] };
+    p.add(Shape::line(points.map(|(x, y)| c + vec2(x, y)).to_vec(), Stroke::new(1.3_f32, color)));
 }
 
 enum RowAction {
@@ -370,12 +374,19 @@ pub fn render_apps_page(app: &mut TotalControlApp, ui: &mut Ui) {
 
 impl AppsPage {
     pub fn search_box(&mut self, ui: &mut Ui) {
-        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search").desired_width(180.0));
+        ui.add(
+            egui::TextEdit::singleline(&mut self.search)
+                .hint_text(RichText::new("Search").color(self.look.text_faint))
+                .vertical_align(egui::Align::Center)
+                .margin(egui::Margin::symmetric(10, 6))
+                .desired_width(200.0),
+        );
     }
 
     /// Totals for the whole PC; a click sorts by that column.
     pub fn heading(&mut self, ui: &mut Ui, width: f32) {
-        let (rect, _) = ui.allocate_exact_size(vec2(width, 46.0), Sense::hover());
+        let look = self.look;
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 54.0), Sense::hover());
         let cols = columns(rect);
         let t = &self.totals;
         let ready = self.samples >= 2;
@@ -383,55 +394,59 @@ impl AppsPage {
         let mem = if t.mem_total == 0 { "...".into() } else { format!("{:.0}%", t.mem_used as f64 * 100.0 / t.mem_total as f64) };
         let net = if ready { format_network(t.net_rate) } else { "...".into() };
         let values = [percent(Some(t.cpu_pct)), mem, percent(t.disk_pct), net, percent(t.gpu_pct)];
-
-        let apps = self.groups.iter().filter(|g| !g.background).count();
-        let name = Rect::from_min_max(rect.min, pos2(cols.name_right, rect.bottom()));
+        let p = ui.painter().clone();
         let mut clicked = None;
-        let places = COLUMNS.iter().zip(cols.cells).zip(values).map(|(((by, label), cell), value)| (*by, *label, cell, value));
-        for (by, label, cell, value) in std::iter::once((SortBy::Name, "Name", name, format!("{apps} apps"))).chain(places) {
-            let resp = ui.interact(cell, ui.id().with(("tc_sort", label)), Sense::click());
-            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-            if resp.clicked() {
-                clicked = Some(by);
-            }
-            let (x, align) = if by == SortBy::Name {
-                (cell.left() + 12.0, Align2::LEFT_CENTER)
-            } else {
-                (cell.right() - 10.0, Align2::RIGHT_CENTER)
-            };
-            let size = if by == SortBy::Network { 14.0 } else { 17.0 };
-            ui.painter().text(pos2(x, cell.top() + 13.0), align, value, FontId::proportional(size), TEXT_PRIMARY);
-            let col = if self.sort == by { NEON_CYAN } else if resp.hovered() { TEXT_PRIMARY } else { TEXT_MUTED };
-            let label_y = cell.top() + 34.0;
-            ui.painter().text(pos2(x, label_y), align, label, FontId::proportional(12.0), col);
-            if self.sort == by {
-                ui.painter().hline(
-                    if by == SortBy::Name { x..=x + 34.0 } else { cell.left() + 10.0..=x },
-                    rect.bottom() - 2.0,
-                    Stroke::new(2.0_f32, NEON_CYAN),
-                );
-            }
+
+        let name = Rect::from_min_max(rect.min, pos2(cols.name_right, rect.bottom()));
+        let resp = ui.interact(name, ui.id().with("tc_sort_name"), Sense::click());
+        if resp.clicked() {
+            clicked = Some(SortBy::Name);
         }
+        let bright = resp.hovered() || self.sort == SortBy::Name;
+        let col = if bright { look.text } else { look.text_soft };
+        let label = p.text(pos2(name.left() + 12.0, rect.bottom() - 15.0), Align2::LEFT_CENTER, "Name", FontId::proportional(12.5), col);
+        if self.sort == SortBy::Name {
+            chevron(&p, pos2(label.right() + 12.0, label.center().y), true, look.accent);
+        }
+
+        for (((by, label), cell), value) in COLUMNS.iter().zip(cols.cells).zip(values) {
+            let resp = ui.interact(cell, ui.id().with(("tc_sort", label)), Sense::click());
+            if resp.clicked() {
+                clicked = Some(*by);
+            }
+            let chosen = self.sort == *by;
+            if resp.hovered() {
+                p.rect_filled(cell, CornerRadius::ZERO, look.row_hover);
+            }
+            p.vline(cell.left(), cell.y_range(), Stroke::new(1.0_f32, look.line));
+            if chosen {
+                chevron(&p, pos2(cell.left() + 14.0, cell.top() + 19.0), true, look.accent);
+            }
+            let x = cell.right() - 10.0;
+            let size = if *by == SortBy::Network { 14.0 } else { 18.0 };
+            p.text(pos2(x, cell.top() + 19.0), Align2::RIGHT_CENTER, value, FontId::proportional(size), look.text);
+            let col = if chosen { look.text } else { look.text_soft };
+            p.text(pos2(x, rect.bottom() - 15.0), Align2::RIGHT_CENTER, label, FontId::proportional(12.5), col);
+        }
+        p.vline(cols.button.left(), rect.y_range(), Stroke::new(1.0_f32, look.line));
+        p.hline(rect.x_range(), rect.bottom(), Stroke::new(1.0_f32, look.line));
         if let Some(by) = clicked {
             self.sort = by;
         }
     }
 
     pub fn rows(&mut self, ui: &mut Ui) {
+        let look = self.look;
         if self.groups.is_empty() {
-            card_frame().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new("Looking at your running apps...").color(TEXT_SECONDARY));
-                });
-            });
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| ui.label(RichText::new("Looking at your running apps...").color(look.text_soft)));
             return;
         }
         let page = self;
-        let (mut services, mut main): (Vec<&AppGroup>, Vec<&AppGroup>) =
-            page.groups.iter().filter(|g| matches_search(g, &page.search)).partition(|g| g.background);
-        sort_groups(&mut main, page.sort);
-        sort_groups(&mut services, page.sort);
+        let mut sections: [Vec<&AppGroup>; 3] = Default::default();
+        for g in page.groups.iter().filter(|g| matches_search(g, &page.search)) {
+            sections[section(g)].push(g);
+        }
         let searching = !page.search.trim().is_empty();
         let ready = page.samples >= 2;
         let mem_total = page.totals.mem_total;
@@ -445,11 +460,13 @@ impl AppsPage {
                     .entry(g.key.clone())
                     .or_insert_with(|| {
                         let img = egui::ColorImage::from_rgba_unmultiplied([icon.size, icon.size], &icon.rgba);
-                        ui.ctx().load_texture(format!("tc_app_{}", g.key), img, egui::TextureOptions::LINEAR)
+                        let smooth = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+                        ui.ctx().load_texture(format!("tc_app_{}", g.key), img, smooth)
                     })
                     .id()
             });
             let state = RowState {
+                look,
                 open,
                 closing: page.closing.contains(&g.key),
                 force: page.stubborn.contains(&g.key),
@@ -468,38 +485,24 @@ impl AppsPage {
             }
         };
 
-        ui.spacing_mut().item_spacing.y = 1.0;
-        for g in &main {
-            draw(ui, g);
+        // No gaps: the use columns run through from top to bottom
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if sections.iter().all(Vec::is_empty) {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| ui.label(RichText::new("Nothing running matches your search.").color(look.text_soft)));
         }
-        if main.is_empty() && services.is_empty() {
-            ui.add_space(12.0);
-            ui.label(RichText::new("Nothing running matches your search.").color(TEXT_SECONDARY));
-        }
-        if !services.is_empty() {
-            ui.add_space(6.0);
-            let sum: u64 = services.iter().map(|g| g.mem_bytes).sum();
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
-            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-            if resp.clicked() {
+        for (i, (groups, title)) in sections.iter_mut().zip(["Apps", "Background processes", "Services"]).enumerate() {
+            if groups.is_empty() {
+                continue;
+            }
+            sort_groups(groups, page.sort);
+            let folds = i == 2;
+            let shown = !folds || show_background || searching;
+            if section_title(ui, look, title, groups, folds.then_some(shown)) {
                 show_background = !show_background;
             }
-            let shown = show_background || searching;
-            let chevron = if shown { IconKind::ChevronDown } else { IconKind::ChevronRight };
-            let col = if resp.hovered() { TEXT_PRIMARY } else { TEXT_SECONDARY };
-            let at = Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(13.0, 13.0));
-            paint_icon(ui.painter(), at, chevron, col);
-            ui.painter().text(
-                pos2(rect.left() + 32.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                format!("Background services ({}) · {}", services.len(), format_memory(sum)),
-                FontId::proportional(13.0),
-                col,
-            );
             if shown {
-                for g in &services {
-                    draw(ui, g);
-                }
+                groups.iter().for_each(|g| draw(ui, g));
             }
         }
 
@@ -525,7 +528,37 @@ impl AppsPage {
     }
 }
 
+/// 0: has a window. 1: runs without one. 2: runs as a Windows service.
+fn section(g: &AppGroup) -> usize {
+    if g.background {
+        2
+    } else if g.key != apps::WINDOWS_KEY && g.procs.iter().any(|p| p.has_window) {
+        0
+    } else {
+        1
+    }
+}
+
+/// "Apps (12)". With `open`, the section folds; returns true when clicked.
+fn section_title(ui: &mut Ui, look: Look, title: &str, groups: &[&AppGroup], open: Option<bool>) -> bool {
+    let sense = if open.is_some() { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), sense);
+    let p = ui.painter();
+    if open.is_some() && resp.hovered() {
+        p.rect_filled(rect, CornerRadius::ZERO, look.row_hover);
+    }
+    let y = rect.center().y + 3.0;
+    let title = p.text(pos2(rect.left() + 12.0, y), Align2::LEFT_CENTER, format!("{title} ({})", groups.len()), FontId::proportional(14.5), look.text);
+    if let Some(open) = open {
+        chevron(p, pos2(title.right() + 14.0, y), open, look.text_soft);
+        let sum: u64 = groups.iter().map(|g| g.mem_bytes).sum();
+        p.text(pos2(title.right() + 30.0, y), Align2::LEFT_CENTER, format_memory(sum), FontId::proportional(12.5), look.text_faint);
+    }
+    resp.clicked()
+}
+
 struct RowState {
+    look: Look,
     open: bool,
     closing: bool,
     force: bool,
@@ -534,72 +567,80 @@ struct RowState {
     icon: Option<egui::TextureId>,
 }
 
+/// A quiet button: only text until the pointer is on its row.
+fn row_button(ui: &mut Ui, look: Look, rect: Rect, id: egui::Id, label: &str, color: Color32, row_hovered: bool) -> bool {
+    let resp = ui.interact(rect, id, Sense::click());
+    let p = ui.painter();
+    if resp.hovered() || row_hovered {
+        let fill = if resp.hovered() { look.accent.gamma_multiply(0.22) } else { look.line };
+        let edge = if resp.hovered() { look.accent } else { look.text_faint.gamma_multiply(0.5) };
+        p.rect(rect, CornerRadius::same(4), fill, Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
+    }
+    p.text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.0), color);
+    resp.clicked()
+}
+
 fn app_row(ui: &mut Ui, g: &AppGroup, st: &RowState) -> Option<RowAction> {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let look = st.look;
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
     let mut action = resp.clicked().then_some(RowAction::Toggle);
     if !ui.is_rect_visible(rect) {
         return action;
     }
     let y = rect.center().y;
-    let painter = ui.painter().clone();
-    let fill = if resp.hovered() || st.open { CARD_BG_ALT } else { CARD_BG };
-    painter.rect_filled(rect, CornerRadius::same(3), fill);
-
-    let chevron = if st.open { IconKind::ChevronDown } else { IconKind::ChevronRight };
-    paint_icon(&painter, Rect::from_center_size(pos2(rect.left() + 18.0, y), vec2(12.0, 12.0)), chevron, TEXT_MUTED);
-
-    let icon_rect = Rect::from_center_size(pos2(rect.left() + 46.0, y), vec2(26.0, 26.0));
+    let hovered = resp.contains_pointer();
+    let p = ui.painter().clone();
+    if hovered || st.open {
+        p.rect_filled(rect, CornerRadius::ZERO, if hovered { look.row_hover } else { look.row_open });
+    }
+    if g.procs.len() > 1 || st.open {
+        chevron(&p, pos2(rect.left() + 14.0, y), st.open, look.text_soft);
+    }
+    let icon = Rect::from_center_size(pos2(rect.left() + 38.0, y), vec2(20.0, 20.0));
     if let Some(id) = st.icon {
-        painter.image(id, icon_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        p.image(id, icon, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     } else {
-        painter.rect_filled(icon_rect, CornerRadius::same(7), theme::NAV_ACTIVE_BG);
+        p.rect_filled(icon, CornerRadius::same(4), theme::NAV_ACTIVE_BG);
         let letter = g.name.chars().next().unwrap_or('?').to_uppercase().to_string();
-        painter.text(icon_rect.center(), Align2::CENTER_CENTER, letter, FontId::proportional(14.0), TEXT_PRIMARY);
+        p.text(icon.center(), Align2::CENTER_CENTER, letter, FontId::proportional(12.0), look.text);
     }
 
     let cols = columns(rect);
-    let name_x = rect.left() + 70.0;
-    let names = painter.with_clip_rect(Rect::from_min_max(pos2(name_x, rect.top()), pos2(cols.name_right, rect.bottom())));
-    names.text(pos2(name_x, y - 8.0), Align2::LEFT_CENTER, &g.name, FontId::proportional(14.0), TEXT_PRIMARY);
-    let (note, note_col) = if g.hung {
-        ("Not responding".to_string(), NEON_RED)
-    } else if g.procs.len() == 1 {
-        ("1 process".to_string(), TEXT_MUTED)
-    } else {
-        (format!("{} processes", g.procs.len()), TEXT_MUTED)
-    };
-    names.text(pos2(name_x, y + 10.0), Align2::LEFT_CENTER, note, FontId::proportional(11.0), note_col);
-    paint_figures(&painter, &cols, &Figures::app(g), st, 13.0);
+    let x = rect.left() + 58.0;
+    let room = cols.name_right - x;
+    let note = if g.hung { "Not responding".to_string() } else if g.procs.len() > 1 { format!("({})", g.procs.len()) } else { String::new() };
+    let note_font = FontId::proportional(if g.hung { 12.0 } else { 13.0 });
+    let note_color = if g.hung { NEON_RED } else { look.text_faint };
+    let note_width = if note.is_empty() { 0.0 } else { p.layout_no_wrap(note.clone(), note_font.clone(), note_color).size().x + 7.0 };
+    let name = fit_text(&p, pos2(x, y), Align2::LEFT_CENTER, &g.name, FontId::proportional(13.0), look.text, room - note_width);
+    p.text(pos2(name.right() + 7.0, y), Align2::LEFT_CENTER, note, note_font, note_color);
+    paint_figures(&p, &cols, &Figures::app(g), st, 13.0);
 
-    let button = Rect::from_center_size(cols.button.center(), vec2(98.0, 28.0));
+    let button = Rect::from_center_size(cols.button.center(), vec2(88.0, 24.0));
     if st.closing {
-        painter.text(button.center(), Align2::CENTER_CENTER, "Closing...", FontId::proportional(12.5), TEXT_MUTED);
+        p.text(button.center(), Align2::CENTER_CENTER, "Closing...", FontId::proportional(12.0), look.text_faint);
     } else if g.can_close {
-        let (label, col) = if st.force { ("Force close", NEON_RED) } else { ("Close app", TEXT_PRIMARY) };
-        // A child of its own: `ui.put` would pull the next row up under this one
-        let mut place = ui.new_child(
-            egui::UiBuilder::new().max_rect(button).layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)),
-        );
-        if place.add(egui::Button::new(RichText::new(label).size(12.5).color(col))).clicked() {
+        let (label, color) = if st.force { ("Force close", NEON_RED) } else { ("Close app", look.text_soft) };
+        if row_button(ui, look, button, ui.id().with(("tc_close", &g.key)), label, color, hovered) {
             action = Some(RowAction::AskClose { force: st.force });
         }
     } else {
         let label = if g.background { "Service" } else { "Protected" };
-        painter.text(button.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.0), TEXT_MUTED);
+        p.text(button.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.0), look.text_faint.gamma_multiply(0.7));
     }
     action
 }
 
 /// The five measured cells; the heavier the use, the brighter the cell.
-fn paint_figures(painter: &egui::Painter, cols: &Columns, f: &Figures, st: &RowState, size: f32) {
+fn paint_figures(p: &Painter, cols: &Columns, f: &Figures, st: &RowState, size: f32) {
+    let look = st.look;
     for ((text, weight), cell) in f.cells(st.mem_total, st.ready).into_iter().zip(cols.cells) {
         let weight = weight.clamp(0.0, 1.0).sqrt();
-        painter.rect_filled(cell, CornerRadius::ZERO, NEON_BLUE.gamma_multiply(0.14 + weight * 0.5));
-        painter.vline(cell.left(), cell.y_range(), Stroke::new(1.0_f32, BORDER_SUBTLE.gamma_multiply(0.7)));
+        p.rect_filled(cell, CornerRadius::ZERO, theme::lerp_color(look.cell_idle, look.cell_full, weight));
+        p.vline(cell.left(), cell.y_range(), Stroke::new(1.0_f32, look.line.gamma_multiply(0.8)));
         let idle = text.starts_with("0 ") || text == "0%" || text == "–" || text == "...";
-        let col = if idle { TEXT_MUTED } else { TEXT_PRIMARY };
-        painter.text(pos2(cell.right() - 10.0, cell.center().y), Align2::RIGHT_CENTER, text, FontId::proportional(size), col);
+        let color = if idle { look.text_faint } else { look.text };
+        p.text(pos2(cell.right() - 10.0, cell.center().y), Align2::RIGHT_CENTER, text, FontId::proportional(size), color);
     }
 }
 
@@ -607,62 +648,60 @@ fn paint_figures(painter: &egui::Painter, cols: &Columns, f: &Figures, st: &RowS
 fn process_list(ui: &mut Ui, g: &AppGroup, st: &RowState, all: bool, closing: &HashSet<String>) -> Option<RowAction> {
     // Same program many times (browser tabs) reads better with the biggest ones first and a cut-off
     const SHOWN: usize = 25;
+    const INDENT: f32 = 58.0;
+    let look = st.look;
     let shown = if all { g.procs.len() } else { SHOWN.min(g.procs.len()) };
     let mut action = None;
-    for p in &g.procs[..shown] {
-        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 27.0), Sense::hover());
+    for piece in &g.procs[..shown] {
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
         if !ui.is_rect_visible(rect) {
             continue;
         }
-        if resp.contains_pointer() {
-            ui.painter().rect_filled(rect, CornerRadius::same(3), CARD_BG_ALT.gamma_multiply(0.7));
-        }
-        if let Some(path) = &p.path {
-            resp.on_hover_text(path);
-        }
+        let hovered = resp.contains_pointer();
+        let p = ui.painter().clone();
+        p.rect_filled(rect, CornerRadius::ZERO, if hovered { look.row_hover } else { look.row_open });
         let cols = columns(rect);
-        let (x, y) = (rect.left() + 70.0, rect.center().y);
-        let names = ui.painter().with_clip_rect(Rect::from_min_max(pos2(x, rect.top()), pos2(cols.name_right, rect.bottom())));
-        let (name, id) = match p.kind.label() {
-            Some(label) => (label, format!("{} · ID {}", p.exe, p.pid)),
-            None => (p.exe.as_str(), format!("ID {}", p.pid)),
+        let (x, y) = (rect.left() + INDENT, rect.center().y);
+        let (name, id) = match piece.kind.label() {
+            Some(label) => (label, format!("{}  ·  {}", piece.exe, piece.pid)),
+            None => (piece.exe.as_str(), piece.pid.to_string()),
         };
-        let col = if matches!(p.kind, PieceKind::Main) { NEON_CYAN } else { TEXT_PRIMARY };
-        let name = names.text(pos2(x, y), Align2::LEFT_CENTER, name, FontId::proportional(12.5), col);
-        names.text(pos2(name.right() + 10.0, y), Align2::LEFT_CENTER, id, FontId::proportional(11.0), TEXT_MUTED);
-        paint_figures(ui.painter(), &cols, &Figures::process(p), st, 12.0);
+        let color = if piece.kind == PieceKind::Main { look.accent } else { look.text };
+        let name = fit_text(&p, pos2(x, y), Align2::LEFT_CENTER, name, FontId::proportional(12.5), color, cols.name_right - x);
+        let after = name.right() + 12.0;
+        let id_rect = fit_text(&p, pos2(after, y), Align2::LEFT_CENTER, &id, FontId::proportional(11.0), look.text_faint, cols.name_right - after);
+        // Only on the file name, so it does not cover the rows while moving over the list
+        if let Some(path) = &piece.path {
+            ui.interact(id_rect, ui.id().with(("tc_path", piece.pid, piece.created)), Sense::hover()).on_hover_text(path);
+        }
+        paint_figures(&p, &cols, &Figures::process(piece), st, 12.0);
 
-        let button = Rect::from_center_size(cols.button.center(), vec2(64.0, 22.0));
-        if st.closing || closing.contains(&piece_id(&g.key, p.pid)) {
-            ui.painter().text(button.center(), Align2::CENTER_CENTER, "Ending...", FontId::proportional(11.5), TEXT_MUTED);
-        } else if g.can_close && p.session != 0 && p.created > 0 {
-            let mut place = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt(("tc_end", p.pid, p.created))
-                    .max_rect(button)
-                    .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)),
-            );
-            place.spacing_mut().button_padding.y = 1.0;
-            if place.add(egui::Button::new(RichText::new("End").size(12.0))).clicked() {
-                action = Some(RowAction::AskEnd(Piece::new(p, g)));
+        let button = Rect::from_center_size(cols.button.center(), vec2(56.0, 21.0));
+        if st.closing || closing.contains(&piece_id(&g.key, piece.pid)) {
+            p.text(button.center(), Align2::CENTER_CENTER, "Ending...", FontId::proportional(11.5), look.text_faint);
+        } else if g.can_close && piece.session != 0 && piece.created > 0 {
+            let id = ui.id().with(("tc_end", piece.pid, piece.created));
+            if row_button(ui, look, button, id, "End", look.text_soft, hovered) {
+                action = Some(RowAction::AskEnd(Piece::new(piece, g)));
             }
         }
     }
     if g.procs.len() > shown {
         let rest: u64 = g.procs[shown..].iter().map(|p| p.mem_bytes).sum();
-        ui.horizontal(|ui| {
-            ui.add_space(70.0);
-            let text = format!("Show {} smaller ones, {} together", g.procs.len() - shown, format_memory(rest));
-            if ui.link(RichText::new(text).size(12.0)).clicked() {
-                action = Some(RowAction::ShowAll);
-            }
-        });
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+        let fill = if resp.hovered() { look.row_hover } else { look.row_open };
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
+        let text = format!("Show {} smaller ones ({} together)", g.procs.len() - shown, format_memory(rest));
+        ui.painter().text(pos2(rect.left() + INDENT, rect.center().y), Align2::LEFT_CENTER, text, FontId::proportional(12.0), look.accent);
+        if resp.clicked() {
+            action = Some(RowAction::ShowAll);
+        }
     }
-    ui.add_space(6.0);
     action
 }
 
 fn confirm_dialog(page: &mut AppsPage, ctx: &egui::Context) {
+    let look = page.look;
     let Some(c) = &page.confirm else { return };
     let (title, text, button) = if let Some(p) = &c.piece {
         let all = p.kind == PieceKind::Main || p.only_one;
@@ -682,21 +721,13 @@ fn confirm_dialog(page: &mut AppsPage, ctx: &egui::Context) {
         )
     };
     let mut answer: Option<bool> = None;
-    let modal = egui::Modal::new(egui::Id::new("tc_close_app")).show(ctx, |ui| {
-        ui.set_width(380.0);
-        ui.label(RichText::new(title).size(17.0).strong());
-        ui.add_space(6.0);
-        ui.label(RichText::new(text).size(13.0).color(TEXT_SECONDARY));
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            if ui.button("Cancel").clicked() {
-                answer = Some(false);
-            }
-            let col = if c.force { NEON_RED } else { TEXT_PRIMARY };
-            if ui.button(RichText::new(button).color(col)).clicked() {
-                answer = Some(true);
-            }
-        });
+    let modal = dialog(ctx, "tc_close_app").show(ctx, |ui| {
+        ui.set_width(400.0);
+        ui.label(RichText::new(title).size(19.0).color(look.text));
+        ui.add_space(8.0);
+        ui.label(RichText::new(text).size(13.5).color(look.text_soft));
+        ui.add_space(20.0);
+        answer = dialog_buttons(ui, look, button, if c.force { NEON_RED } else { look.accent }, true);
     });
     if modal.should_close() {
         answer = answer.or(Some(false));
@@ -711,6 +742,34 @@ fn confirm_dialog(page: &mut AppsPage, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl AppsPage {
+        pub fn measure_for_pictures(&mut self) {
+            let mut sampler = AppSampler::new(None);
+            sampler.sample();
+            thread::sleep(Duration::from_secs(1));
+            (self.groups, self.totals) = sampler.sample();
+            self.samples = 2;
+        }
+
+        pub fn ask_for_pictures(&mut self, key: &str) {
+            let g = self.groups.iter().find(|g| g.key == key).unwrap();
+            let piece = Some(Piece::new(&g.procs[0], g));
+            self.confirm = Some(Confirm { key: key.into(), name: g.name.clone(), force: true, piece });
+        }
+
+        pub fn cancel_for_pictures(&mut self) {
+            self.confirm = None;
+        }
+
+        pub fn forget_icons_for_pictures(&mut self) {
+            self.textures.clear();
+        }
+
+        pub fn open_for_pictures(&mut self, key: &str) {
+            self.expanded.insert(key.into());
+        }
+    }
 
     #[test]
     fn memory_reads_naturally() {
@@ -732,7 +791,7 @@ mod tests {
 
     #[test]
     fn columns_fit_the_smallest_and_a_wide_window() {
-        for width in [760.0, 860.0, 1900.0] {
+        for width in [750.0, 860.0, 1900.0] {
             let c = columns(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 46.0)));
             assert!(c.name_right >= 240.0, "room for the name at {width}");
             assert!(c.cells.windows(2).all(|w| w[0].right() <= w[1].left() + 0.01));
@@ -789,7 +848,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.set_width(760.0);
                 for (closing, force) in [(false, false), (true, false), (false, true)] {
-                    let st = RowState { open: true, closing, force, ready: true, mem_total: 1, icon: None };
+                    let st = RowState { open: true, closing, force, look: Look::WINDOWS, ready: true, mem_total: 1, icon: None };
                     app_row(ui, &group, &st);
                     process_list(ui, &group, &st, force, &HashSet::new());
                 }

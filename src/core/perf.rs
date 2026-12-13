@@ -11,11 +11,19 @@ const MB: f64 = 1024.0 * 1024.0;
 #[derive(Debug, Clone, Default)]
 pub struct Details {
     pub cpu_name: String,
+    pub cpu_base_ghz: f32,
+    pub cpu_sockets: usize,
+    pub cpu_cores: usize,
     pub cpu_threads: usize,
+    /// Bytes of L1, L2 and L3 cache.
+    pub cpu_cache: [u64; 3],
+    pub virtualization: bool,
     pub ram_sticks: usize,
     pub ram_speed: u32,
     pub ram_kind: String,
+    pub ram_form: &'static str,
     pub gpu_driver: String,
+    pub gpu_driver_date: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -36,7 +44,11 @@ pub struct Memory {
     pub total: u64,
     pub committed: u64,
     pub commit_limit: u64,
-    pub cached: u64,
+    /// Recently used data, kept ready but given up as soon as a program needs the room.
+    pub standby: u64,
+    /// Waiting to be written to disk.
+    pub modified: u64,
+    pub free: u64,
     pub paged_pool: u64,
     pub nonpaged_pool: u64,
 }
@@ -142,10 +154,22 @@ pub fn gib(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / (MB * 1024.0))
 }
 
+/// "4.5/16.0 GB"
+pub fn gib_of(used: u64, total: u64) -> String {
+    format!("{:.1}/{}", used as f64 / (MB * 1024.0), gib(total))
+}
+
+/// "11-28-2026" -> "28 Nov 2026"; anything else stays as it is.
+fn readable_date(date: &str) -> String {
+    chrono::NaiveDate::parse_from_str(date, "%m-%d-%Y").map_or(date.to_string(), |d| d.format("%-d %b %Y").to_string())
+}
+
 pub fn mib(bytes: u64) -> String {
     format!("{:.0} MB", bytes as f64 / MB)
 }
 
+#[cfg(all(windows, test))]
+pub use win::Sampler;
 #[cfg(windows)]
 pub use win::start;
 
@@ -166,7 +190,8 @@ mod win {
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
-    use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+    use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, GetTickCount64};
+    use windows_sys::Win32::System::Threading::IsProcessorFeaturePresent;
 
     /// A disk opened without any right to read or change what is on it: only questions about the disk.
     struct DiskHandle(HANDLE);
@@ -306,25 +331,139 @@ mod win {
         out
     }
 
+    fn base_mhz() -> u32 {
+        use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let (mut mhz, mut size) = (0u32, 4u32);
+        unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                wide(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0").as_ptr(),
+                wide("~MHz").as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&mut mhz as *mut u32).cast(),
+                &mut size,
+            );
+        }
+        // Windows reports 3418 for a 3.4 GHz processor
+        (mhz + 50) / 100 * 100
+    }
+
+    /// Sockets, cores and cache sizes.
+    fn processor_layout() -> (usize, usize, [u64; 3]) {
+        const ALL: i32 = 0xFFFF;
+        let mut len = 0u32;
+        unsafe { GetLogicalProcessorInformationEx(ALL, std::ptr::null_mut(), &mut len) };
+        let mut buf = vec![0u64; len as usize / 8 + 1];
+        let (mut sockets, mut cores, mut cache) = (0, 0, [0u64; 3]);
+        if len == 0 || unsafe { GetLogicalProcessorInformationEx(ALL, buf.as_mut_ptr().cast(), &mut len) } == 0 {
+            return (sockets, cores, cache);
+        }
+        let bytes: Vec<u8> = buf.iter().flat_map(|v| v.to_le_bytes()).take(len as usize).collect();
+        let u32_at = |at: usize| bytes.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+        let mut at = 0;
+        while at + 16 <= bytes.len() {
+            match u32_at(at) {
+                0 => cores += 1,
+                2 => {
+                    if let Some(sum) = cache.get_mut((bytes[at + 8] as usize).wrapping_sub(1)) {
+                        *sum += u32_at(at + 12) as u64;
+                    }
+                }
+                3 => sockets += 1,
+                _ => {}
+            }
+            match u32_at(at + 4) as usize {
+                0 => break,
+                size => at += size,
+            }
+        }
+        (sockets, cores, cache)
+    }
+
+    /// (name, own memory, shared memory) of the biggest real graphics card, as DirectX reports it.
+    fn graphics_card() -> Option<(String, u64, u64)> {
+        use std::ffi::c_void;
+        type Obj = *mut *const [*const c_void; 16];
+        const FACTORY1: windows_sys::core::GUID = windows_sys::core::GUID::from_u128(0x770aae78_f26f_4dba_a829_253c83d1b387);
+        let system = std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into());
+        unsafe {
+            let lib = libloading::Library::new(format!(r"{system}\System32\dxgi.dll")).ok()?;
+            type Create = unsafe extern "system" fn(*const windows_sys::core::GUID, *mut Obj) -> i32;
+            let create: libloading::Symbol<Create> = lib.get(b"CreateDXGIFactory1\0").ok()?;
+            let mut factory: Obj = std::ptr::null_mut();
+            if create(&FACTORY1, &mut factory) < 0 || factory.is_null() {
+                return None;
+            }
+            type Enum = unsafe extern "system" fn(Obj, u32, *mut Obj) -> i32;
+            type Desc = unsafe extern "system" fn(Obj, *mut [u64; 39]) -> i32;
+            type Release = unsafe extern "system" fn(Obj) -> u32;
+            let method = |o: Obj, i: usize| (**o)[i];
+            let mut best: Option<(String, u64, u64)> = None;
+            for i in 0..8 {
+                let mut card: Obj = std::ptr::null_mut();
+                if std::mem::transmute::<*const c_void, Enum>(method(factory, 12))(factory, i, &mut card) < 0 || card.is_null() {
+                    break;
+                }
+                // Name: 256 bytes, four numbers, then the memory sizes at byte 272, 280 and 288; flags at 304
+                let mut d = [0u64; 39];
+                let ok = std::mem::transmute::<*const c_void, Desc>(method(card, 10))(card, &mut d) >= 0;
+                std::mem::transmute::<*const c_void, Release>(method(card, 2))(card);
+                let software = d[38] & 2 != 0;
+                if ok && !software && best.as_ref().is_none_or(|b| d[34] > b.1) {
+                    let name = std::slice::from_raw_parts(d.as_ptr().cast::<u16>(), 128);
+                    best = Some((text(name), d[34], d[36]));
+                }
+            }
+            std::mem::transmute::<*const c_void, Release>(method(factory, 2))(factory);
+            best
+        }
+    }
+
+    fn virtualization_on() -> bool {
+        // While Windows' own hypervisor uses it, the first flag (PF_VIRT_FIRMWARE_ENABLED) reads as off
+        #[cfg(target_arch = "x86_64")]
+        #[allow(unused_unsafe)]
+        let in_use = unsafe { std::arch::x86_64::__cpuid(1) }.ecx & (1 << 31) != 0;
+        #[cfg(not(target_arch = "x86_64"))]
+        let in_use = false;
+        in_use || unsafe { IsProcessorFeaturePresent(21) } != 0
+    }
+
     fn details() -> Details {
         let id = win_sys::read_system_identity();
         let class = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000";
         let driver = |v| win_sys::read_reg_string(class, v).unwrap_or_default();
+        let (cpu_sockets, cpu_cores, cpu_cache) = processor_layout();
         Details {
             cpu_name: id.cpu_name.trim().to_string(),
+            cpu_base_ghz: base_mhz() as f32 / 1000.0,
+            cpu_sockets,
+            cpu_cores,
+            cpu_cache,
+            virtualization: virtualization_on(),
             cpu_threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
             ram_sticks: id.ram_sticks.len(),
             ram_speed: id.ram_sticks.first().map_or(0, |s| s.speed_mts),
             ram_kind: id.ram_sticks.first().map_or(String::new(), |s| s.memory_type.clone()),
-            gpu_driver: format!("{} ({})", driver("DriverVersion"), driver("DriverDate")),
+            ram_form: match id.ram_sticks.first() {
+                Some(s) if s.is_sodimm => "SODIMM",
+                Some(_) => "DIMM",
+                None => "",
+            },
+            gpu_driver: driver("DriverVersion"),
+            gpu_driver_date: readable_date(&driver("DriverDate")),
         }
     }
 
     pub struct Sampler {
         details: Arc<Details>,
         pdh: Option<Pdh>,
-        /// cpu use, cpu speed %, cpu base MHz, disk idle, read, write, response, gpu engines, dedicated, shared
-        counters: [isize; 10],
+        /// cpu use, cpu speed %, cpu base MHz, disk idle, read, write, response, gpu engines, dedicated, shared,
+        /// modified memory, free memory
+        counters: [isize; 12],
+        card: Option<(String, u64, u64)>,
         pawn: Option<PawnIo>,
         nvidia: Option<NvidiaMonitor>,
         disks: HashMap<u32, (DiskHandle, DiskInfo, Option<f32>)>,
@@ -336,7 +475,7 @@ mod win {
     impl Sampler {
         pub fn new() -> Self {
             let pdh = Pdh::open();
-            let counters = pdh.as_ref().map_or([0; 10], |p| {
+            let counters = pdh.as_ref().map_or([0; 12], |p| {
                 [
                     r"\Processor Information(*)\% Processor Time",
                     r"\Processor Information(*)\% Processor Performance",
@@ -348,6 +487,8 @@ mod win {
                     GPU_ENGINES,
                     r"\GPU Adapter Memory(*)\Dedicated Usage",
                     r"\GPU Adapter Memory(*)\Shared Usage",
+                    r"\Memory\Modified Page List Bytes",
+                    r"\Memory\Free & Zero Page List Bytes",
                 ]
                 .map(|path| p.add(path))
             });
@@ -365,6 +506,7 @@ mod win {
                 details: Arc::new(details()),
                 pdh,
                 counters,
+                card: graphics_card(),
                 pawn,
                 nvidia,
                 disks: HashMap::new(),
@@ -422,7 +564,7 @@ mod win {
             nets
         }
 
-        fn read_gpu(&self, ram_total: u64) -> Option<Gpu> {
+        fn read_gpu(&self) -> Option<Gpu> {
             let values = self.values(7);
             let engines = engine_types(values.iter().map(|(n, v)| (n.as_str(), *v)));
             // The adapter with the most memory in use is the real card, not Windows' software one
@@ -431,15 +573,16 @@ mod win {
             if nv.is_none() && values.is_empty() {
                 return None;
             }
+            let card = self.card.as_ref();
             let bytes = |mb: Option<f32>| mb.map(|m| (m as f64 * MB) as u64);
             Some(Gpu {
-                name: nv.as_ref().map_or("Graphics card".into(), |n| n.name.clone()),
+                name: nv.as_ref().map(|n| n.name.clone()).or(card.map(|c| c.0.clone())).unwrap_or("Graphics card".into()),
                 pct: engines.iter().copied().fold(0.0, f32::max),
                 engines,
                 dedicated: most(8),
-                dedicated_total: nv.as_ref().and_then(|n| bytes(n.vram_total_mb)).unwrap_or(0),
+                dedicated_total: nv.as_ref().and_then(|n| bytes(n.vram_total_mb)).or(card.map(|c| c.1)).unwrap_or(0),
                 shared: most(9),
-                shared_total: ram_total / 2,
+                shared_total: card.map_or(0, |c| c.2),
                 temp: nv.as_ref().and_then(|n| n.temp_c),
                 power_w: nv.as_ref().and_then(|n| n.power_w),
             })
@@ -465,12 +608,17 @@ mod win {
                 handles: p.HandleCount,
                 uptime_secs: unsafe { GetTickCount64() } / 1000,
             };
+            // One unnamed instance
+            let single = |i| self.values(i).first().map_or(0, |(_, v)| *v as u64);
+            let free = single(11).min(bytes(p.PhysicalAvailable));
             let memory = Memory {
                 used: bytes(p.PhysicalTotal.saturating_sub(p.PhysicalAvailable)),
                 total: bytes(p.PhysicalTotal),
                 committed: bytes(p.CommitTotal),
                 commit_limit: bytes(p.CommitLimit),
-                cached: bytes(p.SystemCache),
+                standby: bytes(p.PhysicalAvailable) - free,
+                modified: single(10),
+                free,
                 paged_pool: bytes(p.KernelPaged),
                 nonpaged_pool: bytes(p.KernelNonpaged),
             };
@@ -478,7 +626,7 @@ mod win {
                 details: Arc::clone(&self.details),
                 disks: self.read_disks(),
                 nets: self.read_nets(seconds),
-                gpu: self.read_gpu(memory.total),
+                gpu: self.read_gpu(),
                 cpu,
                 memory,
             };
@@ -532,6 +680,12 @@ mod tests {
             ("pid_2_luid_0x0_0x1_phys_0_eng_4_engtype_VideoDecode", 7.0),
         ];
         assert_eq!(engine_types(v.into_iter()), [25.0, 0.0, 0.0, 7.0]);
+    }
+
+    #[test]
+    fn driver_dates_are_readable() {
+        assert_eq!(readable_date("11-28-2026"), "28 Nov 2026");
+        assert_eq!(readable_date(""), "");
     }
 
     #[test]
