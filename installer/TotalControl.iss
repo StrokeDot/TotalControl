@@ -2,7 +2,7 @@
 ; Written by: HENRY IV · Date: 2026-11-29
 
 #define AppName "Total Control"
-#define AppVersion "0.12.0"
+#define AppVersion "0.12.1"
 #define AppPublisher "StrokeDot"
 #define AppURL "https://github.com/StrokeDot/TotalControl"
 #define AppExeName "TotalControl.exe"

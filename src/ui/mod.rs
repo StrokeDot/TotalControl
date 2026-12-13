@@ -1545,7 +1545,7 @@ impl TotalControlApp {
                 full_in_games: self.config.cpu_full_in_games,
                 game: crate::core::cpu_speed::status().game,
             };
-            if let Some((cool, full_in_games)) = cpu_speed_switch(ui, shown) {
+            if let Some((cool, full_in_games)) = cpu_speed_switch(ui, shown, !self.config.low_gpu_mode) {
                 (self.config.cpu_cool, self.config.cpu_full_in_games) = (cool, full_in_games);
                 self.mark_dirty();
             }
@@ -1554,8 +1554,47 @@ impl TotalControlApp {
 }
 
 /// Clamps a custom Dashboard fan slider value safely (AIO pump is floored at 65% so it never stalls).
+/// Paints the switch at any moment of its way: `t` runs from 0 (Cool) to 1 (Full speed).
+/// `hover`: how strongly the pointer lights up each side, 0 to 1.
+fn paint_speed_switch(p: &egui::Painter, track: egui::Rect, t: f32, hover: [f32; 2]) {
+    use egui::{Align2, FontId, Rect, Shape, StrokeKind, pos2};
+    let color = theme::lerp_color(theme::NEON_CYAN, theme::NEON_PURPLE, t);
+    // Strongest halfway, gone at both ends
+    let moving = (t * std::f32::consts::PI).sin().max(0.0);
+    p.rect(track, CornerRadius::same(9), theme::CARD_BG, Stroke::new(1.0_f32, theme::BORDER_SUBTLE), StrokeKind::Inside);
+
+    let half = track.width() / 2.0;
+    let stretch = 9.0 * moving;
+    let left = track.left() + half * t;
+    let pill = Rect::from_min_max(pos2(left, track.top()), pos2(left + half, track.bottom())).shrink(3.0);
+    let pill = pill.expand2(vec2(stretch, 0.0)).intersect(track.shrink(3.0));
+    for (grow, strength) in [(5.0, 0.05), (3.0, 0.09), (1.5, 0.14)] {
+        let glow = color.gamma_multiply(strength * (1.0 + 2.2 * moving));
+        p.rect_filled(pill.expand(grow), CornerRadius::same(7 + grow as u8), glow);
+    }
+    let fill = theme::lerp_color(theme::CARD_BG, color, 0.26 + 0.2 * moving);
+    p.rect(pill, CornerRadius::same(7), fill, Stroke::new(1.2_f32, color), StrokeKind::Inside);
+
+    // Speed lines that trail inside the pill on its way
+    if moving > 0.02 {
+        let inside = p.with_clip_rect(pill.shrink(2.0));
+        for (i, y) in [0.28, 0.5, 0.72].into_iter().enumerate() {
+            let y = pill.top() + pill.height() * y;
+            let x = pill.left() + pill.width() * (0.12 + 0.2 * i as f32 + 0.45 * t);
+            let line = [pos2(x - 16.0 * moving, y), pos2(x + 6.0, y)];
+            inside.add(Shape::line_segment(line, Stroke::new(1.3_f32, Color32::WHITE.gamma_multiply(0.28 * moving))));
+        }
+    }
+    for (i, (label, chosen)) in [("Cool", 1.0 - t), ("Full speed", t)].into_iter().enumerate() {
+        let at = pos2(track.left() + half * (i as f32 + 0.5), track.center().y);
+        let text = theme::lerp_color(theme::TEXT_SECONDARY, theme::TEXT_PRIMARY, chosen.max(hover[i]));
+        p.text(at, Align2::CENTER_CENTER, label, FontId::proportional(12.5), text);
+    }
+}
+
 /// Cool or Full speed, always in view at the bottom of the sidebar. Returns the new choice.
-fn cpu_speed_switch(ui: &mut egui::Ui, now: crate::core::cpu_speed::Status) -> Option<(bool, bool)> {
+/// `animate`: false in Lite Mode, where the switch jumps as before.
+fn cpu_speed_switch(ui: &mut egui::Ui, now: crate::core::cpu_speed::Status, animate: bool) -> Option<(bool, bool)> {
     use egui::{Align2, FontId, Sense, pos2};
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 94.0), Sense::hover());
     let p = ui.painter().clone();
@@ -1564,41 +1603,46 @@ fn cpu_speed_switch(ui: &mut egui::Ui, now: crate::core::cpu_speed::Status) -> O
 
     let mut choice = None;
     let track = egui::Rect::from_min_size(pos2(rect.left(), rect.top() + 21.0), vec2(rect.width(), 32.0));
-    p.rect(track, CornerRadius::same(9), theme::CARD_BG, Stroke::new(1.0_f32, theme::BORDER_SUBTLE), egui::StrokeKind::Inside);
     let half = vec2(track.width() / 2.0, track.height());
+    let seconds = |s: f32| if animate { s } else { 0.0 };
+    let mut hover = [0.0; 2];
     let sides = [
-        (true, "Cool", theme::NEON_CYAN, "Top speed 4.5 GHz: much less heat and fan noise. For everyday use."),
-        (false, "Full speed", theme::NEON_PURPLE, "No limit: fastest, but hotter and louder."),
+        (true, "Top speed 4.5 GHz: much less heat and fan noise. For everyday use."),
+        (false, "No limit: fastest, but hotter and louder."),
     ];
-    for (i, (cool, label, color, help)) in sides.into_iter().enumerate() {
+    for (i, (cool, help)) in sides.into_iter().enumerate() {
         let at = egui::Rect::from_min_size(track.min + vec2(half.x * i as f32, 0.0), half);
         let resp = ui.interact(at, ui.id().with(("cpu_speed", i)), Sense::click());
-        let chosen = now.cool == cool;
-        if chosen {
-            let fill = color.gamma_multiply(0.24);
-            p.rect(at.shrink(3.0), CornerRadius::same(7), fill, Stroke::new(1.0_f32, color), egui::StrokeKind::Inside);
-        }
-        let text = if chosen || resp.hovered() { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY };
-        p.text(at.center(), Align2::CENTER_CENTER, label, font(12.5), text);
-        if resp.clicked() && !chosen {
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        hover[i] = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), seconds(0.12));
+        if resp.clicked() && now.cool != cool {
             choice = Some((cool, now.full_in_games));
         }
         resp.on_hover_text(help);
     }
+    let goal = if now.cool { 0.0 } else { 1.0 };
+    let t = ui.ctx().animate_value_with_time(ui.id().with("cpu_speed_pill"), goal, seconds(0.34));
+    // Starts and stops softly
+    let t = t * t * (3.0 - 2.0 * t);
+    paint_speed_switch(&p, track, t, hover);
 
     let row = egui::Rect::from_min_max(pos2(rect.left(), track.bottom() + 7.0), rect.max);
     if !now.cool {
-        p.text(pos2(row.left(), row.top() + 10.0), Align2::LEFT_CENTER, "No limit", font(11.5), theme::TEXT_MUTED);
+        let color = theme::TEXT_MUTED.gamma_multiply(t);
+        p.text(pos2(row.left(), row.top() + 10.0), Align2::LEFT_CENTER, "No limit", font(11.5), color);
         return choice;
     }
     let mut line = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::top_down(egui::Align::LEFT)));
+    line.multiply_opacity(1.0 - t);
     line.spacing_mut().item_spacing.y = 1.0;
     let mut games = now.full_in_games;
     let text = RichText::new("Full speed in games").size(11.5).color(theme::TEXT_SECONDARY);
     if line.checkbox(&mut games, text).on_hover_text("Unlocks by itself while a game is in front.").changed() {
         choice = Some((now.cool, games));
     }
-    if now.game {
+    let game = line.ctx().animate_bool_with_time(line.id().with("game"), now.game, seconds(0.4));
+    if game > 0.0 {
+        line.multiply_opacity(game);
         line.label(RichText::new("Game on: full speed now").size(11.0).color(theme::NEON_GREEN));
     }
     choice
@@ -1785,12 +1829,23 @@ mod tests {
         let file = std::path::PathBuf::from(std::env::var("TC_SHOTS").unwrap()).join("switch.png");
         let ctx = egui::Context::default();
         theme::apply_theme(&ctx);
-        snapshot::save(&ctx, &mut Default::default(), &file, vec2(192.0, 340.0), 3.0, None, |ctx| {
+        let mut textures = Default::default();
+        snapshot::save(&ctx, &mut textures, &file, vec2(192.0, 340.0), 3.0, None, |ctx| {
             let frame = egui::Frame::NONE.fill(theme::BG_SIDEBAR).inner_margin(Margin::symmetric(10, 10));
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
                 for (i, (cool, game)) in [(true, false), (true, true), (false, false)].into_iter().enumerate() {
-                    ui.push_id(i, |ui| cpu_speed_switch(ui, Status { cool, full_in_games: true, game }));
+                    ui.push_id(i, |ui| cpu_speed_switch(ui, Status { cool, full_in_games: true, game }, true));
                     ui.add_space(14.0);
+                }
+            });
+        });
+        // The glide, frame by frame
+        let file = file.with_file_name("glide.png");
+        snapshot::save(&ctx, &mut textures, &file, vec2(192.0, 350.0), 3.0, None, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE.fill(theme::BG_SIDEBAR)).show(ctx, |ui| {
+                for i in 0..8 {
+                    let track = egui::Rect::from_min_size(egui::pos2(10.0, 8.0 + 42.0 * i as f32), vec2(172.0, 32.0));
+                    paint_speed_switch(ui.painter(), track, i as f32 / 7.0, [0.0; 2]);
                 }
             });
         });
