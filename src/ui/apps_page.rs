@@ -278,6 +278,18 @@ impl Figures {
         Self { cpu: p.cpu_pct, mem: p.mem_bytes, disk: p.disk_rate, net: p.net_rate, gpu: busiest_engine(p.gpu.iter()) }
     }
 
+    fn together(groups: &[&AppGroup]) -> Self {
+        // "Not available" stays so only when no app has the figure
+        let add = |of: fn(&AppGroup) -> Option<f64>| groups.iter().filter_map(|g| of(g)).reduce(|a, b| a + b);
+        Self {
+            cpu: groups.iter().map(|g| g.cpu_pct).sum(),
+            mem: groups.iter().map(|g| g.mem_bytes).sum(),
+            disk: add(|g| g.disk_rate),
+            net: add(|g| g.net_rate),
+            gpu: groups.iter().map(|g| g.gpu_pct).sum::<f32>().min(100.0),
+        }
+    }
+
     /// Text and how heavy the use is (0 to 1), in the order of `COLUMNS`.
     fn cells(&self, mem_total: u64, ready: bool) -> [(String, f32); 5] {
         let wait = |text: String| if ready { text } else { "...".into() };
@@ -393,6 +405,8 @@ impl AppsPage {
         let percent = |p: Option<f32>| if !ready { "...".into() } else { p.map_or("–".into(), |p| format!("{p:.0}%")) };
         let mem = if t.mem_total == 0 { "...".into() } else { format!("{:.0}%", t.mem_used as f64 * 100.0 / t.mem_total as f64) };
         let net = if ready { format_network(t.net_rate) } else { "...".into() };
+        let mem_label = if t.mem_total == 0 { "Memory".into() } else { format!("RAM {mem}") };
+        let mem = if t.mem_total == 0 { mem } else { format_memory(t.mem_used) };
         let values = [percent(Some(t.cpu_pct)), mem, percent(t.disk_pct), net, percent(t.gpu_pct)];
         let p = ui.painter().clone();
         let mut clicked = None;
@@ -423,9 +437,10 @@ impl AppsPage {
                 chevron(&p, pos2(cell.left() + 14.0, cell.top() + 19.0), true, look.accent);
             }
             let x = cell.right() - 10.0;
-            let size = if *by == SortBy::Network { 14.0 } else { 18.0 };
+            let size = if matches!(by, SortBy::Network | SortBy::Memory) { 14.0 } else { 18.0 };
             p.text(pos2(x, cell.top() + 19.0), Align2::RIGHT_CENTER, value, FontId::proportional(size), look.text);
             let col = if chosen { look.text } else { look.text_soft };
+            let label = if *by == SortBy::Memory { &mem_label } else { *label };
             p.text(pos2(x, rect.bottom() - 15.0), Align2::RIGHT_CENTER, label, FontId::proportional(12.5), col);
         }
         p.vline(cols.button.left(), rect.y_range(), Stroke::new(1.0_f32, look.line));
@@ -498,7 +513,7 @@ impl AppsPage {
             sort_groups(groups, page.sort);
             let folds = i == 2;
             let shown = !folds || show_background || searching;
-            if section_title(ui, look, title, groups, folds.then_some(shown)) {
+            if section_title(ui, look, title, groups, folds.then_some(shown), ready) {
                 show_background = !show_background;
             }
             if shown {
@@ -542,8 +557,8 @@ fn section(g: &AppGroup) -> usize {
     }
 }
 
-/// "Apps (12)". With `open`, the section folds; returns true when clicked.
-fn section_title(ui: &mut Ui, look: Look, title: &str, groups: &[&AppGroup], open: Option<bool>) -> bool {
+/// "Apps (12)" and what they use together in every column. With `open`, the section folds; returns true when clicked.
+fn section_title(ui: &mut Ui, look: Look, title: &str, groups: &[&AppGroup], open: Option<bool>, ready: bool) -> bool {
     let sense = if open.is_some() { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), sense);
     let p = ui.painter();
@@ -554,8 +569,10 @@ fn section_title(ui: &mut Ui, look: Look, title: &str, groups: &[&AppGroup], ope
     let title = p.text(pos2(rect.left() + 12.0, y), Align2::LEFT_CENTER, format!("{title} ({})", groups.len()), FontId::proportional(14.5), look.text);
     if let Some(open) = open {
         chevron(p, pos2(title.right() + 14.0, y), open, look.text_soft);
-        let sum: u64 = groups.iter().map(|g| g.mem_bytes).sum();
-        p.text(pos2(title.right() + 30.0, y), Align2::LEFT_CENTER, format_memory(sum), FontId::proportional(12.5), look.text_faint);
+    }
+    let cols = columns(rect);
+    for ((text, _), cell) in Figures::together(groups).cells(1, ready).into_iter().zip(cols.cells) {
+        p.text(pos2(cell.right() - 10.0, y), Align2::RIGHT_CENTER, text, FontId::proportional(14.5), look.accent);
     }
     resp.clicked()
 }
@@ -565,7 +582,7 @@ fn memory_outside_programs(ui: &mut Ui, look: Look, t: &PcTotals, programs: u64)
     let rest = t.mem_used.saturating_sub(programs);
     let windows = t.mem_windows.min(rest);
     let lines = [
-        ("All programs above, together", programs),
+        ("Apps, background processes and services", programs),
         ("Windows' core and drivers", windows),
         ("Shared memory and bookkeeping", rest - windows),
         ("Memory in use", t.mem_used),

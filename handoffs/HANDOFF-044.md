@@ -6,6 +6,7 @@ Date: 2026-12-13 · Written by: HENRY II · Previous: HANDOFF-043
 ## What I did (version 0.12.0)
 - **Processor speed switch** (`src/core/cpu_speed.rs`): Cool = fast cores limited to 4.5 GHz; Full speed = no limit. At the bottom of the sidebar and in the tray menu.
 - **Full speed in games** (on by default): unlocks while a game is in front, and goes back to Cool 60 s after leaving it. A game is a program on Windows' Game Bar list (`HKCU\System\GameConfigStore`) or in a `steamapps\common` folder; Wallpaper Engine is left out.
+- **Totals**: every section title shows what its apps use together, in all five columns; the heading shows memory in GB and percent. The graphics total is a sum capped at 100%, so it can differ a little from the heading.
 - **Where the memory goes**: lines under the process list that add up to the total in use.
 
 ## How it works
@@ -23,6 +24,9 @@ Date: 2026-12-13 · Written by: HENRY II · Previous: HANDOFF-043
 
 ## Security
 - Reads the game list and the path of the program in front; neither is logged or sent. The log only says that a game is in front.
+
+## Own use of the processor (corrects HANDOFF-102 in the PC handoffs)
+- Minimized: about 0%. Dashboard open and animating: about 3% processor and 5% graphics (owner's screenshot). The 0.4% measured before was without those animations. Lite mode in Settings turns them down; not changed.
 
 ## Next steps
 1. Owner closes Total Control, then install. 2. Owner tries a game. 3. Cooler check still open (PC HANDOFF-102).
