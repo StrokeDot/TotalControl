@@ -38,6 +38,7 @@ struct Confirm {
     key: String,
     name: String,
     force: bool,
+    background_only: bool,
     /// Set when only this piece of the app is to be ended.
     piece: Option<Piece>,
 }
@@ -180,7 +181,7 @@ impl AppsPage {
                 }
                 (CloseOutcome::StillRunning(_), None) => {
                     self.stubborn.insert(key);
-                    format!("{name} is still running. It may be asking you to save, or it stays in the tray. You can use Force close.")
+                    format!("{name} is still running. A window may be asking you to save, or Windows refused to close it. You can use Force close.")
                 }
                 (CloseOutcome::Refused, _) => format!("{name} is protected and was not closed."),
             });
@@ -353,7 +354,7 @@ enum RowAction {
     Toggle,
     ShowAll,
     AskEnd(Piece),
-    AskClose { force: bool },
+    AskClose { force: bool, background_only: bool },
 }
 
 pub fn render_apps_page(app: &mut TotalControlApp, ui: &mut Ui) {
@@ -535,8 +536,10 @@ impl AppsPage {
                 RowAction::ShowAll => {
                     page.show_all.insert(key);
                 }
-                RowAction::AskClose { force } => page.confirm = Some(Confirm { key, name, force, piece: None }),
-                RowAction::AskEnd(p) => page.confirm = Some(Confirm { key, name, force: true, piece: Some(p) }),
+                RowAction::AskClose { force, background_only } => {
+                    page.confirm = Some(Confirm { key, name, force, background_only, piece: None });
+                }
+                RowAction::AskEnd(p) => page.confirm = Some(Confirm { key, name, force: true, background_only: false, piece: Some(p) }),
             }
         }
     }
@@ -669,8 +672,9 @@ fn app_row(ui: &mut Ui, g: &AppGroup, st: &RowState) -> Option<RowAction> {
         p.text(button.center(), Align2::CENTER_CENTER, "Closing...", FontId::proportional(12.0), look.text_faint);
     } else if g.can_close {
         let (label, color) = if st.force { ("Force close", NEON_RED) } else { ("Close app", look.text_soft) };
+        let background_only = !g.procs.iter().any(|p| p.has_window);
         if row_button(ui, look, button, ui.id().with(("tc_close", &g.key)), label, color, hovered) {
-            action = Some(RowAction::AskClose { force: st.force });
+            action = Some(RowAction::AskClose { force: st.force, background_only });
         }
     } else {
         let label = if g.background { "Service" } else { "Protected" };
@@ -758,13 +762,19 @@ fn confirm_dialog(page: &mut AppsPage, ctx: &egui::Context) {
     } else if c.force {
         (
             format!("Force close {}?", c.name),
-            "It ends immediately. Anything you have not saved in it is lost.".to_string(),
+            "It ends immediately, including any background processes. Anything you have not saved in it is lost.".to_string(),
             "Force close",
+        )
+    } else if c.background_only {
+        (
+            format!("Close {}?", c.name),
+            "This app has no open window. Confirming will close all of its background processes immediately. Anything you have not saved in it is lost.".to_string(),
+            "Close app",
         )
     } else {
         (
             format!("Close {}?", c.name),
-            "All its windows are asked to close, the same as clicking X. Save your work first.".to_string(),
+            "Closes all windows of this app, including any background processes it leaves behind. Save your work first.".to_string(),
             "Close app",
         )
     };
@@ -803,7 +813,7 @@ mod tests {
         pub fn ask_for_pictures(&mut self, key: &str) {
             let g = self.groups.iter().find(|g| g.key == key).unwrap();
             let piece = Some(Piece::new(&g.procs[0], g));
-            self.confirm = Some(Confirm { key: key.into(), name: g.name.clone(), force: true, piece });
+            self.confirm = Some(Confirm { key: key.into(), name: g.name.clone(), force: true, background_only: false, piece });
         }
 
         pub fn cancel_for_pictures(&mut self) {

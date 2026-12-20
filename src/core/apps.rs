@@ -501,45 +501,106 @@ fn current_members(key: &str) -> Result<Vec<ProcInfo>, CloseOutcome> {
     }
 }
 
-fn wait_until_closed(key: &str, limit: Duration) -> CloseOutcome {
-    let start = Instant::now();
-    loop {
-        let left = match current_members(key) {
-            Ok(m) if !m.is_empty() => m.len(),
+const CLOSE_POLL: Duration = Duration::from_millis(250);
+const CLOSE_WINDOW_WAIT: Duration = Duration::from_secs(8);
+const BACKGROUND_GRACE: Duration = Duration::from_millis(1500);
+const TERMINATE_POLL: Duration = Duration::from_millis(200);
+const TERMINATE_PASS_WAIT: Duration = Duration::from_secs(2);
+const TERMINATE_PASSES: usize = 2;
+
+fn terminate_all_with(
+    mut members: impl FnMut() -> Result<Vec<ProcInfo>, CloseOutcome>,
+    mut terminate_one: impl FnMut(u32, u64) -> bool,
+    mut sleep: impl FnMut(Duration),
+    mut now: impl FnMut() -> Instant,
+) -> CloseOutcome {
+    for _ in 0..TERMINATE_PASSES {
+        let mut list = match members() {
+            Ok(m) if !m.is_empty() => m,
             Ok(_) => return CloseOutcome::Closed,
             Err(outcome) => return outcome,
         };
-        if start.elapsed() >= limit {
-            return CloseOutcome::StillRunning(left);
+        list.sort_by_key(|p| p.created);
+        for p in &list {
+            terminate_one(p.pid, p.created);
         }
-        std::thread::sleep(Duration::from_millis(400));
+        let pass_start = now();
+        loop {
+            match members() {
+                Ok(m) if !m.is_empty() => {}
+                Ok(_) => return CloseOutcome::Closed,
+                Err(outcome) => return outcome,
+            }
+            if now().saturating_duration_since(pass_start) >= TERMINATE_PASS_WAIT {
+                break;
+            }
+            sleep(TERMINATE_POLL);
+        }
+    }
+    match members() {
+        Ok(m) if !m.is_empty() => CloseOutcome::StillRunning(m.len()),
+        Ok(_) => CloseOutcome::Closed,
+        Err(outcome) => outcome,
     }
 }
 
-/// Asks the app to close, the same as clicking X on its windows. Never forces anything.
-pub fn close_app(key: &str) -> CloseOutcome {
-    let members = match current_members(key) {
-        Ok(m) => m,
+fn close_app_with(
+    mut members: impl FnMut() -> Result<Vec<ProcInfo>, CloseOutcome>,
+    mut ask_close: impl FnMut(&HashSet<u32>) -> usize,
+    terminate_one: impl FnMut(u32, u64) -> bool,
+    mut sleep: impl FnMut(Duration),
+    mut now: impl FnMut() -> Instant,
+) -> CloseOutcome {
+    let initial = match members() {
+        Ok(m) if !m.is_empty() => m,
+        Ok(_) => return CloseOutcome::Closed,
         Err(outcome) => return outcome,
     };
-    let pids: HashSet<u32> = members.iter().map(|p| p.pid).collect();
-    if win::ask_windows_to_close(&pids) == 0 {
-        return if pids.is_empty() { CloseOutcome::Closed } else { CloseOutcome::StillRunning(pids.len()) };
+    if !initial.iter().any(|p| p.has_window) {
+        return terminate_all_with(members, terminate_one, sleep, now);
     }
-    wait_until_closed(key, Duration::from_secs(8))
+    let pids: HashSet<u32> = initial.into_iter().map(|p| p.pid).collect();
+    let _ = ask_close(&pids);
+
+    let start = now();
+    let mut windows_gone_at: Option<Instant> = None;
+    loop {
+        let current = match members() {
+            Ok(m) if !m.is_empty() => m,
+            Ok(_) => return CloseOutcome::Closed,
+            Err(outcome) => return outcome,
+        };
+        let tick = now();
+        if !current.iter().any(|p| p.has_window) {
+            let gone_at = *windows_gone_at.get_or_insert(tick);
+            if tick.saturating_duration_since(gone_at) >= BACKGROUND_GRACE {
+                return terminate_all_with(members, terminate_one, sleep, now);
+            }
+        } else {
+            windows_gone_at = None;
+            if tick.saturating_duration_since(start) >= CLOSE_WINDOW_WAIT {
+                return CloseOutcome::StillRunning(current.len());
+            }
+        }
+        sleep(CLOSE_POLL);
+    }
+}
+
+/// Closes the app along with any background processes it leaves behind.
+/// Windowed apps are asked politely first; background-only apps (or ones that hide to tray) are ended after confirmation.
+pub fn close_app(key: &str) -> CloseOutcome {
+    close_app_with(
+        || current_members(key),
+        win::ask_windows_to_close,
+        win::terminate,
+        std::thread::sleep,
+        Instant::now,
+    )
 }
 
 /// Ends every process of the app at once. Only called after a second confirmation.
 pub fn force_close_app(key: &str) -> CloseOutcome {
-    let mut members = match current_members(key) {
-        Ok(m) => m,
-        Err(outcome) => return outcome,
-    };
-    members.sort_by_key(|p| p.created);
-    for p in &members {
-        win::terminate(p.pid, p.created);
-    }
-    wait_until_closed(key, Duration::from_secs(4))
+    terminate_all_with(|| current_members(key), win::terminate, std::thread::sleep, Instant::now)
 }
 
 /// Ends one piece of an app and nothing else. Pieces that depend on it may stop by themselves.
@@ -1071,6 +1132,177 @@ mod tests {
         let g = group_processes(vec![tab, proc(10, 1, OPERA, false)], 1);
         assert_eq!((g[0].procs[0].pid, g[0].procs[0].kind), (10, PieceKind::Main));
         assert_eq!(g[0].procs[1].kind, PieceKind::Page);
+    }
+
+    #[test]
+    fn windowed_app_that_exits_politely_is_never_terminated() {
+        use std::cell::Cell;
+        let clock = Cell::new(Instant::now());
+        let calls = Cell::new(0usize);
+        let asked = Cell::new(0usize);
+        let terminated = Cell::new(0usize);
+        let outcome = close_app_with(
+            || {
+                let n = calls.get();
+                calls.set(n + 1);
+                if n == 0 {
+                    let mut p = proc(10, 1, OPERA, false);
+                    p.has_window = true;
+                    Ok(vec![p])
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+            |pids| {
+                asked.set(pids.len());
+                pids.len()
+            },
+            |_, _| {
+                terminated.set(terminated.get() + 1);
+                true
+            },
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+        );
+        assert_eq!(outcome, CloseOutcome::Closed);
+        assert_eq!(asked.get(), 1);
+        assert_eq!(terminated.get(), 0);
+    }
+
+    #[test]
+    fn windowed_app_that_hides_to_tray_ends_after_grace_period() {
+        use std::cell::{Cell, RefCell};
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let killed = RefCell::new(Vec::new());
+        let gone_once = Cell::new(false);
+        let terminated = Cell::new(false);
+        let outcome = close_app_with(
+            || {
+                if terminated.get() {
+                    return Ok(Vec::new());
+                }
+                let mut p = proc(10, 1, OPERA, false);
+                p.has_window = !gone_once.get();
+                let mut helper = proc(11, 10, OPERA, false);
+                helper.has_window = false;
+                Ok(vec![p, helper])
+            },
+            |_| {
+                gone_once.set(true);
+                1
+            },
+            |pid, _| {
+                killed.borrow_mut().push(pid);
+                terminated.set(true);
+                true
+            },
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+        );
+        assert_eq!(outcome, CloseOutcome::Closed);
+        assert_eq!(*killed.borrow(), vec![10, 11]);
+        assert!(clock.get().duration_since(start) >= BACKGROUND_GRACE);
+        assert!(clock.get().duration_since(start) < BACKGROUND_GRACE + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn window_reappearing_resets_background_grace_timer() {
+        use std::cell::Cell;
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let terminated = Cell::new(0usize);
+        let outcome = close_app_with(
+            || {
+                let elapsed = clock.get().duration_since(start);
+                // Starts with a window, briefly hides it (1.0 s), then pops a Save dialog again before grace expires
+                let mut p = proc(10, 1, OPERA, false);
+                p.has_window = elapsed == Duration::ZERO || elapsed >= Duration::from_millis(1000);
+                Ok(vec![p])
+            },
+            |_| 1,
+            |_, _| {
+                terminated.set(terminated.get() + 1);
+                true
+            },
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+        );
+        assert_eq!(outcome, CloseOutcome::StillRunning(1));
+        assert_eq!(terminated.get(), 0);
+    }
+
+    #[test]
+    fn background_only_app_terminates_without_wm_close() {
+        use std::cell::{Cell, RefCell};
+        let clock = Cell::new(Instant::now());
+        let asked = Cell::new(0usize);
+        let members = RefCell::new(vec![proc(20, 1, DISCORD, false), proc(21, 20, DISCORD, false)]);
+        let outcome = close_app_with(
+            || Ok(members.borrow().clone()),
+            |_| {
+                asked.set(asked.get() + 1);
+                0
+            },
+            |pid, _| {
+                members.borrow_mut().retain(|p| p.pid != pid);
+                true
+            },
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+        );
+        assert_eq!(outcome, CloseOutcome::Closed);
+        assert_eq!(asked.get(), 0);
+        assert!(members.borrow().is_empty());
+    }
+
+    #[test]
+    fn terminate_all_catches_respawned_child_on_second_pass() {
+        use std::cell::{Cell, RefCell};
+        let clock = Cell::new(Instant::now());
+        let members = RefCell::new(vec![proc(30, 1, DISCORD, false)]);
+        let killed = RefCell::new(Vec::new());
+        let respawned = Cell::new(false);
+        let outcome = terminate_all_with(
+            || Ok(members.borrow().clone()),
+            |pid, _| {
+                killed.borrow_mut().push(pid);
+                members.borrow_mut().retain(|p| p.pid != pid);
+                if pid == 30 && !respawned.get() {
+                    respawned.set(true);
+                    members.borrow_mut().push(proc(31, 1, DISCORD, false));
+                }
+                true
+            },
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+        );
+        assert_eq!(outcome, CloseOutcome::Closed);
+        assert_eq!(*killed.borrow(), vec![30, 31]);
+    }
+
+    #[test]
+    fn protected_app_is_refused_without_close_or_terminate() {
+        use std::cell::Cell;
+        let clock = Cell::new(Instant::now());
+        let asked = Cell::new(0usize);
+        let terminated = Cell::new(0usize);
+        let outcome = close_app_with(
+            || Err(CloseOutcome::Refused),
+            |_| {
+                asked.set(asked.get() + 1);
+                0
+            },
+            |_, _| {
+                terminated.set(terminated.get() + 1);
+                false
+            },
+            |d| clock.set(clock.get() + d),
+            || clock.get(),
+        );
+        assert_eq!(outcome, CloseOutcome::Refused);
+        assert_eq!(asked.get(), 0);
+        assert_eq!(terminated.get(), 0);
     }
 
     /// Uses a throwaway program started by this test, nothing else.

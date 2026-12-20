@@ -1637,7 +1637,7 @@ fn cpu_speed_switch(ui: &mut egui::Ui, now: crate::core::cpu_speed::Status, anim
     line.spacing_mut().item_spacing.y = 1.0;
     let mut games = now.full_in_games;
     let text = RichText::new("Full speed in games").size(11.5).color(theme::TEXT_SECONDARY);
-    if line.checkbox(&mut games, text).on_hover_text("Unlocks by itself while a game is in front.").changed() {
+    if line.checkbox(&mut games, text).on_hover_text("Unlocks by itself while a game is in front (GameVault, Steam, and Windows games).").changed() {
         choice = Some((now.cool, games));
     }
     let game = line.ctx().animate_bool_with_time(line.id().with("game"), now.game, seconds(0.4));
