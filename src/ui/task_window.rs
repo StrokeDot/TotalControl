@@ -19,6 +19,7 @@ enum Tab {
     #[default]
     Processes,
     Performance,
+    Vram,
 }
 
 /// The "Run new task" box.
@@ -177,7 +178,7 @@ impl TaskWindow {
     fn update_figures(&mut self, ctx: &egui::Context) {
         self.perf.refresh(ctx);
         // The app list is only measured while it is on screen
-        if self.tab == Tab::Processes {
+        if matches!(self.tab, Tab::Processes | Tab::Vram) {
             if let Some(msg) = self.apps.refresh(ctx) {
                 self.message = Some((msg, Instant::now()));
             }
@@ -191,33 +192,48 @@ impl TaskWindow {
             .show_separator_line(false)
             .frame(egui::Frame::NONE.fill(BG).inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 0 }))
             .show(ctx, |ui| {
-                let processes = self.tab == Tab::Processes;
+                let has_list = matches!(self.tab, Tab::Processes | Tab::Vram);
                 // A fixed height first, so the title, search and button share one center line
                 let row = vec2(ui.available_width(), 32.0);
                 ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.set_min_height(row.y);
                     ui.add_space(4.0);
-                    let name = if processes { "Processes" } else { "Performance" };
+                    let name = match self.tab {
+                        Tab::Processes => "Processes",
+                        Tab::Performance => "Performance",
+                        Tab::Vram => "VRAM",
+                    };
                     ui.label(RichText::new(name).font(look::semibold(15.0)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if command_button(ui, glyph::RUN, "Run new task") {
                             self.run.show_box();
                         }
-                        if processes {
+                        if has_list {
                             self.apps.search_box(ui);
                             ui.label(RichText::new(glyph::SEARCH).font(look::icon(14.0)).color(LOOK.text_faint));
                         }
                     });
                 });
-                if !processes {
-                    let y = ui.min_rect().bottom() + 6.0;
-                    ui.painter().hline(ui.clip_rect().x_range(), y, egui::Stroke::new(1.0_f32, LOOK.line));
-                    ui.add_space(8.0);
-                } else {
-                    ui.add_space(2.0);
-                    // The list below gives up room for its scroll bar; keep the columns lined up with it
-                    let width = ui.available_width() - ui.spacing().scroll.allocated_width();
-                    self.apps.heading(ui, width);
+                match self.tab {
+                    Tab::Processes => {
+                        ui.add_space(2.0);
+                        // The list below gives up room for its scroll bar; keep the columns lined up with it
+                        let width = ui.available_width() - ui.spacing().scroll.allocated_width();
+                        self.apps.heading(ui, width);
+                    }
+                    Tab::Vram => {
+                        ui.add_space(4.0);
+                        let width = ui.available_width() - ui.spacing().scroll.allocated_width();
+                        let gpu = self.perf.latest_gpu().cloned();
+                        self.apps.vram_summary(ui, width, gpu.as_ref());
+                        ui.add_space(4.0);
+                        self.apps.vram_heading(ui, width, gpu.as_ref());
+                    }
+                    Tab::Performance => {
+                        let y = ui.min_rect().bottom() + 6.0;
+                        ui.painter().hline(ui.clip_rect().x_range(), y, egui::Stroke::new(1.0_f32, LOOK.line));
+                        ui.add_space(8.0);
+                    }
                 }
             });
 
@@ -231,6 +247,7 @@ impl TaskWindow {
         let frame = egui::Frame::NONE.fill(BG).inner_margin(Margin::symmetric(12, 0));
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| match self.tab {
             Tab::Processes => self.processes(ui),
+            Tab::Vram => self.vram(ui),
             Tab::Performance => {
                 ui.add_space(4.0);
                 self.perf.show(ui);
@@ -254,7 +271,11 @@ impl TaskWindow {
                 if menu_item(ui, "", small, false, glyph::MENU) {
                     self.menu_small = !small;
                 }
-                let tabs = [(Tab::Processes, "Processes", glyph::PROCESSES), (Tab::Performance, "Performance", glyph::PERFORMANCE)];
+                let tabs = [
+                    (Tab::Processes, "Processes", glyph::PROCESSES),
+                    (Tab::Performance, "Performance", glyph::PERFORMANCE),
+                    (Tab::Vram, "VRAM", glyph::VRAM),
+                ];
                 for (tab, name, icon) in tabs {
                     if menu_item(ui, name, small, self.tab == tab, icon) {
                         self.tab = tab;
@@ -271,6 +292,24 @@ impl TaskWindow {
                 self.apps.rows(ui);
                 ui.add_space(8.0);
                 let help = "Click an app to see the pieces inside it and end just one. Click a heading to sort.";
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new(help).size(12.0).color(LOOK.text_faint));
+                });
+                ui.add_space(10.0);
+            });
+    }
+
+    fn vram(&mut self, ui: &mut Ui) {
+        let gpu = self.perf.latest_gpu().cloned();
+        egui::ScrollArea::vertical()
+            .id_salt("tasks_vram_scroll")
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(ui, |ui| {
+                self.apps.vram_rows(ui, gpu.as_ref());
+                ui.add_space(8.0);
+                let help = "Click an app to see which pieces hold VRAM and end just one. Click a heading to sort.";
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
                     ui.label(RichText::new(help).size(12.0).color(LOOK.text_faint));
@@ -338,7 +377,7 @@ mod tests {
         w.run.error = Some("Windows cannot find it.".into());
         let ctx = egui::Context::default();
         look::apply(&ctx);
-        for (small, tab) in [(false, Tab::Processes), (true, Tab::Performance)] {
+        for (small, tab) in [(false, Tab::Processes), (true, Tab::Performance), (false, Tab::Vram), (true, Tab::Vram)] {
             (w.menu_small, w.tab) = (small, tab);
             let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 520.0));
             let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| w.draw(ctx));

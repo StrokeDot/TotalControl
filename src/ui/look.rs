@@ -72,6 +72,7 @@ pub mod glyph {
     pub const MENU: &str = "\u{E700}";
     pub const PROCESSES: &str = "\u{F246}";
     pub const PERFORMANCE: &str = "\u{E9D9}";
+    pub const VRAM: &str = "\u{E950}";
     pub const RUN: &str = "\u{E710}";
     pub const SEARCH: &str = "\u{E721}";
 }

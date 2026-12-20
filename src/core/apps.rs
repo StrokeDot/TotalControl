@@ -100,6 +100,10 @@ pub struct ProcInfo {
     pub disk_rate: Option<f64>,
     pub net_rate: Option<f64>,
     pub gpu: EngineLoad,
+    /// Resident dedicated GPU memory (VRAM) in bytes.
+    pub vram_bytes: u64,
+    /// Resident shared GPU memory in bytes.
+    pub gpu_shared_bytes: u64,
     /// Its window does not react.
     pub hung: bool,
     pub kind: PieceKind,
@@ -130,6 +134,8 @@ pub struct AppGroup {
     pub disk_rate: Option<f64>,
     pub net_rate: Option<f64>,
     pub gpu_pct: f32,
+    pub vram_bytes: u64,
+    pub gpu_shared_bytes: u64,
     pub hung: bool,
     pub can_close: bool,
     /// Every process runs as a Windows service (session 0).
@@ -223,6 +229,8 @@ pub fn group_processes(procs: Vec<ProcInfo>, own_pid: u32) -> Vec<AppGroup> {
         let g = groups.entry(key.clone()).or_insert_with(|| AppGroup { key, ..Default::default() });
         g.mem_bytes += p.mem_bytes;
         g.cpu_pct += p.cpu_pct;
+        g.vram_bytes = g.vram_bytes.saturating_add(p.vram_bytes);
+        g.gpu_shared_bytes = g.gpu_shared_bytes.saturating_add(p.gpu_shared_bytes);
         g.hung |= p.hung;
         for (sum, part) in [(&mut g.disk_rate, p.disk_rate), (&mut g.net_rate, p.net_rate)] {
             if let Some(v) = part {
@@ -429,6 +437,8 @@ impl AppSampler {
             p.disk_rate = rate(prev.and_then(|x| x.disk), disk, elapsed);
             p.net_rate = rate(prev.and_then(|x| x.net), net, elapsed);
             p.gpu = reading.gpu.as_mut().and_then(|m| m.remove(&p.pid)).unwrap_or_default();
+            p.vram_bytes = reading.gpu_vram.as_ref().and_then(|m| m.get(&p.pid).copied()).unwrap_or(0);
+            p.gpu_shared_bytes = reading.gpu_shared.as_ref().and_then(|m| m.get(&p.pid).copied()).unwrap_or(0);
             seen.insert((p.pid, p.created), Previous { cpu: p.cpu_ticks, disk, net });
         }
         self.known.kinds.retain(|id, _| seen.contains_key(id));
@@ -1080,6 +1090,25 @@ mod tests {
         let best = files.iter().filter_map(|f| Some((logo_rank(f, "AppList")?, *f))).min().unwrap().1;
         assert_eq!(best, "AppList.targetsize-48_altform-unplated.png");
         assert!(logo_rank("AppListWide.png", "AppList").is_none());
+    }
+
+    #[test]
+    fn vram_and_shared_gpu_memory_add_up_per_app() {
+        let mut a = proc(10, 1, r"C:\Users\me\AppData\Local\Programs\Ollama\lib\ollama\llama-server.exe", false);
+        a.vram_bytes = 7_000_000_000;
+        a.gpu_shared_bytes = 2_000_000_000;
+        let mut b = proc(11, 10, r"C:\Users\me\AppData\Local\Programs\Ollama\lib\ollama\llama-server.exe", false);
+        b.vram_bytes = 3_000_000_000;
+        b.gpu_shared_bytes = 500_000_000;
+        let mut c = proc(12, 1, OPERA, false);
+        c.vram_bytes = 50_000_000;
+        let g = group_processes(vec![a, b, c], 999);
+        let ollama = find(&g, "ollama");
+        assert_eq!(ollama.vram_bytes, 10_000_000_000);
+        assert_eq!(ollama.gpu_shared_bytes, 2_500_000_000);
+        assert_eq!(ollama.procs.iter().find(|p| p.pid == 10).unwrap().vram_bytes, 7_000_000_000);
+        assert_eq!(ollama.procs.iter().find(|p| p.pid == 11).unwrap().gpu_shared_bytes, 500_000_000);
+        assert_eq!(find(&g, "opera").vram_bytes, 50_000_000);
     }
 
     #[test]

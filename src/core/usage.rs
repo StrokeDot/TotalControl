@@ -90,6 +90,10 @@ pub struct Reading {
     /// Bytes since the feed started; `None` while the feed is not running.
     pub net: Option<HashMap<u32, u64>>,
     pub gpu: Option<HashMap<u32, EngineLoad>>,
+    /// Resident dedicated GPU memory (VRAM) in bytes per process.
+    pub gpu_vram: Option<HashMap<u32, u64>>,
+    /// Resident shared GPU memory in bytes per process.
+    pub gpu_shared: Option<HashMap<u32, u64>>,
     pub disk_pct: Option<f32>,
     pub cpu_pct: f32,
     pub mem_used: u64,
@@ -100,6 +104,22 @@ pub struct Reading {
 pub use win::{Pdh, UsageReader, stop_network};
 
 pub const GPU_ENGINES: &str = r"\GPU Engine(*)\Utilization Percentage";
+pub const GPU_VRAM_LOCAL: &str = r"\GPU Process Memory(*)\Local Usage";
+pub const GPU_VRAM_SHARED: &str = r"\GPU Process Memory(*)\Non Local Usage";
+
+/// Sums PDH `pid_<N>_...` byte counters per process, ignoring totals and invalid readings.
+pub(crate) fn parse_pid_bytes(values: &[(String, f64)]) -> HashMap<u32, u64> {
+    let mut out = HashMap::new();
+    for (instance, bytes) in values {
+        if !bytes.is_finite() || *bytes <= 0.0 {
+            continue;
+        }
+        let Some((pid, _)) = split_engine(instance) else { continue };
+        let entry = out.entry(pid).or_insert(0u64);
+        *entry = entry.saturating_add(bytes.round() as u64);
+    }
+    out
+}
 
 #[cfg(windows)]
 mod win {
@@ -207,6 +227,8 @@ mod win {
     struct Counters {
         pdh: Pdh,
         gpu: isize,
+        gpu_vram: isize,
+        gpu_shared: isize,
         disk_idle: isize,
     }
 
@@ -214,9 +236,11 @@ mod win {
         fn open() -> Option<Self> {
             let pdh = Pdh::open()?;
             let gpu = pdh.add(GPU_ENGINES);
+            let gpu_vram = pdh.add(GPU_VRAM_LOCAL);
+            let gpu_shared = pdh.add(GPU_VRAM_SHARED);
             let disk_idle = pdh.add(r"\PhysicalDisk(*)\% Idle Time");
             pdh.collect();
-            Some(Self { pdh, gpu, disk_idle })
+            Some(Self { pdh, gpu, gpu_vram, gpu_shared, disk_idle })
         }
     }
 
@@ -426,6 +450,8 @@ mod win {
                 disk: system_processes(148).map(|b| parse_disk_totals(&b)),
                 net: self.read_network(),
                 gpu: self.read_gpu(),
+                gpu_vram: self.counters.as_ref().and_then(|c| c.pdh.values(c.gpu_vram)).map(|v| parse_pid_bytes(&v)),
+                gpu_shared: self.counters.as_ref().and_then(|c| c.pdh.values(c.gpu_shared)).map(|v| parse_pid_bytes(&v)),
                 disk_pct,
                 cpu_pct: self.read_cpu(),
                 mem_used: mem.ullTotalPhys.saturating_sub(mem.ullAvailPhys),
@@ -433,7 +459,8 @@ mod win {
             };
             if !std::mem::replace(&mut self.logged, true) {
                 let gpu = self.counters.as_ref().is_some_and(|c| c.gpu != 0);
-                logger::info("usage", format!("Per-app figures available: disk={} graphics={gpu}", r.disk.is_some()));
+                let vram = self.counters.as_ref().is_some_and(|c| c.gpu_vram != 0);
+                logger::info("usage", format!("Per-app figures available: disk={} graphics={gpu} vram={vram}", r.disk.is_some()));
             }
             r
         }
@@ -459,13 +486,39 @@ impl UsageReader {
     pub fn new(_: Option<&'static str>) -> Self { Self }
     pub fn keep_only(&self, _: &std::collections::HashSet<u32>) {}
     pub fn read(&mut self) -> Reading {
-        Reading { disk: None, net: None, gpu: None, disk_pct: None, cpu_pct: 0.0, mem_used: 0, mem_total: 0 }
+        Reading {
+            disk: None,
+            net: None,
+            gpu: None,
+            gpu_vram: None,
+            gpu_shared: None,
+            disk_pct: None,
+            cpu_pct: 0.0,
+            mem_used: 0,
+            mem_total: 0,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pid_memory_counters_sum_per_process_and_ignore_invalid() {
+        let rows = vec![
+            ("pid_42_luid_0x0_0x1_phys_0".into(), 1024.4),
+            ("pid_42_luid_0x0_0x2_phys_0".into(), 2048.6),
+            ("pid_7_luid_0x0_0x1_phys_0".into(), 512.0),
+            ("pid_9_luid_0x0_0x1_phys_0".into(), 0.0),
+            ("pid_10_luid_0x0_0x1_phys_0".into(), -5.0),
+            ("pid_11_luid_0x0_0x1_phys_0".into(), f64::NAN),
+            ("pid_12_luid_0x0_0x1_phys_0".into(), f64::INFINITY),
+            ("_Total".into(), 99999.0),
+            ("bad_name".into(), 500.0),
+        ];
+        assert_eq!(parse_pid_bytes(&rows), HashMap::from([(42, 3073), (7, 512)]));
+    }
 
     #[test]
     fn graphics_use_is_the_busiest_engine_not_the_sum_of_all() {

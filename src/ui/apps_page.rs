@@ -34,6 +34,26 @@ const COLUMNS: [(SortBy, &str); 5] = [
     (SortBy::Graphics, "GPU"),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum VramSortBy {
+    Name,
+    #[default]
+    Vram,
+    Share,
+    Shared,
+    Gpu,
+}
+
+const VRAM_COLUMNS: [(VramSortBy, &str); 4] = [
+    (VramSortBy::Vram, "VRAM"),
+    (VramSortBy::Share, "% of VRAM"),
+    (VramSortBy::Shared, "Shared GPU"),
+    (VramSortBy::Gpu, "GPU"),
+];
+
+const VRAM_CELL_IDLE: Color32 = Color32::from_rgb(34, 24, 46);
+const VRAM_CELL_FULL: Color32 = Color32::from_rgb(112, 46, 134);
+
 struct Confirm {
     key: String,
     name: String,
@@ -117,7 +137,9 @@ pub struct AppsPage {
     sample_rx: Option<Receiver<(AppSampler, Vec<AppGroup>, PcTotals)>>,
     last_sample: Option<Instant>,
     sort: SortBy,
+    vram_sort: VramSortBy,
     expanded: HashSet<String>,
+    vram_expanded: HashSet<String>,
     show_background: bool,
     confirm: Option<Confirm>,
     closing: HashSet<String>,
@@ -126,6 +148,7 @@ pub struct AppsPage {
     close_rx: Vec<Closing>,
     /// Apps whose whole list of pieces is shown, not only the biggest.
     show_all: HashSet<String>,
+    vram_show_all: HashSet<String>,
     textures: HashMap<String, egui::TextureHandle>,
 }
 
@@ -147,8 +170,10 @@ impl AppsPage {
                 self.sample_rx = None;
                 let live: HashSet<&String> = self.groups.iter().map(|g| &g.key).collect();
                 self.expanded.retain(|k| live.contains(k));
+                self.vram_expanded.retain(|k| live.contains(k));
                 self.stubborn.retain(|k| live.contains(k));
                 self.show_all.retain(|k| live.contains(k));
+                self.vram_show_all.retain(|k| live.contains(k));
                 self.textures.retain(|k, _| live.contains(k));
             }
             Some(Err(TryRecvError::Disconnected)) => self.sample_rx = None,
@@ -237,6 +262,78 @@ impl AppsPage {
 fn format_memory(bytes: u64) -> String {
     let mb = bytes as f64 / (1024.0 * 1024.0);
     if mb >= 1024.0 { format!("{:.1} GB", mb / 1024.0) } else { format!("{mb:.0} MB") }
+}
+
+fn format_vram(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 MB".into();
+    }
+    if bytes < 1024 * 1024 {
+        return "< 1 MB".into();
+    }
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if mb >= 1024.0 { format!("{:.1} GB", mb / 1024.0) } else { format!("{mb:.0} MB") }
+}
+
+fn format_share(bytes: u64, total: u64) -> String {
+    if total == 0 {
+        return "–".into();
+    }
+    let pct = bytes as f64 * 100.0 / total as f64;
+    if bytes == 0 {
+        "0%".into()
+    } else if pct < 0.1 {
+        "<0.1%".into()
+    } else {
+        format!("{pct:.1}%")
+    }
+}
+
+struct VramColumns {
+    name_right: f32,
+    cells: [Rect; 4],
+    button: Rect,
+}
+
+fn vram_columns(row: Rect) -> VramColumns {
+    let button = Rect::from_min_max(pos2(row.right() - 104.0, row.top()), row.max);
+    let width = ((row.width() - 104.0 - 264.0) / 4.0).clamp(84.0, 118.0);
+    let first = (button.left() - width * 4.0).round();
+    let cells = std::array::from_fn(|i| {
+        let left = first + width * i as f32;
+        Rect::from_min_max(pos2(left, row.top()), pos2(left + width, row.bottom()))
+    });
+    VramColumns { name_right: first - 12.0, cells, button }
+}
+
+fn sort_vram_groups(groups: &mut [&AppGroup], by: VramSortBy) {
+    match by {
+        VramSortBy::Name => groups.sort_by_key(|g| g.name.to_lowercase()),
+        VramSortBy::Vram | VramSortBy::Share => {
+            groups.sort_by(|a, b| {
+                b.vram_bytes
+                    .cmp(&a.vram_bytes)
+                    .then(b.gpu_shared_bytes.cmp(&a.gpu_shared_bytes))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+        }
+        VramSortBy::Shared => {
+            groups.sort_by(|a, b| {
+                b.gpu_shared_bytes
+                    .cmp(&a.gpu_shared_bytes)
+                    .then(b.vram_bytes.cmp(&a.vram_bytes))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+        }
+        VramSortBy::Gpu => {
+            groups.sort_by(|a, b| {
+                b.gpu_pct
+                    .total_cmp(&a.gpu_pct)
+                    .then(b.vram_bytes.cmp(&a.vram_bytes))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+        }
+    }
 }
 
 fn format_percent(pct: f32) -> String {
@@ -547,6 +644,209 @@ impl AppsPage {
     pub fn dialogs(&mut self, ctx: &egui::Context) {
         confirm_dialog(self, ctx);
     }
+
+    /// Top summary bar for the VRAM tab: card name, dedicated/shared totals, and fill bar.
+    pub fn vram_summary(&self, ui: &mut Ui, width: f32, gpu: Option<&crate::core::perf::Gpu>) {
+        let look = self.look;
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 44.0), Sense::hover());
+        let p = ui.painter();
+        let apps_vram: u64 = self.groups.iter().map(|g| g.vram_bytes).sum();
+        let apps_shared: u64 = self.groups.iter().map(|g| g.gpu_shared_bytes).sum();
+        let (title, used, total, shared, shared_total) = match gpu {
+            Some(g) => (
+                if g.name.is_empty() { "GPU Memory" } else { g.name.as_str() },
+                g.dedicated.max(apps_vram),
+                g.dedicated_total,
+                g.shared.max(apps_shared),
+                g.shared_total,
+            ),
+            None => ("GPU Memory", apps_vram, 0, apps_shared, 0),
+        };
+        let ratio = if total > 0 { (used as f64 / total as f64).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let pct_text = if total > 0 { format!(" ({:.0}%)", ratio * 100.0) } else { String::new() };
+        let mut right = if total > 0 {
+            format!("VRAM {} / {}{pct_text}", format_memory(used), format_memory(total))
+        } else {
+            format!("VRAM {}", format_memory(used))
+        };
+        if shared_total > 0 {
+            right.push_str(&format!("  ·  Shared {} / {}", format_memory(shared), format_memory(shared_total)));
+        } else if shared > 0 {
+            right.push_str(&format!("  ·  Shared {}", format_memory(shared)));
+        }
+        let text_y = rect.top() + 13.0;
+        let right_galley = p.layout_no_wrap(right, FontId::proportional(13.0), look.text);
+        let right_x = rect.right() - 10.0 - right_galley.size().x;
+        let left_room = (right_x - rect.left() - 24.0).max(60.0);
+        fit_text(p, pos2(rect.left() + 12.0, text_y), Align2::LEFT_CENTER, title, FontId::proportional(13.5), look.text_soft, left_room);
+        p.galley(pos2(right_x, text_y - right_galley.size().y / 2.0), right_galley, look.text);
+
+        let bar = Rect::from_min_max(pos2(rect.left() + 12.0, rect.bottom() - 14.0), pos2(rect.right() - 10.0, rect.bottom() - 6.0));
+        p.rect_filled(bar, CornerRadius::same(4), look.line);
+        if ratio > 0.0 {
+            let fill_color = if ratio >= 0.95 {
+                NEON_RED
+            } else if ratio >= 0.85 {
+                theme::NEON_AMBER
+            } else {
+                crate::ui::look::GPU
+            };
+            let fill = Rect::from_min_max(bar.min, pos2(bar.left() + bar.width() * ratio, bar.bottom()));
+            p.rect_filled(fill, CornerRadius::same(4), fill_color);
+        }
+    }
+
+    /// Sortable column header for the VRAM tab.
+    pub fn vram_heading(&mut self, ui: &mut Ui, width: f32, gpu: Option<&crate::core::perf::Gpu>) {
+        let look = self.look;
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 54.0), Sense::hover());
+        let cols = vram_columns(rect);
+        let ready = self.samples >= 2;
+        let apps_vram: u64 = self.groups.iter().map(|g| g.vram_bytes).sum();
+        let apps_shared: u64 = self.groups.iter().map(|g| g.gpu_shared_bytes).sum();
+        let dedicated = gpu.map_or(apps_vram, |g| g.dedicated.max(apps_vram));
+        let dedicated_total = gpu.map_or(0, |g| g.dedicated_total);
+        let shared = gpu.map_or(apps_shared, |g| g.shared.max(apps_shared));
+        let gpu_pct = if !ready {
+            "...".into()
+        } else {
+            self.totals.gpu_pct.map_or("–".into(), |v| format!("{v:.0}%"))
+        };
+        let values = [
+            if ready { format_vram(dedicated) } else { "...".into() },
+            if ready { format_share(dedicated, dedicated_total) } else { "...".into() },
+            if ready { format_vram(shared) } else { "...".into() },
+            gpu_pct,
+        ];
+        let p = ui.painter().clone();
+        let mut clicked = None;
+
+        let name = Rect::from_min_max(rect.min, pos2(cols.name_right, rect.bottom()));
+        let resp = ui.interact(name, ui.id().with("tc_vram_sort_name"), Sense::click());
+        if resp.clicked() {
+            clicked = Some(VramSortBy::Name);
+        }
+        let bright = resp.hovered() || self.vram_sort == VramSortBy::Name;
+        let col = if bright { look.text } else { look.text_soft };
+        let label = p.text(pos2(name.left() + 12.0, rect.bottom() - 15.0), Align2::LEFT_CENTER, "Name", FontId::proportional(12.5), col);
+        if self.vram_sort == VramSortBy::Name {
+            chevron(&p, pos2(label.right() + 12.0, label.center().y), true, look.accent);
+        }
+
+        for (((by, label), cell), value) in VRAM_COLUMNS.iter().zip(cols.cells).zip(values) {
+            let resp = ui.interact(cell, ui.id().with(("tc_vram_sort", *label)), Sense::click());
+            if resp.clicked() {
+                clicked = Some(*by);
+            }
+            let chosen = self.vram_sort == *by;
+            if resp.hovered() {
+                p.rect_filled(cell, CornerRadius::ZERO, look.row_hover);
+            }
+            p.vline(cell.left(), cell.y_range(), Stroke::new(1.0_f32, look.line));
+            if chosen {
+                chevron(&p, pos2(cell.left() + 14.0, cell.top() + 19.0), true, look.accent);
+            }
+            let x = cell.right() - 10.0;
+            p.text(pos2(x, cell.top() + 19.0), Align2::RIGHT_CENTER, value, FontId::proportional(16.0), look.text);
+            let col = if chosen { look.text } else { look.text_soft };
+            p.text(pos2(x, rect.bottom() - 15.0), Align2::RIGHT_CENTER, *label, FontId::proportional(12.5), col);
+        }
+        p.vline(cols.button.left(), rect.y_range(), Stroke::new(1.0_f32, look.line));
+        p.hline(rect.x_range(), rect.bottom(), Stroke::new(1.0_f32, look.line));
+        if let Some(by) = clicked {
+            self.vram_sort = by;
+        }
+    }
+
+    /// Unified list of apps using dedicated or shared GPU memory, sorted biggest VRAM first.
+    pub fn vram_rows(&mut self, ui: &mut Ui, gpu: Option<&crate::core::perf::Gpu>) {
+        let look = self.look;
+        if self.groups.is_empty() {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| ui.label(RichText::new("Looking at your running apps...").color(look.text_soft)));
+            return;
+        }
+        let searching = !self.search.trim().is_empty();
+        let ready = self.samples >= 2;
+        let dedicated_total = gpu.map_or(0, |g| g.dedicated_total);
+        let shared_total = gpu.map_or(0, |g| g.shared_total);
+        let mut shown: Vec<&AppGroup> = self
+            .groups
+            .iter()
+            .filter(|g| (g.vram_bytes > 0 || g.gpu_shared_bytes > 0) && matches_search(g, &self.search))
+            .collect();
+        sort_vram_groups(&mut shown, self.vram_sort);
+
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let mut action: Option<(String, String, RowAction)> = None;
+        if shown.is_empty() {
+            ui.add_space(24.0);
+            let msg = if searching {
+                "Nothing using GPU memory matches your search."
+            } else {
+                "No running apps are using GPU memory."
+            };
+            ui.vertical_centered(|ui| ui.label(RichText::new(msg).color(look.text_soft)));
+        } else {
+            vram_section_title(ui, look, &shown, dedicated_total, ready);
+            for g in &shown {
+                let open = self.vram_expanded.contains(&g.key);
+                let tex = g.icon.as_ref().map(|icon| {
+                    self.textures
+                        .entry(g.key.clone())
+                        .or_insert_with(|| {
+                            let img = egui::ColorImage::from_rgba_unmultiplied([icon.size, icon.size], &icon.rgba);
+                            let smooth = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+                            ui.ctx().load_texture(format!("tc_app_{}", g.key), img, smooth)
+                        })
+                        .id()
+                });
+                let state = VramRowState {
+                    look,
+                    open,
+                    closing: self.closing.contains(&g.key),
+                    force: self.stubborn.contains(&g.key),
+                    ready,
+                    dedicated_total,
+                    shared_total,
+                    icon: tex,
+                };
+                if let Some(a) = vram_app_row(ui, g, &state) {
+                    action = Some((g.key.clone(), g.name.clone(), a));
+                }
+                if open {
+                    let all = self.vram_show_all.contains(&g.key);
+                    if let Some(a) = vram_process_list(ui, g, &state, all, &self.closing) {
+                        action = Some((g.key.clone(), g.name.clone(), a));
+                    }
+                }
+            }
+        }
+        if !searching {
+            if let Some(g) = gpu.filter(|g| g.dedicated > 0 || g.dedicated_total > 0) {
+                let apps_vram: u64 = self.groups.iter().map(|grp| grp.vram_bytes).sum();
+                vram_outside_programs(ui, look, g, apps_vram);
+            }
+        }
+        if let Some((key, name, a)) = action {
+            match a {
+                RowAction::Toggle => {
+                    if !self.vram_expanded.remove(&key) {
+                        self.vram_expanded.insert(key);
+                    }
+                }
+                RowAction::ShowAll => {
+                    self.vram_show_all.insert(key);
+                }
+                RowAction::AskClose { force, background_only } => {
+                    self.confirm = Some(Confirm { key, name, force, background_only, piece: None });
+                }
+                RowAction::AskEnd(p) => {
+                    self.confirm = Some(Confirm { key, name, force: true, background_only: false, piece: Some(p) });
+                }
+            }
+        }
+    }
 }
 
 /// 0: has a window. 1: runs without one. 2: runs as a Windows service.
@@ -752,6 +1052,213 @@ fn process_list(ui: &mut Ui, g: &AppGroup, st: &RowState, all: bool, closing: &H
     action
 }
 
+struct VramRowState {
+    look: Look,
+    open: bool,
+    closing: bool,
+    force: bool,
+    ready: bool,
+    dedicated_total: u64,
+    shared_total: u64,
+    icon: Option<egui::TextureId>,
+}
+
+fn vram_section_title(ui: &mut Ui, look: Look, groups: &[&AppGroup], dedicated_total: u64, ready: bool) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+    let p = ui.painter();
+    let y = rect.center().y + 3.0;
+    let label = format!("GPU memory by app ({})", groups.len());
+    p.text(pos2(rect.left() + 12.0, y), Align2::LEFT_CENTER, label, FontId::proportional(14.5), look.text);
+    let cols = vram_columns(rect);
+    let vram_sum = groups.iter().fold(0u64, |acc, g| acc.saturating_add(g.vram_bytes));
+    let shared_sum = groups.iter().fold(0u64, |acc, g| acc.saturating_add(g.gpu_shared_bytes));
+    let gpu_sum = groups.iter().map(|g| g.gpu_pct).sum::<f32>().min(100.0);
+    let texts = if ready {
+        [
+            format_vram(vram_sum),
+            format_share(vram_sum, dedicated_total),
+            format_vram(shared_sum),
+            format_percent(gpu_sum),
+        ]
+    } else {
+        ["...".into(), "...".into(), "...".into(), "...".into()]
+    };
+    for (text, cell) in texts.into_iter().zip(cols.cells) {
+        p.text(pos2(cell.right() - 10.0, y), Align2::RIGHT_CENTER, text, FontId::proportional(14.5), crate::ui::look::GPU);
+    }
+}
+
+fn vram_cells(vram: u64, shared: u64, gpu_pct: f32, st: &VramRowState) -> [(String, f32); 4] {
+    let wait = |s: String| if st.ready { s } else { "...".into() };
+    let vram_w = if st.dedicated_total > 0 { vram as f32 / st.dedicated_total as f32 } else { 0.0 };
+    let shared_w = if st.shared_total > 0 { shared as f32 / st.shared_total as f32 * 2.0 } else { 0.0 };
+    [
+        (wait(format_vram(vram)), vram_w),
+        (wait(format_share(vram, st.dedicated_total)), vram_w),
+        (wait(format_vram(shared)), shared_w),
+        (wait(format_percent(gpu_pct)), gpu_pct / 60.0),
+    ]
+}
+
+fn paint_vram_figures(p: &Painter, cols: &VramColumns, cells: [(String, f32); 4], st: &VramRowState, size: f32) {
+    let look = st.look;
+    for ((text, weight), cell) in cells.into_iter().zip(cols.cells) {
+        let weight = weight.clamp(0.0, 1.0).sqrt();
+        p.rect_filled(cell, CornerRadius::ZERO, theme::lerp_color(VRAM_CELL_IDLE, VRAM_CELL_FULL, weight));
+        p.vline(cell.left(), cell.y_range(), Stroke::new(1.0_f32, look.line.gamma_multiply(0.8)));
+        let idle = text == "0 MB" || text == "0%" || text == "–" || text == "...";
+        let color = if idle { look.text_faint } else { look.text };
+        p.text(pos2(cell.right() - 10.0, cell.center().y), Align2::RIGHT_CENTER, text, FontId::proportional(size), color);
+    }
+}
+
+fn vram_app_row(ui: &mut Ui, g: &AppGroup, st: &VramRowState) -> Option<RowAction> {
+    let look = st.look;
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+    let mut action = resp.clicked().then_some(RowAction::Toggle);
+    if !ui.is_rect_visible(rect) {
+        return action;
+    }
+    let y = rect.center().y;
+    let hovered = resp.contains_pointer();
+    let p = ui.painter().clone();
+    if hovered || st.open {
+        p.rect_filled(rect, CornerRadius::ZERO, if hovered { look.row_hover } else { look.row_open });
+    }
+    if g.procs.len() > 1 || st.open {
+        chevron(&p, pos2(rect.left() + 14.0, y), st.open, look.text_soft);
+    }
+    let icon = Rect::from_center_size(pos2(rect.left() + 38.0, y), vec2(20.0, 20.0));
+    if let Some(id) = st.icon {
+        p.image(id, icon, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    } else {
+        p.rect_filled(icon, CornerRadius::same(4), theme::NAV_ACTIVE_BG);
+        let letter = g.name.chars().next().unwrap_or('?').to_uppercase().to_string();
+        p.text(icon.center(), Align2::CENTER_CENTER, letter, FontId::proportional(12.0), look.text);
+    }
+    let cols = vram_columns(rect);
+    let x = rect.left() + 58.0;
+    let room = cols.name_right - x;
+    let has_window = g.procs.iter().any(|p| p.has_window);
+    let note = if g.procs.len() > 1 {
+        format!("({})", g.procs.len())
+    } else if !has_window && g.can_close {
+        "Background".to_string()
+    } else {
+        String::new()
+    };
+    let note_font = FontId::proportional(if note == "Background" { 11.5 } else { 13.0 });
+    let note_width = if note.is_empty() { 0.0 } else { p.layout_no_wrap(note.clone(), note_font.clone(), look.text_faint).size().x + 7.0 };
+    let name = fit_text(&p, pos2(x, y), Align2::LEFT_CENTER, &g.name, FontId::proportional(13.0), look.text, room - note_width);
+    if !note.is_empty() {
+        p.text(pos2(name.right() + 7.0, y), Align2::LEFT_CENTER, note, note_font, look.text_faint);
+    }
+    paint_vram_figures(&p, &cols, vram_cells(g.vram_bytes, g.gpu_shared_bytes, g.gpu_pct, st), st, 13.0);
+
+    let button = Rect::from_center_size(cols.button.center(), vec2(88.0, 24.0));
+    if st.closing {
+        p.text(button.center(), Align2::CENTER_CENTER, "Closing...", FontId::proportional(12.0), look.text_faint);
+    } else if g.can_close {
+        let (label, color) = if st.force { ("Force close", NEON_RED) } else { ("Close app", look.text_soft) };
+        if row_button(ui, look, button, ui.id().with(("tc_vram_close", &g.key)), label, color, hovered) {
+            action = Some(RowAction::AskClose { force: st.force, background_only: !has_window });
+        }
+    } else {
+        let label = if g.background { "Service" } else { "Protected" };
+        p.text(button.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.0), look.text_faint.gamma_multiply(0.7));
+    }
+    action
+}
+
+fn vram_process_list(ui: &mut Ui, g: &AppGroup, st: &VramRowState, all: bool, closing: &HashSet<String>) -> Option<RowAction> {
+    const SHOWN: usize = 25;
+    const INDENT: f32 = 58.0;
+    let look = st.look;
+    let mut ordered: Vec<&ProcInfo> = g.procs.iter().collect();
+    ordered.sort_by_key(|p| (std::cmp::Reverse(p.vram_bytes), std::cmp::Reverse(p.gpu_shared_bytes), p.pid));
+    let using_gpu = ordered.iter().filter(|p| p.vram_bytes > 0 || p.gpu_shared_bytes > 0).count();
+    let default_count = if using_gpu > 0 { using_gpu.min(SHOWN) } else { SHOWN.min(ordered.len()) };
+    let shown = if all { ordered.len() } else { default_count };
+    let mut action = None;
+    for piece in &ordered[..shown] {
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            continue;
+        }
+        let hovered = resp.contains_pointer();
+        let p = ui.painter().clone();
+        p.rect_filled(rect, CornerRadius::ZERO, if hovered { look.row_hover } else { look.row_open });
+        let cols = vram_columns(rect);
+        let (x, y) = (rect.left() + INDENT, rect.center().y);
+        let (name, id) = match piece.kind.label() {
+            Some(label) => (label, format!("{}  ·  {}", piece.exe, piece.pid)),
+            None => (piece.exe.as_str(), piece.pid.to_string()),
+        };
+        let color = if piece.kind == PieceKind::Main { look.accent } else { look.text };
+        let name = fit_text(&p, pos2(x, y), Align2::LEFT_CENTER, name, FontId::proportional(12.5), color, cols.name_right - x);
+        let after = name.right() + 12.0;
+        let id_rect = fit_text(&p, pos2(after, y), Align2::LEFT_CENTER, &id, FontId::proportional(11.0), look.text_faint, cols.name_right - after);
+        if let Some(path) = &piece.path {
+            ui.interact(id_rect, ui.id().with(("tc_vram_path", piece.pid, piece.created)), Sense::hover()).on_hover_text(path);
+        }
+        let gpu_pct = busiest_engine(piece.gpu.iter());
+        paint_vram_figures(&p, &cols, vram_cells(piece.vram_bytes, piece.gpu_shared_bytes, gpu_pct, st), st, 12.0);
+
+        let button = Rect::from_center_size(cols.button.center(), vec2(56.0, 21.0));
+        if st.closing || closing.contains(&piece_id(&g.key, piece.pid)) {
+            p.text(button.center(), Align2::CENTER_CENTER, "Ending...", FontId::proportional(11.5), look.text_faint);
+        } else if g.can_close && piece.session != 0 && piece.created > 0 {
+            let id = ui.id().with(("tc_vram_end", piece.pid, piece.created));
+            if row_button(ui, look, button, id, "End", look.text_soft, hovered) {
+                action = Some(RowAction::AskEnd(Piece::new(piece, g)));
+            }
+        }
+    }
+    if ordered.len() > shown {
+        let rest_count = ordered.len() - shown;
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+        let fill = if resp.hovered() { look.row_hover } else { look.row_open };
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
+        let text = format!("Show {rest_count} other piece{}", if rest_count == 1 { "" } else { "s" });
+        ui.painter().text(pos2(rect.left() + INDENT, rect.center().y), Align2::LEFT_CENTER, text, FontId::proportional(12.0), look.accent);
+        if resp.clicked() {
+            action = Some(RowAction::ShowAll);
+        }
+    }
+    action
+}
+
+fn vram_outside_programs(ui: &mut Ui, look: Look, gpu: &crate::core::perf::Gpu, apps_vram: u64) {
+    let other = gpu.dedicated.saturating_sub(apps_vram);
+    let lines = [
+        ("Apps and processes", apps_vram),
+        ("Driver, Windows and display", other),
+        ("Dedicated VRAM in use", gpu.dedicated),
+    ];
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+    let title = pos2(rect.left() + 12.0, rect.center().y + 5.0);
+    ui.painter().text(title, Align2::LEFT_CENTER, "Where the VRAM goes", FontId::proportional(14.5), look.text);
+    for (i, (name, bytes)) in lines.into_iter().enumerate() {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        let (p, cols, last) = (ui.painter(), vram_columns(rect), i == lines.len() - 1);
+        if last {
+            p.hline(rect.x_range(), rect.top(), Stroke::new(1.0_f32, look.line));
+        }
+        let color = if last { look.text } else { look.text_soft };
+        let (x, y) = (rect.left() + 58.0, rect.center().y);
+        fit_text(p, pos2(x, y), Align2::LEFT_CENTER, name, FontId::proportional(13.0), color, cols.cells[0].left() - x - 8.0);
+        p.text(pos2(cols.cells[0].right() - 10.0, y), Align2::RIGHT_CENTER, format_vram(bytes), FontId::proportional(13.0), color);
+        p.text(
+            pos2(cols.cells[1].right() - 10.0, y),
+            Align2::RIGHT_CENTER,
+            format_share(bytes, gpu.dedicated_total),
+            FontId::proportional(13.0),
+            color,
+        );
+    }
+    ui.add_space(10.0);
+}
+
 fn confirm_dialog(page: &mut AppsPage, ctx: &egui::Context) {
     let look = page.look;
     let Some(c) = &page.confirm else { return };
@@ -885,6 +1392,96 @@ mod tests {
         assert!(warning(1).contains("The rest of Opera stays open"));
         assert_eq!(Piece::new(&g.procs[0], &g).started, 2);
         assert_eq!(Piece::new(&g.procs[2], &g).label, "opera.exe");
+    }
+
+    #[test]
+    fn vram_columns_fit_smallest_and_wide_window() {
+        for width in [750.0, 860.0, 1900.0] {
+            let c = vram_columns(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 46.0)));
+            assert!(c.name_right >= 240.0, "room for the name at {width}");
+            assert!(c.cells.windows(2).all(|w| w[0].right() <= w[1].left() + 0.01));
+            assert!(c.cells[3].right() <= c.button.left() && c.button.right() <= width);
+        }
+    }
+
+    #[test]
+    fn vram_formatting_and_sorting() {
+        assert_eq!(format_vram(0), "0 MB");
+        assert_eq!(format_vram(500_000), "< 1 MB");
+        assert_eq!(format_vram(381 << 20), "381 MB");
+        assert_eq!(format_vram(10 * 1024 * 1024 * 1024), "10.0 GB");
+        assert_eq!(format_share(0, 16 << 30), "0%");
+        assert_eq!(format_share(1 << 20, 16 << 30), "<0.1%");
+        assert_eq!(format_share(8 << 30, 16 << 30), "50.0%");
+        assert_eq!(format_share(100, 0), "–");
+
+        let g = |name: &str, vram: u64, shared: u64, gpu: f32| AppGroup {
+            name: name.into(),
+            vram_bytes: vram,
+            gpu_shared_bytes: shared,
+            gpu_pct: gpu,
+            ..Default::default()
+        };
+        let all = [g("Blender", 3, 20, 5.0), g("Ollama", 10, 5, 1.0), g("Opera", 1, 1, 40.0)];
+        let order = |by| {
+            let mut v: Vec<&AppGroup> = all.iter().collect();
+            sort_vram_groups(&mut v, by);
+            v[0].name.clone()
+        };
+        assert_eq!(order(VramSortBy::Vram), "Ollama");
+        assert_eq!(order(VramSortBy::Share), "Ollama");
+        assert_eq!(order(VramSortBy::Shared), "Blender");
+        assert_eq!(order(VramSortBy::Gpu), "Opera");
+        assert_eq!(order(VramSortBy::Name), "Blender");
+    }
+
+    #[test]
+    fn vram_rows_draw_without_panicking() {
+        let ctx = egui::Context::default();
+        let ollama = AppGroup {
+            key: "ollama".into(),
+            name: "Ollama".into(),
+            procs: vec![
+                ProcInfo { pid: 1, exe: "llama-server.exe".into(), vram_bytes: 7 << 30, gpu_shared_bytes: 2 << 30, ..Default::default() },
+                ProcInfo { pid: 2, exe: "llama-server.exe".into(), vram_bytes: 3 << 30, ..Default::default() },
+                ProcInfo { pid: 3, exe: "ollama.exe".into(), ..Default::default() },
+            ],
+            vram_bytes: 10 << 30,
+            gpu_shared_bytes: 2 << 30,
+            can_close: true,
+            ..Default::default()
+        };
+        let mut browser = AppGroup {
+            key: "opera".into(),
+            name: "Opera".into(),
+            procs: vec![ProcInfo { pid: 10, exe: "opera.exe".into(), has_window: true, vram_bytes: 200 << 20, ..Default::default() }],
+            vram_bytes: 200 << 20,
+            can_close: true,
+            ..Default::default()
+        };
+        browser.name = "A very long application name ".repeat(4);
+        let idle = AppGroup { key: "idle".into(), name: "IdleApp".into(), ..Default::default() };
+        let mut page = AppsPage { groups: vec![ollama, browser, idle], samples: 2, look: Look::WINDOWS, ..Default::default() };
+        page.vram_expanded.insert("ollama".into());
+        let gpu = crate::core::perf::Gpu {
+            name: "NVIDIA GeForce RTX 4070 Ti SUPER".into(),
+            dedicated: 15 << 30,
+            dedicated_total: 16 << 30,
+            shared: 3 << 30,
+            shared_total: 48 << 30,
+            ..Default::default()
+        };
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(760.0);
+                page.vram_summary(ui, 760.0, Some(&gpu));
+                page.vram_heading(ui, 760.0, Some(&gpu));
+                page.vram_rows(ui, Some(&gpu));
+                page.vram_summary(ui, 760.0, None);
+                page.vram_heading(ui, 760.0, None);
+                page.vram_rows(ui, None);
+            });
+        });
     }
 
     /// Draws the page off-screen with real row widths, at the smallest window the app allows.

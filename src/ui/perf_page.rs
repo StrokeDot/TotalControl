@@ -302,6 +302,10 @@ fn stack<const N: usize>(at: Rect, shares: [f32; N]) -> [Rect; N] {
 }
 
 impl PerfPage {
+    pub fn latest_gpu(&self) -> Option<&Gpu> {
+        self.history.back().and_then(|s| s.gpu.as_ref())
+    }
+
     /// Takes in new measurements. Measuring starts with the first call and waits while minimized,
     /// so the graphs are already filled when the tab is opened.
     pub fn refresh(&mut self, ctx: &egui::Context) {
