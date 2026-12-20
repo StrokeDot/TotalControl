@@ -17,6 +17,7 @@ fn tidy_up() {
         }
     }
     usage::stop_network(task_manager::NET_PAGE);
+    task_manager::close_existing();
 }
 
 #[cfg(windows)]

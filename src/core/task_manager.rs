@@ -92,14 +92,96 @@ pub fn claim_window() -> bool {
     true
 }
 
+fn same_exe_path(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        s.trim()
+            .strip_prefix(r"\\?\")
+            .unwrap_or(s.trim())
+            .replace('/', "\\")
+            .to_lowercase()
+    };
+    let na = norm(a);
+    !na.is_empty() && na == norm(b)
+}
+
+/// Closes an open Task Manager window when Total Control exits (polite WM_CLOSE first,
+/// then TerminateProcess only if it does not close within 2 seconds and is our own executable).
+#[cfg(windows)]
+pub fn close_existing() {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
+
+    struct Handle(HANDLE);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    let Ok(self_exe) = std::env::current_exe() else { return };
+    let self_exe = self_exe.to_string_lossy();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), wide(TITLE).as_ptr());
+        if hwnd.is_null() {
+            return;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == std::process::id() {
+            return;
+        }
+        let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid);
+        if proc_h.is_null() {
+            return;
+        }
+        let proc_h = Handle(proc_h);
+        let mut buf = vec![0u16; 32768];
+        let mut len = buf.len() as u32;
+        if QueryFullProcessImageNameW(proc_h.0, 0, buf.as_mut_ptr(), &mut len) == 0 || len == 0 {
+            return;
+        }
+        let target_exe = String::from_utf16_lossy(&buf[..len as usize]);
+        if !same_exe_path(&target_exe, &self_exe) {
+            return;
+        }
+        let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        if WaitForSingleObject(proc_h.0, 2000) != WAIT_OBJECT_0 {
+            let _ = TerminateProcess(proc_h.0, 0);
+            crate::core::usage::stop_network(NET_WINDOW);
+            crate::core::logger::warn("tasks", "Task Manager window did not close in time -> ended it");
+        } else {
+            crate::core::logger::info("tasks", "Closed Task Manager window with Total Control");
+        }
+    }
+}
+
 #[cfg(not(windows))]
 pub fn open() {}
 #[cfg(not(windows))]
 pub fn claim_window() -> bool { true }
+#[cfg(not(windows))]
+pub fn close_existing() {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_exe_path_matches_case_and_prefix_differences() {
+        assert!(same_exe_path(
+            r"\\?\C:\Program Files\Total Control\TotalControl.exe",
+            r"c:/program files/total control/totalcontrol.exe",
+        ));
+        assert!(!same_exe_path(
+            r"C:\Program Files\Total Control\TotalControl.exe",
+            r"C:\Windows\System32\Taskmgr.exe",
+        ));
+        assert!(!same_exe_path("", ""));
+    }
 
     #[test]
     fn icon_has_clear_corners_and_solid_bars() {

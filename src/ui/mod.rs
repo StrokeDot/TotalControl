@@ -1317,6 +1317,7 @@ impl eframe::App for TotalControlApp {
         self.tray.shutdown();
         let _ = self.config.save_default();
         crate::core::usage::stop_network(crate::core::task_manager::NET_PAGE);
+        crate::core::task_manager::close_existing();
     }
 }
 
