@@ -1,7 +1,7 @@
 //! The list of apps: one row per app, click to see its processes, close it with a confirmation.
 //! Shown on the Apps page and in the Task Manager window.
 
-use crate::core::apps::{self, AppGroup, AppSampler, CloseOutcome, PieceKind, ProcInfo};
+use crate::core::apps::{self, AppGroup, AppSampler, CloseOutcome, PieceKind, ProcInfo, RestartOutcome};
 use crate::core::usage::{PcTotals, busiest_engine};
 use crate::ui::TotalControlApp;
 use crate::ui::look::{Look, dialog, dialog_buttons, fit_text};
@@ -54,13 +54,17 @@ const VRAM_COLUMNS: [(VramSortBy, &str); 4] = [
 const VRAM_CELL_IDLE: Color32 = Color32::from_rgb(34, 24, 46);
 const VRAM_CELL_FULL: Color32 = Color32::from_rgb(112, 46, 134);
 
+enum ConfirmAction {
+    Close { force: bool, background_only: bool },
+    EndPiece(Piece),
+    RestartApp,
+    RestartExplorer,
+}
+
 struct Confirm {
     key: String,
     name: String,
-    force: bool,
-    background_only: bool,
-    /// Set when only this piece of the app is to be ended.
-    piece: Option<Piece>,
+    action: ConfirmAction,
 }
 
 #[derive(Clone)]
@@ -120,6 +124,14 @@ struct Closing {
     rx: Receiver<CloseOutcome>,
 }
 
+/// A restart that is under way.
+struct Restarting {
+    key: String,
+    name: String,
+    explorer: bool,
+    rx: Receiver<RestartOutcome>,
+}
+
 fn piece_id(key: &str, pid: u32) -> String {
     format!("{key}|{pid}")
 }
@@ -143,9 +155,11 @@ pub struct AppsPage {
     show_background: bool,
     confirm: Option<Confirm>,
     closing: HashSet<String>,
+    restarting: HashSet<String>,
     /// Apps that ignored a normal close; these get the "Force close" button.
     stubborn: HashSet<String>,
     close_rx: Vec<Closing>,
+    restart_rx: Vec<Restarting>,
     /// Apps whose whole list of pieces is shown, not only the biggest.
     show_all: HashSet<String>,
     vram_show_all: HashSet<String>,
@@ -212,6 +226,32 @@ impl AppsPage {
             });
         }
 
+        let mut restarted = Vec::new();
+        let mut waiting_restart = Vec::new();
+        for r in std::mem::take(&mut self.restart_rx) {
+            match r.rx.try_recv() {
+                Err(TryRecvError::Empty) => waiting_restart.push(r),
+                res => restarted.push((r, res.unwrap_or(RestartOutcome::Failed("Restart did not finish.".into())))),
+            }
+        }
+        self.restart_rx = waiting_restart;
+        for (Restarting { key, name, explorer, .. }, outcome) in restarted {
+            self.restarting.remove(&key);
+            let label = if explorer { "Windows Explorer" } else { name.as_str() };
+            message = Some(match outcome {
+                RestartOutcome::Restarted => {
+                    self.stubborn.remove(&key);
+                    format!("{label} was restarted.")
+                }
+                RestartOutcome::StillRunning(_) => {
+                    self.stubborn.insert(key);
+                    format!("{label} is still running. Save or close it first, then try again.")
+                }
+                RestartOutcome::Refused => format!("{label} is protected and was not restarted."),
+                RestartOutcome::Failed(err) => format!("Could not restart {label}: {err}"),
+            });
+        }
+
         // The second sample comes sooner because most figures need two measurements
         let wait = if self.samples < 2 { Duration::from_millis(700) } else { REFRESH };
         let due = self.last_sample.is_none_or(|t| t.elapsed() >= wait);
@@ -236,22 +276,51 @@ impl AppsPage {
         message
     }
 
-    fn start_close(&mut self, ctx: &egui::Context, c: Confirm) {
-        let id = c.piece.as_ref().map_or_else(|| c.key.clone(), |p| piece_id(&c.key, p.pid));
+    fn start_confirm(&mut self, ctx: &egui::Context, c: Confirm) {
+        match c.action {
+            ConfirmAction::Close { force, .. } => self.start_close(ctx, c.key, c.name, force, None),
+            ConfirmAction::EndPiece(p) => self.start_close(ctx, c.key, c.name, true, Some(p)),
+            ConfirmAction::RestartApp => self.start_restart(ctx, c.key, c.name, false),
+            ConfirmAction::RestartExplorer => self.start_restart(ctx, c.key, c.name, true),
+        }
+    }
+
+    fn start_close(&mut self, ctx: &egui::Context, key: String, name: String, force: bool, piece: Option<Piece>) {
+        let id = piece.as_ref().map_or_else(|| key.clone(), |p| piece_id(&key, p.pid));
         if !self.closing.insert(id.clone()) {
             return;
         }
-        let what = c.piece.as_ref().map_or(String::new(), |p| format!(", only {}", p.label));
-        crate::core::logger::info("apps", format!("Closing {}{what} (force={})", c.key, c.force));
+        let what = piece.as_ref().map_or(String::new(), |p| format!(", only {}", p.label));
+        crate::core::logger::info("apps", format!("Closing {key}{what} (force={force})"));
         let (tx, rx) = mpsc::channel();
-        let (key, force, piece) = (c.key.clone(), c.force, c.piece.clone());
-        self.close_rx.push(Closing { id, key: c.key, name: c.name, piece: c.piece, rx });
+        let (key_bg, piece_bg) = (key.clone(), piece.clone());
+        self.close_rx.push(Closing { id, key, name, piece, rx });
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let outcome = match piece {
-                Some(p) => apps::end_piece(&key, p.pid, p.created),
-                None if force => apps::force_close_app(&key),
-                None => apps::close_app(&key),
+            let outcome = match piece_bg {
+                Some(p) => apps::end_piece(&key_bg, p.pid, p.created),
+                None if force => apps::force_close_app(&key_bg),
+                None => apps::close_app(&key_bg),
+            };
+            let _ = tx.send(outcome);
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_restart(&mut self, ctx: &egui::Context, key: String, name: String, explorer: bool) {
+        if self.closing.contains(&key) || !self.restarting.insert(key.clone()) {
+            return;
+        }
+        crate::core::logger::info("apps", format!("Restarting {} (explorer={explorer})", key));
+        let (tx, rx) = mpsc::channel();
+        let key_bg = key.clone();
+        self.restart_rx.push(Restarting { key, name, explorer, rx });
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let outcome = if explorer {
+                apps::restart_explorer()
+            } else {
+                apps::restart_app(&key_bg)
             };
             let _ = tx.send(outcome);
             ctx.request_repaint();
@@ -452,6 +521,8 @@ enum RowAction {
     ShowAll,
     AskEnd(Piece),
     AskClose { force: bool, background_only: bool },
+    AskRestartApp,
+    AskRestartExplorer,
 }
 
 pub fn render_apps_page(app: &mut TotalControlApp, ui: &mut Ui) {
@@ -582,6 +653,7 @@ impl AppsPage {
                 look,
                 open,
                 closing: page.closing.contains(&g.key),
+                restarting: page.restarting.contains(&g.key),
                 force: page.stubborn.contains(&g.key),
                 ready,
                 mem_total,
@@ -634,9 +706,17 @@ impl AppsPage {
                     page.show_all.insert(key);
                 }
                 RowAction::AskClose { force, background_only } => {
-                    page.confirm = Some(Confirm { key, name, force, background_only, piece: None });
+                    page.confirm = Some(Confirm { key, name, action: ConfirmAction::Close { force, background_only } });
                 }
-                RowAction::AskEnd(p) => page.confirm = Some(Confirm { key, name, force: true, background_only: false, piece: Some(p) }),
+                RowAction::AskEnd(p) => {
+                    page.confirm = Some(Confirm { key, name, action: ConfirmAction::EndPiece(p) });
+                }
+                RowAction::AskRestartApp => {
+                    page.confirm = Some(Confirm { key, name, action: ConfirmAction::RestartApp });
+                }
+                RowAction::AskRestartExplorer => {
+                    page.confirm = Some(Confirm { key, name, action: ConfirmAction::RestartExplorer });
+                }
             }
         }
     }
@@ -805,6 +885,7 @@ impl AppsPage {
                     look,
                     open,
                     closing: self.closing.contains(&g.key),
+                    restarting: self.restarting.contains(&g.key),
                     force: self.stubborn.contains(&g.key),
                     ready,
                     dedicated_total,
@@ -839,10 +920,16 @@ impl AppsPage {
                     self.vram_show_all.insert(key);
                 }
                 RowAction::AskClose { force, background_only } => {
-                    self.confirm = Some(Confirm { key, name, force, background_only, piece: None });
+                    self.confirm = Some(Confirm { key, name, action: ConfirmAction::Close { force, background_only } });
                 }
                 RowAction::AskEnd(p) => {
-                    self.confirm = Some(Confirm { key, name, force: true, background_only: false, piece: Some(p) });
+                    self.confirm = Some(Confirm { key, name, action: ConfirmAction::EndPiece(p) });
+                }
+                RowAction::AskRestartApp => {
+                    self.confirm = Some(Confirm { key, name, action: ConfirmAction::RestartApp });
+                }
+                RowAction::AskRestartExplorer => {
+                    self.confirm = Some(Confirm { key, name, action: ConfirmAction::RestartExplorer });
                 }
             }
         }
@@ -912,10 +999,72 @@ struct RowState {
     look: Look,
     open: bool,
     closing: bool,
+    restarting: bool,
     force: bool,
     ready: bool,
     mem_total: u64,
     icon: Option<egui::TextureId>,
+}
+
+fn app_context_menu(resp: &egui::Response, g: &AppGroup, force: bool, busy: bool, action: &mut Option<RowAction>) {
+    if busy {
+        return;
+    }
+    let can_restart = apps::can_restart_app(g);
+    let can_explorer = !g.can_close && apps::has_restartable_explorer(g);
+    if !g.can_close && !can_explorer {
+        return;
+    }
+    resp.context_menu(|ui| {
+        ui.set_min_width(170.0);
+        if can_explorer {
+            if ui.button("Restart Windows Explorer").clicked() {
+                *action = Some(RowAction::AskRestartExplorer);
+                ui.close_menu();
+            }
+        } else {
+            if can_restart && ui.button("Restart app").clicked() {
+                *action = Some(RowAction::AskRestartApp);
+                ui.close_menu();
+            }
+            let label = if force { "Force close" } else { "Close app" };
+            if ui.button(label).clicked() {
+                let background_only = !g.procs.iter().any(|p| p.has_window);
+                *action = Some(RowAction::AskClose { force, background_only });
+                ui.close_menu();
+            }
+        }
+    });
+}
+
+fn process_context_menu(resp: &egui::Response, g: &AppGroup, piece: &ProcInfo, busy: bool, action: &mut Option<RowAction>) {
+    if busy {
+        return;
+    }
+    let is_explorer = apps::is_explorer_process(piece);
+    let can_end = g.can_close && piece.session != 0 && piece.created > 0;
+    if !is_explorer && !can_end {
+        return;
+    }
+    let can_restart = can_end && apps::can_restart_app(g);
+    resp.context_menu(|ui| {
+        ui.set_min_width(170.0);
+        if is_explorer {
+            if ui.button("Restart Windows Explorer").clicked() {
+                *action = Some(RowAction::AskRestartExplorer);
+                ui.close_menu();
+            }
+        } else {
+            if can_restart && ui.button("Restart app").clicked() {
+                *action = Some(RowAction::AskRestartApp);
+                ui.close_menu();
+            }
+            if ui.button("End process").clicked() {
+                *action = Some(RowAction::AskEnd(Piece::new(piece, g)));
+                ui.close_menu();
+            }
+        }
+    });
 }
 
 /// A quiet button: only text until the pointer is on its row.
@@ -968,7 +1117,9 @@ fn app_row(ui: &mut Ui, g: &AppGroup, st: &RowState) -> Option<RowAction> {
     paint_figures(&p, &cols, &Figures::app(g), st, 13.0);
 
     let button = Rect::from_center_size(cols.button.center(), vec2(88.0, 24.0));
-    if st.closing {
+    if st.restarting {
+        p.text(button.center(), Align2::CENTER_CENTER, "Restarting...", FontId::proportional(12.0), look.text_faint);
+    } else if st.closing {
         p.text(button.center(), Align2::CENTER_CENTER, "Closing...", FontId::proportional(12.0), look.text_faint);
     } else if g.can_close {
         let (label, color) = if st.force { ("Force close", NEON_RED) } else { ("Close app", look.text_soft) };
@@ -980,6 +1131,7 @@ fn app_row(ui: &mut Ui, g: &AppGroup, st: &RowState) -> Option<RowAction> {
         let label = if g.background { "Service" } else { "Protected" };
         p.text(button.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.0), look.text_faint.gamma_multiply(0.7));
     }
+    app_context_menu(&resp, g, st.force, st.closing || st.restarting, &mut action);
     action
 }
 
@@ -1005,7 +1157,7 @@ fn process_list(ui: &mut Ui, g: &AppGroup, st: &RowState, all: bool, closing: &H
     let shown = if all { g.procs.len() } else { SHOWN.min(g.procs.len()) };
     let mut action = None;
     for piece in &g.procs[..shown] {
-        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
         if !ui.is_rect_visible(rect) {
             continue;
         }
@@ -1028,8 +1180,11 @@ fn process_list(ui: &mut Ui, g: &AppGroup, st: &RowState, all: bool, closing: &H
         }
         paint_figures(&p, &cols, &Figures::process(piece), st, 12.0);
 
+        let busy = st.restarting || st.closing || closing.contains(&piece_id(&g.key, piece.pid));
         let button = Rect::from_center_size(cols.button.center(), vec2(56.0, 21.0));
-        if st.closing || closing.contains(&piece_id(&g.key, piece.pid)) {
+        if st.restarting && (g.can_close || apps::is_explorer_process(piece)) {
+            p.text(button.center(), Align2::CENTER_CENTER, "Restarting...", FontId::proportional(11.0), look.text_faint);
+        } else if st.closing || closing.contains(&piece_id(&g.key, piece.pid)) {
             p.text(button.center(), Align2::CENTER_CENTER, "Ending...", FontId::proportional(11.5), look.text_faint);
         } else if g.can_close && piece.session != 0 && piece.created > 0 {
             let id = ui.id().with(("tc_end", piece.pid, piece.created));
@@ -1037,6 +1192,7 @@ fn process_list(ui: &mut Ui, g: &AppGroup, st: &RowState, all: bool, closing: &H
                 action = Some(RowAction::AskEnd(Piece::new(piece, g)));
             }
         }
+        process_context_menu(&resp, g, piece, busy, &mut action);
     }
     if g.procs.len() > shown {
         let rest: u64 = g.procs[shown..].iter().map(|p| p.mem_bytes).sum();
@@ -1056,6 +1212,7 @@ struct VramRowState {
     look: Look,
     open: bool,
     closing: bool,
+    restarting: bool,
     force: bool,
     ready: bool,
     dedicated_total: u64,
@@ -1156,7 +1313,9 @@ fn vram_app_row(ui: &mut Ui, g: &AppGroup, st: &VramRowState) -> Option<RowActio
     paint_vram_figures(&p, &cols, vram_cells(g.vram_bytes, g.gpu_shared_bytes, g.gpu_pct, st), st, 13.0);
 
     let button = Rect::from_center_size(cols.button.center(), vec2(88.0, 24.0));
-    if st.closing {
+    if st.restarting {
+        p.text(button.center(), Align2::CENTER_CENTER, "Restarting...", FontId::proportional(12.0), look.text_faint);
+    } else if st.closing {
         p.text(button.center(), Align2::CENTER_CENTER, "Closing...", FontId::proportional(12.0), look.text_faint);
     } else if g.can_close {
         let (label, color) = if st.force { ("Force close", NEON_RED) } else { ("Close app", look.text_soft) };
@@ -1167,6 +1326,7 @@ fn vram_app_row(ui: &mut Ui, g: &AppGroup, st: &VramRowState) -> Option<RowActio
         let label = if g.background { "Service" } else { "Protected" };
         p.text(button.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.0), look.text_faint.gamma_multiply(0.7));
     }
+    app_context_menu(&resp, g, st.force, st.closing || st.restarting, &mut action);
     action
 }
 
@@ -1181,7 +1341,7 @@ fn vram_process_list(ui: &mut Ui, g: &AppGroup, st: &VramRowState, all: bool, cl
     let shown = if all { ordered.len() } else { default_count };
     let mut action = None;
     for piece in &ordered[..shown] {
-        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
         if !ui.is_rect_visible(rect) {
             continue;
         }
@@ -1204,8 +1364,11 @@ fn vram_process_list(ui: &mut Ui, g: &AppGroup, st: &VramRowState, all: bool, cl
         let gpu_pct = busiest_engine(piece.gpu.iter());
         paint_vram_figures(&p, &cols, vram_cells(piece.vram_bytes, piece.gpu_shared_bytes, gpu_pct, st), st, 12.0);
 
+        let busy = st.restarting || st.closing || closing.contains(&piece_id(&g.key, piece.pid));
         let button = Rect::from_center_size(cols.button.center(), vec2(56.0, 21.0));
-        if st.closing || closing.contains(&piece_id(&g.key, piece.pid)) {
+        if st.restarting && (g.can_close || apps::is_explorer_process(piece)) {
+            p.text(button.center(), Align2::CENTER_CENTER, "Restarting...", FontId::proportional(11.0), look.text_faint);
+        } else if st.closing || closing.contains(&piece_id(&g.key, piece.pid)) {
             p.text(button.center(), Align2::CENTER_CENTER, "Ending...", FontId::proportional(11.5), look.text_faint);
         } else if g.can_close && piece.session != 0 && piece.created > 0 {
             let id = ui.id().with(("tc_vram_end", piece.pid, piece.created));
@@ -1213,6 +1376,7 @@ fn vram_process_list(ui: &mut Ui, g: &AppGroup, st: &VramRowState, all: bool, cl
                 action = Some(RowAction::AskEnd(Piece::new(piece, g)));
             }
         }
+        process_context_menu(&resp, g, piece, busy, &mut action);
     }
     if ordered.len() > shown {
         let rest_count = ordered.len() - shown;
@@ -1262,28 +1426,42 @@ fn vram_outside_programs(ui: &mut Ui, look: Look, gpu: &crate::core::perf::Gpu, 
 fn confirm_dialog(page: &mut AppsPage, ctx: &egui::Context) {
     let look = page.look;
     let Some(c) = &page.confirm else { return };
-    let (title, text, button) = if let Some(p) = &c.piece {
-        let all = p.kind == PieceKind::Main || p.only_one;
-        let title = if all { format!("End all of {}?", c.name) } else { format!("End {} of {}?", p.label, c.name) };
-        (title, p.warning(&c.name), if all { "End everything" } else { "End this one" })
-    } else if c.force {
-        (
+    let (title, text, button, danger) = match &c.action {
+        ConfirmAction::EndPiece(p) => {
+            let all = p.kind == PieceKind::Main || p.only_one;
+            let title = if all { format!("End all of {}?", c.name) } else { format!("End {} of {}?", p.label, c.name) };
+            (title, p.warning(&c.name), if all { "End everything" } else { "End this one" }, true)
+        }
+        ConfirmAction::Close { force: true, .. } => (
             format!("Force close {}?", c.name),
             "It ends immediately, including any background processes. Anything you have not saved in it is lost.".to_string(),
             "Force close",
-        )
-    } else if c.background_only {
-        (
+            true,
+        ),
+        ConfirmAction::Close { background_only: true, .. } => (
             format!("Close {}?", c.name),
             "This app has no open window. Confirming will close all of its background processes immediately. Anything you have not saved in it is lost.".to_string(),
             "Close app",
-        )
-    } else {
-        (
+            false,
+        ),
+        ConfirmAction::Close { .. } => (
             format!("Close {}?", c.name),
             "Closes all windows of this app, including any background processes it leaves behind. Save your work first.".to_string(),
             "Close app",
-        )
+            false,
+        ),
+        ConfirmAction::RestartApp => (
+            format!("Restart {}?", c.name),
+            format!("Closes {} and starts it again with normal desktop rights. Save your work first.", c.name),
+            "Restart",
+            false,
+        ),
+        ConfirmAction::RestartExplorer => (
+            "Restart Windows Explorer?".to_string(),
+            "Your taskbar and open File Explorer windows will disappear for a moment and come back.".to_string(),
+            "Restart",
+            false,
+        ),
     };
     let mut answer: Option<bool> = None;
     let modal = dialog(ctx, "tc_close_app").show(ctx, |ui| {
@@ -1292,14 +1470,14 @@ fn confirm_dialog(page: &mut AppsPage, ctx: &egui::Context) {
         ui.add_space(8.0);
         ui.label(RichText::new(text).size(13.5).color(look.text_soft));
         ui.add_space(20.0);
-        answer = dialog_buttons(ui, look, button, if c.force { NEON_RED } else { look.accent }, true);
+        answer = dialog_buttons(ui, look, button, if danger { NEON_RED } else { look.accent }, true);
     });
     if modal.should_close() {
         answer = answer.or(Some(false));
     }
     if let Some(yes) = answer {
         if let Some(c) = page.confirm.take().filter(|_| yes) {
-            page.start_close(ctx, c);
+            page.start_confirm(ctx, c);
         }
     }
 }
@@ -1319,8 +1497,8 @@ mod tests {
 
         pub fn ask_for_pictures(&mut self, key: &str) {
             let g = self.groups.iter().find(|g| g.key == key).unwrap();
-            let piece = Some(Piece::new(&g.procs[0], g));
-            self.confirm = Some(Confirm { key: key.into(), name: g.name.clone(), force: true, background_only: false, piece });
+            let piece = Piece::new(&g.procs[0], g);
+            self.confirm = Some(Confirm { key: key.into(), name: g.name.clone(), action: ConfirmAction::EndPiece(piece) });
         }
 
         pub fn cancel_for_pictures(&mut self) {
@@ -1503,7 +1681,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.set_width(760.0);
                 for (closing, force) in [(false, false), (true, false), (false, true)] {
-                    let st = RowState { open: true, closing, force, look: Look::WINDOWS, ready: true, mem_total: 1, icon: None };
+                    let st = RowState { open: true, closing, restarting: false, force, look: Look::WINDOWS, ready: true, mem_total: 1, icon: None };
                     app_row(ui, &group, &st);
                     process_list(ui, &group, &st, force, &HashSet::new());
                 }

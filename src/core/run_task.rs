@@ -138,8 +138,48 @@ pub fn run(command: &str, as_admin: bool) -> Result<(), String> {
     }
 }
 
+/// A captured copy of the non-elevated Windows desktop identity, so a restarted app
+/// (including Explorer itself) can be launched with normal rights after it closes.
+#[cfg(windows)]
+pub struct DesktopToken(win::Handle);
+
+#[cfg(not(windows))]
+pub struct DesktopToken;
+
+/// Captures normal desktop rights before closing a process (needed when Total Control is elevated).
+#[cfg(windows)]
+pub fn capture_desktop_rights() -> Result<Option<DesktopToken>, String> {
+    if !crate::core::hardware::win_sys::is_elevated() {
+        return Ok(None);
+    }
+    win::desktop_token().map(|t| Some(DesktopToken(t)))
+}
+
+/// Starts a verified absolute `.exe` program with normal desktop rights.
+#[cfg(windows)]
+pub fn start_program(program: &Path, desktop: Option<&DesktopToken>) -> Result<(), String> {
+    if !program.is_absolute() || !is_program(program) || !present(program) {
+        return Err("Could not find the program file to start again.".into());
+    }
+    if crate::core::hardware::win_sys::is_elevated() {
+        let token = desktop.ok_or_else(|| "Normal desktop rights are not available, so the app was not started.".to_string())?;
+        return win::start_with_token(&token.0, program, "");
+    }
+    win::start_here(&program.display().to_string(), "", false)
+}
+
 #[cfg(not(windows))]
 pub fn run(_: &str, _: bool) -> Result<(), String> {
+    Err("Only on Windows".into())
+}
+
+#[cfg(not(windows))]
+pub fn capture_desktop_rights() -> Result<Option<DesktopToken>, String> {
+    Err("Only on Windows".into())
+}
+
+#[cfg(not(windows))]
+pub fn start_program(_: &Path, _: Option<&DesktopToken>) -> Result<(), String> {
     Err("Only on Windows".into())
 }
 
@@ -159,7 +199,7 @@ mod win {
     use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId, SW_SHOWNORMAL};
 
-    struct Handle(HANDLE);
+    pub(super) struct Handle(HANDLE);
     impl Drop for Handle {
         fn drop(&mut self) {
             if !self.0.is_null() {
@@ -207,7 +247,7 @@ mod win {
     }
 
     /// A copy of the identity the Windows desktop (Explorer) runs with.
-    fn desktop_token() -> Result<Handle, String> {
+    pub(super) fn desktop_token() -> Result<Handle, String> {
         let failed = |what: &str| format!("It was not started: {what}, so normal rights are not available.");
         unsafe {
             let mut pid = 0;
@@ -239,6 +279,10 @@ mod win {
 
     pub fn start_with_desktop_rights(program: &Path, args: &str) -> Result<(), String> {
         let token = desktop_token()?;
+        start_with_token(&token, program, args)
+    }
+
+    pub(super) fn start_with_token(token: &Handle, program: &Path, args: &str) -> Result<(), String> {
         let mut line = wide(format!("\"{}\" {args}", program.display()).trim_end());
         let dir = home();
         let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };

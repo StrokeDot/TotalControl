@@ -500,6 +500,72 @@ pub enum CloseOutcome {
     Refused,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum RestartOutcome {
+    Restarted,
+    StillRunning(usize),
+    Refused,
+    Failed(String),
+}
+
+fn canonical_explorer_path() -> std::path::PathBuf {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    std::path::PathBuf::from(root).join("explorer.exe")
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        s.trim()
+            .strip_prefix(r"\\?\")
+            .unwrap_or(s.trim())
+            .replace('/', "\\")
+            .to_ascii_lowercase()
+    };
+    let na = norm(a);
+    !na.is_empty() && na == norm(b)
+}
+
+fn is_exe_path(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    p.is_absolute() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+}
+
+/// True when this process is the user's real Windows Explorer (`%SystemRoot%\explorer.exe`).
+pub fn is_explorer_process(p: &ProcInfo) -> bool {
+    if !p.exe.eq_ignore_ascii_case("explorer.exe") || p.session == 0 || p.created == 0 {
+        return false;
+    }
+    let expected = canonical_explorer_path();
+    p.path.as_deref().is_some_and(|path| same_path(path, &expected.to_string_lossy()))
+}
+
+/// True when the Windows group contains a live user-session Windows Explorer that can be restarted.
+pub fn has_restartable_explorer(g: &AppGroup) -> bool {
+    g.key == WINDOWS_KEY && g.procs.iter().any(is_explorer_process)
+}
+
+fn restart_target_path(g: &AppGroup) -> Option<String> {
+    if !g.can_close {
+        return None;
+    }
+    main_process(g)
+        .and_then(|p| p.path.as_deref())
+        .filter(|p| is_exe_path(p))
+        .or_else(|| {
+            g.procs
+                .iter()
+                .filter(|p| p.session != 0 && own_key(p) == g.key)
+                .filter_map(|p| p.path.as_deref())
+                .find(|p| is_exe_path(p))
+        })
+        .map(str::to_string)
+}
+
+/// True when an app can be closed and started again cleanly.
+pub fn can_restart_app(g: &AppGroup) -> bool {
+    restart_target_path(g).is_some()
+}
+
 /// Re-reads the running processes, so a close always acts on what belongs to the app right now.
 fn current_members(key: &str) -> Result<Vec<ProcInfo>, CloseOutcome> {
     let groups = group_processes(win::list_processes(&mut Known::default()), std::process::id());
@@ -632,6 +698,79 @@ pub fn end_piece(key: &str, pid: u32, created: u64) -> CloseOutcome {
             Ok(_) => {}
         }
         std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Closes an app and starts its main executable again with normal desktop rights.
+pub fn restart_app(key: &str) -> RestartOutcome {
+    let groups = group_processes(win::list_processes(&mut Known::default()), std::process::id());
+    let Some(g) = groups.into_iter().find(|g| g.key == key) else {
+        return RestartOutcome::Failed("That app is no longer running.".into());
+    };
+    if !g.can_close {
+        return RestartOutcome::Refused;
+    }
+    let Some(exe) = restart_target_path(&g) else {
+        return RestartOutcome::Failed("Could not find the program file to start again.".into());
+    };
+    let desktop = match crate::core::run_task::capture_desktop_rights() {
+        Ok(t) => t,
+        Err(e) => return RestartOutcome::Failed(e),
+    };
+    match close_app(key) {
+        CloseOutcome::Refused => RestartOutcome::Refused,
+        CloseOutcome::StillRunning(n) => RestartOutcome::StillRunning(n),
+        CloseOutcome::Closed => {
+            std::thread::sleep(Duration::from_millis(350));
+            match crate::core::run_task::start_program(std::path::Path::new(&exe), desktop.as_ref()) {
+                Ok(()) => RestartOutcome::Restarted,
+                Err(e) => RestartOutcome::Failed(e),
+            }
+        }
+    }
+}
+
+/// Restarts Windows Explorer (`%SystemRoot%\explorer.exe`) with normal desktop rights.
+pub fn restart_explorer() -> RestartOutcome {
+    let explorer_path = canonical_explorer_path();
+    if !explorer_path.is_file() {
+        return RestartOutcome::Failed("Windows Explorer could not be found.".into());
+    }
+    // Capture the non-elevated desktop token BEFORE ending Explorer, because GetShellWindow()
+    // disappears once Explorer exits.
+    let desktop = match crate::core::run_task::capture_desktop_rights() {
+        Ok(t) => t,
+        Err(e) => return RestartOutcome::Failed(e),
+    };
+    let old: HashSet<(u32, u64)> = win::list_processes(&mut Known::default())
+        .into_iter()
+        .filter(is_explorer_process)
+        .map(|p| (p.pid, p.created))
+        .collect();
+    for &(pid, created) in &old {
+        let _ = win::terminate(pid, created);
+    }
+    let start = Instant::now();
+    while !old.is_empty() && start.elapsed() < Duration::from_secs(4) {
+        let still_old = win::list_processes(&mut Known::default())
+            .into_iter()
+            .any(|p| old.contains(&(p.pid, p.created)));
+        if !still_old {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // Give Windows' AutoRestartShell a short moment so we do not open a duplicate Explorer window.
+    std::thread::sleep(Duration::from_millis(600));
+    let already_back = win::list_processes(&mut Known::default())
+        .into_iter()
+        .any(|p| is_explorer_process(&p) && !old.contains(&(p.pid, p.created)));
+    if already_back {
+        return RestartOutcome::Restarted;
+    }
+    match crate::core::run_task::start_program(&explorer_path, desktop.as_ref()) {
+        Ok(()) => RestartOutcome::Restarted,
+        Err(e) => RestartOutcome::Failed(e),
     }
 }
 
@@ -1332,6 +1471,27 @@ mod tests {
         assert_eq!(outcome, CloseOutcome::Refused);
         assert_eq!(asked.get(), 0);
         assert_eq!(terminated.get(), 0);
+    }
+
+    #[test]
+    fn explorer_restart_checks_real_system_path_and_session() {
+        let mut real = proc(100, 1, &canonical_explorer_path().to_string_lossy(), false);
+        real.session = 1;
+        assert!(is_explorer_process(&real));
+
+        let mut service_session = real.clone();
+        service_session.session = 0;
+        assert!(!is_explorer_process(&service_session));
+
+        let mut spoofed = proc(101, 1, r"C:\Users\me\Downloads\explorer.exe", false);
+        spoofed.session = 1;
+        assert!(!is_explorer_process(&spoofed));
+
+        let groups = group_processes(vec![real, proc(200, 1, OPERA, false)], 999);
+        assert!(has_restartable_explorer(find(&groups, WINDOWS_KEY)));
+        assert!(!can_restart_app(find(&groups, WINDOWS_KEY)));
+        assert!(can_restart_app(find(&groups, "opera")));
+        assert!(!has_restartable_explorer(find(&groups, "opera")));
     }
 
     /// Uses a throwaway program started by this test, nothing else.
