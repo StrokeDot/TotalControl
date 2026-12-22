@@ -1006,7 +1006,7 @@ struct RowState {
     icon: Option<egui::TextureId>,
 }
 
-fn app_context_menu(resp: &egui::Response, g: &AppGroup, force: bool, busy: bool, action: &mut Option<RowAction>) {
+fn app_context_menu(resp: &egui::Response, g: &AppGroup, busy: bool, action: &mut Option<RowAction>) {
     if busy {
         return;
     }
@@ -1016,21 +1016,25 @@ fn app_context_menu(resp: &egui::Response, g: &AppGroup, force: bool, busy: bool
         return;
     }
     resp.context_menu(|ui| {
-        ui.set_min_width(170.0);
+        ui.set_min_width(175.0);
         if can_explorer {
             if ui.button("Restart Windows Explorer").clicked() {
                 *action = Some(RowAction::AskRestartExplorer);
                 ui.close_menu();
             }
         } else {
+            let background_only = !g.procs.iter().any(|p| p.has_window);
             if can_restart && ui.button("Restart app").clicked() {
                 *action = Some(RowAction::AskRestartApp);
                 ui.close_menu();
             }
-            let label = if force { "Force close" } else { "Close app" };
-            if ui.button(label).clicked() {
-                let background_only = !g.procs.iter().any(|p| p.has_window);
-                *action = Some(RowAction::AskClose { force, background_only });
+            if ui.button("Close app").clicked() {
+                *action = Some(RowAction::AskClose { force: false, background_only });
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button(RichText::new("Force close all").color(NEON_RED)).clicked() {
+                *action = Some(RowAction::AskClose { force: true, background_only });
                 ui.close_menu();
             }
         }
@@ -1048,19 +1052,25 @@ fn process_context_menu(resp: &egui::Response, g: &AppGroup, piece: &ProcInfo, b
     }
     let can_restart = can_end && apps::can_restart_app(g);
     resp.context_menu(|ui| {
-        ui.set_min_width(170.0);
+        ui.set_min_width(175.0);
         if is_explorer {
             if ui.button("Restart Windows Explorer").clicked() {
                 *action = Some(RowAction::AskRestartExplorer);
                 ui.close_menu();
             }
         } else {
+            let background_only = !g.procs.iter().any(|p| p.has_window);
             if can_restart && ui.button("Restart app").clicked() {
                 *action = Some(RowAction::AskRestartApp);
                 ui.close_menu();
             }
             if ui.button("End process").clicked() {
                 *action = Some(RowAction::AskEnd(Piece::new(piece, g)));
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button(RichText::new("Force close all").color(NEON_RED)).clicked() {
+                *action = Some(RowAction::AskClose { force: true, background_only });
                 ui.close_menu();
             }
         }
@@ -1131,7 +1141,7 @@ fn app_row(ui: &mut Ui, g: &AppGroup, st: &RowState) -> Option<RowAction> {
         let label = if g.background { "Service" } else { "Protected" };
         p.text(button.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.0), look.text_faint.gamma_multiply(0.7));
     }
-    app_context_menu(&resp, g, st.force, st.closing || st.restarting, &mut action);
+    app_context_menu(&resp, g, st.closing || st.restarting, &mut action);
     action
 }
 
@@ -1326,7 +1336,7 @@ fn vram_app_row(ui: &mut Ui, g: &AppGroup, st: &VramRowState) -> Option<RowActio
         let label = if g.background { "Service" } else { "Protected" };
         p.text(button.center(), Align2::CENTER_CENTER, label, FontId::proportional(12.0), look.text_faint.gamma_multiply(0.7));
     }
-    app_context_menu(&resp, g, st.force, st.closing || st.restarting, &mut action);
+    app_context_menu(&resp, g, st.closing || st.restarting, &mut action);
     action
 }
 
