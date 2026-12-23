@@ -10,7 +10,7 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 - **"End task should be end task, no matter if you're doing that with task manager or with total control."** (2026-12-23; also reported in F048: it went to the background, then Close app, then Force close.)
 - Better live performance graphs, and a better look in general (2026-12-23). About 0.13.0: "The animation of the graphic is bad", "I didn't like the change". The graph and the bars must **move smoothly**, only while the window is open; closed, it must not use memory or VRAM for it. About 0.13.1: "I like the animation, but I don't like how it's presented visually", "they're just lines". Shown three moving styles, chose A: glow and depth (0.13.2).
 - **Colors must make sense and be the same everywhere**: "Why RAM is yellow up", and another color below. Leave the logos alone.
-- **See everything that uses VRAM, and be able to close it**: "give me the information when everything goes and ability to close it if necessary" (2026-12-23; 5 GB was shown as "Driver, Windows and display"). Again after 0.13.3: "I terminated a process, and it still is consuming a lot of VRAM."
+- **See everything that uses VRAM, and be able to close it**: "give me the information when everything goes and ability to close it if necessary" (2026-12-23; 5 GB was shown as "Driver, Windows and display"). Again after 0.13.3: "I terminated a process, and it still is consuming a lot of VRAM." And which tab, inside Total Control itself: "I want that my task manager point me out where is each one" (not a separate Opera window).
 - One row per app, with everything it runs inside it; end one piece without closing the rest (F039, F042).
 - Restart an app or Windows Explorer from the right-click menu, and Force close all there (2026-12-23).
 - Closing Total Control closes its Task Manager window too; [X] only hides it in the tray (F050).
@@ -40,7 +40,8 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 3. A few apps have technical names or a letter instead of an icon (H039, H040).
 
 ## Known limits, don't "fix" again
-- Names of websites per browser tab are not available to other programs (H042).
+- Websites per browser tab (H042): Windows does not tell. Tested 2026-12-23: Opera's own Task Manager (Shift+Esc) can be read through UI Automation (tab, process number, GPU memory), but it must open on screen, its GPU column must be switched on, and only visible rows are filled in.
+- Opera's 4.7 GB belongs to no tab: Opera itself accounts for 380 MB in its GPU process (biggest tab 68 MB) while Windows counts 4.7 GB there. Likely left behind in that process; not proven until it is ended and measured (needs the owner's OK).
 - Windows, security tools and services have no End button, on purpose (H042).
 - Disk and network per app need administrator rights; without them they show "–", never 0 (H041).
 - GPU memory per app (`usage::share_vram`, 0.13.4): "Dedicated Usage", except for the desktop (dwm), which counts every program's windows again and gets only what is left of the card's total. "Local Usage" alone misses most of Opera and CUDA programs. Never explain a gap with "Total Committed": that is reserved, not used.
