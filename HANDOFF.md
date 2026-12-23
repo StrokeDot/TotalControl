@@ -19,9 +19,8 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 
 ## Current state
 - **NOT PUSHED**: everything after `cb92d56` (0.12.3), up to and including 0.13.2 and this handoff. Push only after the owner's OK.
-- **0.13.2 is built, not installed yet** (the app was open): `dist\TotalControl-Setup-0.13.2.exe`. The installer cuts the app off, so the owner closes it first. After installing: `icacls` on the exe.
-- **Installed: 0.13.1** in `C:\Program Files\Total Control\` (2026-12-23), not started, not yet tested by the owner.
-- Roll back: with the app closed, copy `dist\TotalControl-0.13.0-installed-backup.exe` (or the 0.12.6 one) over the installed `TotalControl.exe` (as administrator). The 0.12.6 one is the build with HENRY IV's restart menu. Older: `dist\TotalControl-Setup-0.12.6.exe`.
+- **Installed: 0.13.2** in `C:\Program Files\Total Control\` (2026-12-23), not started, not yet tested by the owner.
+- Roll back: with the app closed, copy `dist\TotalControl-0.13.1-installed-backup.exe` (or the 0.13.0 or 0.12.6 one) over the installed `TotalControl.exe` (as administrator). The 0.12.6 one is the build with HENRY IV's restart menu. Older: `dist\TotalControl-Setup-0.12.6.exe`.
 - 119 tests pass. `target\` 1.4 GB. `AGENTS.md` has an uncommitted rules sync, not from this session.
 
 ## Open: the owner tests or decides
@@ -35,7 +34,7 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 8. OK to push and to publish a release.
 
 ## Open: to do or find out
-1. **The processor reaches 100 °C**: at 08:26 and 08:27 on 2026-12-23 during builds, pump 82%; at 15% load in the Task Manager; 83 °C at 10% load with the pump and radiator fans at 100% (owner's screenshot). Cooler check still open (PC HANDOFF-102, H044).
+1. **The processor reaches 100 °C**: again at 10:22 and 10:24 on 2026-12-23 (radiator fans 55-76%); at 08:26 and 08:27 on 2026-12-23 during builds, pump 82%; at 15% load in the Task Manager; 83 °C at 10% load with the pump and radiator fans at 100% (owner's screenshot). Cooler check still open (PC HANDOFF-102, H044).
 2. Native PC Pulse Android app in the Total Control look (H036, H037, later no longer mentioned).
 3. A few apps have technical names or a letter instead of an icon (H039, H040).
 
