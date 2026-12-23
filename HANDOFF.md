@@ -20,9 +20,8 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 
 ## Current state
 - **NOT PUSHED**: everything after `cb92d56` (0.12.3), up to and including 0.13.3 and this handoff. Push only after the owner's OK.
-- **0.13.3 is built, NOT INSTALLED** (Total Control was running): `dist\TotalControl-Setup-0.13.3.exe`. Backup of the installed version: `dist\TotalControl-0.13.2-installed-backup.exe`.
-- **Installed: 0.13.2** in `C:\Program Files\Total Control\` (2026-12-23), not started, not yet tested by the owner.
-- Roll back: with the app closed, copy `dist\TotalControl-0.13.1-installed-backup.exe` (or the 0.13.0 or 0.12.6 one) over the installed `TotalControl.exe` (as administrator). The 0.12.6 one is the build with HENRY IV's restart menu. Older: `dist\TotalControl-Setup-0.12.6.exe`.
+- **Installed: 0.13.3** in `C:\Program Files\Total Control\` (2026-12-23), not started, not yet tested by the owner.
+- Roll back: with the app closed, copy `dist\TotalControl-0.13.2-installed-backup.exe` (or the 0.13.1, 0.13.0 or 0.12.6 one) over the installed `TotalControl.exe` (as administrator). The 0.12.6 one is the build with HENRY IV's restart menu. Older: `dist\TotalControl-Setup-0.12.6.exe`.
 - 122 tests pass. `target\` 1.4 GB. `AGENTS.md` has an uncommitted rules sync, not from this session.
 
 ## Open: the owner tests or decides
