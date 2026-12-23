@@ -19,6 +19,7 @@ use crate::ui::theme::{
     self, BORDER_SUBTLE, CARD_BG_ALT, NEON_AMBER, NEON_BLUE, NEON_CYAN, NEON_GREEN, NEON_PINK,
     NEON_PURPLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, card_frame, phone_frame,
 };
+use crate::ui::charts::{SERIES_CPU, SERIES_GPU, SERIES_RAM};
 use crate::ui::{ChartWindow, NavPage, TotalControlApp};
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke, Ui, pos2, vec2};
 
@@ -388,22 +389,15 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
         });
     }
 
+    // The same colors and the same gliding values as the Live Performance card below
+    let [cpu_shown, ram_shown, gpu_shown, _] = app.perf_smooth;
+
     // 2. CPU (Compact Blue Intel / Red AMD Chip + aligned Temp | % + Brand bar)
     {
         let cpu_vendor = s.identity.cpu_vendor();
         let cpu_tex = match cpu_vendor {
             crate::core::hardware::CpuVendor::Amd => &app.textures.hw_cpu_amd,
             _ => &app.textures.hw_cpu_intel,
-        };
-        let (cpu_bar_l, cpu_accent) = match cpu_vendor {
-            crate::core::hardware::CpuVendor::Amd => (
-                Color32::from_rgb(237, 28, 36),
-                Color32::from_rgb(249, 115, 22),
-            ),
-            _ => (
-                Color32::from_rgb(0, 120, 215),
-                Color32::from_rgb(56, 189, 248),
-            ),
         };
         paint_banner_header(
             ui,
@@ -426,7 +420,7 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
             RichText::new(format!("{:.0}%", s.cpu_usage_pct))
                 .size(15.0)
                 .strong()
-                .color(cpu_accent),
+                .color(SERIES_CPU),
         );
         let f1_rect = layout.band_rect(1, layout.footer_y, 12.0, 12.0);
         let mut f1 = ui.new_child(
@@ -435,7 +429,7 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         f1.set_width(f1_rect.width());
-        paint_gradient_bar(&mut f1, s.cpu_usage_pct / 100.0, 5.5, cpu_bar_l, cpu_accent);
+        paint_gradient_bar(&mut f1, cpu_shown / 100.0, 5.5, SERIES_CPU.gamma_multiply(0.6), SERIES_CPU);
     }
 
     // 3. GPU (Larger Neon Green RTX / Universal Card + aligned Temp | % + Brand bar)
@@ -444,17 +438,6 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
         let gpu_tex = match gpu_vendor {
             crate::core::hardware::GpuVendor::Nvidia => &app.textures.hw_gpu_nvidia,
             _ => &app.textures.hw_gpu_generic,
-        };
-        let (gpu_bar_l, gpu_accent) = match gpu_vendor {
-            crate::core::hardware::GpuVendor::Nvidia => (
-                Color32::from_rgb(16, 185, 129),
-                Color32::from_rgb(118, 214, 72),
-            ),
-            crate::core::hardware::GpuVendor::Amd => (
-                Color32::from_rgb(220, 38, 38),
-                Color32::from_rgb(248, 113, 113),
-            ),
-            _ => (NEON_CYAN, NEON_BLUE),
         };
         let gpu_short = gpu_model
             .replace("NVIDIA GeForce ", "GeForce ")
@@ -480,7 +463,7 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
             RichText::new(format!("{gpu_pct:.0}%"))
                 .size(15.0)
                 .strong()
-                .color(gpu_accent),
+                .color(SERIES_GPU),
         );
         let f2_rect = layout.band_rect(2, layout.footer_y, 12.0, 12.0);
         let mut f2 = ui.new_child(
@@ -489,7 +472,7 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         f2.set_width(f2_rect.width());
-        paint_gradient_bar(&mut f2, gpu_pct / 100.0, 5.5, gpu_bar_l, gpu_accent);
+        paint_gradient_bar(&mut f2, gpu_shown / 100.0, 5.5, SERIES_GPU.gamma_multiply(0.6), SERIES_GPU);
     }
 
     // 4. RAM (Compact Golden DDR5 Stick + aligned % | Used/Total GB + Warm Gold bar)
@@ -531,10 +514,10 @@ fn render_top_metrics_strip(app: &mut TotalControlApp, ui: &mut Ui) {
         f3.set_width(f3_rect.width());
         paint_gradient_bar(
             &mut f3,
-            s.ram_usage_pct / 100.0,
+            ram_shown / 100.0,
             5.5,
-            Color32::from_rgb(245, 158, 11),
-            Color32::from_rgb(253, 224, 71),
+            SERIES_RAM.gamma_multiply(0.6),
+            SERIES_RAM,
         );
     }
 
@@ -1341,7 +1324,7 @@ fn render_phone_card(app: &mut TotalControlApp, ui: &mut Ui) {
 }
 
 fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
-    use crate::ui::charts::{MetricSeries, SERIES_CPU, SERIES_GPU, SERIES_RAM, SERIES_VRAM};
+    use crate::ui::charts::{MetricSeries, SERIES_VRAM};
 
     card_frame().show(ui, |ui| {
         // Header: 3D sidebar chart icon + title + focus badge + sleek time-window selector
@@ -1426,7 +1409,7 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
 
             // Left: tall, crisp smooth-spline telemetry canvas with hover crosshair & time grid
             ui.allocate_ui(vec2(chart_w, deck_h), |ui| {
-                paint_performance_chart(ui, &pts, deck_h, window_secs, app.focused_metric);
+                paint_performance_chart(ui, &pts, deck_h, window_secs, app.focused_metric, app.graph_behind);
             });
             ui.add_space(gap);
 

@@ -57,15 +57,15 @@ pub const MENU: Color32 = Color32::from_rgb(32, 32, 32);
 pub const SELECTED: Color32 = Color32::from_rgb(45, 45, 45);
 pub const CHART_BG: Color32 = Color32::from_rgb(28, 28, 28);
 
-pub const CPU: Color32 = Color32::from_rgb(68, 178, 208);
-pub const MEMORY: Color32 = Color32::from_rgb(78, 128, 230);
-pub const DISK: Color32 = Color32::from_rgb(132, 184, 48);
+pub const CPU: Color32 = crate::ui::charts::SERIES_CPU;
+pub const MEMORY: Color32 = crate::ui::charts::SERIES_RAM;
+pub const DISK: Color32 = Color32::from_rgb(38, 190, 176);
 pub const NET: Color32 = Color32::from_rgb(222, 98, 138);
 pub const NET_SEND: Color32 = Color32::from_rgb(240, 170, 90);
-pub const DISK_WRITE: Color32 = Color32::from_rgb(230, 200, 90);
-pub const GPU: Color32 = Color32::from_rgb(186, 88, 206);
+pub const DISK_WRITE: Color32 = Color32::from_rgb(240, 140, 80);
+pub const VRAM_USE: Color32 = crate::ui::charts::SERIES_VRAM; // its memory
 /// GPU activity, drawn over the memory in the small graph.
-pub const GPU_BUSY: Color32 = Color32::from_rgb(240, 200, 250);
+pub const GPU_BUSY: Color32 = crate::ui::charts::SERIES_GPU;
 
 /// Characters of Windows' icon font.
 pub mod glyph {

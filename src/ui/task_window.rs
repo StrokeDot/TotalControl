@@ -8,6 +8,8 @@ use crate::ui::perf_page::PerfPage;
 use crate::ui::theme::{NEON_AMBER, NEON_RED};
 use egui::{Align2, CornerRadius, FontId, Margin, Rect, RichText, Sense, Ui, pos2, vec2};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -131,6 +133,8 @@ struct TaskWindow {
     menu_small: bool,
     run: RunBox,
     message: Option<(String, Instant)>,
+    /// This window was ended with End task: Total Control goes too.
+    end_all: Arc<AtomicBool>,
 }
 
 /// One line of the menu on the left. The button that folds the menu has no name.
@@ -325,6 +329,9 @@ impl eframe::App for TaskWindow {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) && crate::core::tray::close_is_end_task() {
+            self.end_all.store(true, Ordering::SeqCst);
+        }
         self.update_figures(ctx);
         self.draw(ctx);
     }
@@ -347,20 +354,39 @@ pub fn run() -> ExitCode {
         .with_inner_size([1240.0, 800.0])
         .with_min_inner_size([1000.0, 520.0])
         .with_icon(icon);
-    let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
+    let options = eframe::NativeOptions {
+        viewport,
+        centered: true,
+        #[cfg(windows)]
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+            builder.with_msg_hook(|msg| {
+                crate::core::tray::watch_posted_message(msg);
+                false // the window still gets the message
+            });
+        })),
+        ..Default::default()
+    };
+    let end_all = Arc::new(AtomicBool::new(false));
+    let asked = Arc::clone(&end_all);
     let started = eframe::run_native(
         task_manager::TITLE,
         options,
         Box::new(|cc| {
             look::apply(&cc.egui_ctx);
-            Ok(Box::new(TaskWindow::new()))
+            Ok(Box::new(TaskWindow { end_all: Arc::clone(&asked), ..TaskWindow::new() }))
         }),
     );
+    // [X] closes only this window; End task on it ends Total Control too, icon by the clock included
+    if end_all.load(Ordering::SeqCst) {
+        logger::info("tasks", "End task on the Task Manager window -> ending Total Control");
+        crate::core::tray::end_total_control();
+    }
     match started {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             logger::error("tasks", format!("The Task Manager window could not open: {e}"));
-            ExitCode::FAILURE
+            ExitCode::from(task_manager::COULD_NOT_OPEN)
         }
     }
 }

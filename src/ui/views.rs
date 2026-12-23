@@ -557,11 +557,11 @@ pub fn render_lighting_page(app: &mut TotalControlApp, ui: &mut Ui, is_motherboa
 
 pub fn render_performance_page(app: &mut TotalControlApp, ui: &mut Ui) {
     let points = app.history_window(app.chart_window.seconds(), 180);
-    performance_page(ui, &app.snapshot, &points, &mut app.chart_window, &mut app.focused_metric);
+    performance_page(ui, &app.snapshot, &points, &mut app.chart_window, &mut app.focused_metric, app.perf_smooth, app.graph_behind);
 }
 
 /// The graph, four tiles that pick a line in it, and the remaining figures in two lists.
-fn performance_page(ui: &mut Ui, s: &HardwareSnapshot, points: &[(f32, TelemetryPoint)], window: &mut ChartWindow, focused: &mut Option<MetricSeries>) {
+fn performance_page(ui: &mut Ui, s: &HardwareSnapshot, points: &[(f32, TelemetryPoint)], window: &mut ChartWindow, focused: &mut Option<MetricSeries>, bars: [f32; 4], behind: f32) {
     ui.label(RichText::new("Live System Performance").size(22.0).strong());
     ui.add_space(8.0);
     card_frame().show(ui, |ui| {
@@ -576,7 +576,7 @@ fn performance_page(ui: &mut Ui, s: &HardwareSnapshot, points: &[(f32, Telemetry
             });
         });
         ui.add_space(6.0);
-        paint_performance_chart(ui, points, 300.0, window.seconds(), *focused);
+        paint_performance_chart(ui, points, 300.0, window.seconds(), *focused, behind);
     });
     ui.add_space(10.0);
 
@@ -594,8 +594,9 @@ fn performance_page(ui: &mut Ui, s: &HardwareSnapshot, points: &[(f32, Telemetry
         (MetricSeries::Vram, s.vram_used_mb.map(|_| s.vram_usage_pct()), String::new(), vram),
     ];
     ui.columns(4, |cols| {
-        for (ui, (series, pct, side, below)) in cols.iter_mut().zip(tiles) {
-            if usage_tile(ui, series, pct, &side, &below, *focused == Some(series)) {
+        let [cpu, ram, gpu, vram] = bars;
+        for ((ui, (series, pct, side, below)), bar) in cols.iter_mut().zip(tiles).zip([cpu, gpu, ram, vram]) {
+            if usage_tile(ui, series, pct, bar, &side, &below, *focused == Some(series)) {
                 *focused = (*focused != Some(series)).then_some(series);
             }
         }
@@ -624,7 +625,7 @@ fn performance_page(ui: &mut Ui, s: &HardwareSnapshot, points: &[(f32, Telemetry
 }
 
 /// One big percentage with a bar. Returns true when clicked.
-fn usage_tile(ui: &mut Ui, series: MetricSeries, pct: Option<f32>, side: &str, below: &str, chosen: bool) -> bool {
+fn usage_tile(ui: &mut Ui, series: MetricSeries, pct: Option<f32>, shown: f32, side: &str, below: &str, chosen: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 92.0), egui::Sense::click());
     let p = ui.painter();
     let edge = if chosen { series.color() } else if resp.hovered() { TEXT_MUTED } else { BORDER_SUBTLE };
@@ -641,7 +642,7 @@ fn usage_tile(ui: &mut Ui, series: MetricSeries, pct: Option<f32>, side: &str, b
     fit_text(p, egui::pos2(inner.right(), inner.top() + 40.0), egui::Align2::RIGHT_CENTER, below, small, TEXT_MUTED, room);
     let bar = egui::Rect::from_min_max(egui::pos2(inner.left(), inner.bottom() - 6.0), inner.max);
     p.rect_filled(bar, CornerRadius::same(3), series.color().gamma_multiply(0.18));
-    let share = pct.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
+    let share = shown.clamp(0.0, 100.0) / 100.0;
     if share > 0.0 {
         let full = egui::Rect::from_min_size(bar.min, vec2((bar.width() * share).max(6.0), bar.height()));
         p.rect_filled(full, CornerRadius::same(3), series.color());
@@ -1801,7 +1802,7 @@ mod tests {
         let ctx = egui::Context::default();
         for (s, p, mut focus) in [(&snapshot, &points[..], None), (&snapshot, &points[..], Some(MetricSeries::Vram)), (&HardwareSnapshot::default(), &[][..], None)] {
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| performance_page(ui, s, p, &mut ChartWindow::FiveMin, &mut focus));
+                egui::CentralPanel::default().show(ctx, |ui| performance_page(ui, s, p, &mut ChartWindow::OneMin, &mut focus, [31.0, 70.0, 48.0, 45.0], 1.6));
             });
         }
     }
@@ -1818,7 +1819,7 @@ mod tests {
         let mut textures = Default::default();
         for (name, mut focus, pointer) in [("live", None, Some(egui::pos2(760.0, 200.0))), ("live-one", Some(MetricSeries::Gpu), None)] {
             crate::ui::snapshot::save(&ctx, &mut textures, &folder.join(format!("{name}.png")), vec2(1100.0, 740.0), 1.5, pointer, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| performance_page(ui, &s, &points, &mut ChartWindow::FiveMin, &mut focus));
+                egui::CentralPanel::default().show(ctx, |ui| performance_page(ui, &s, &points, &mut ChartWindow::OneMin, &mut focus, [31.0, 70.0, 48.0, 45.0], 1.6));
             });
         }
     }

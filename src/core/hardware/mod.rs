@@ -527,7 +527,11 @@ impl TelemetryHistory {
         self.pushed += 1;
     }
 
-    /// The trailing `window_secs` as (seconds ago, values), oldest first, ending with the newest
+    pub fn pushed(&self) -> u64 {
+        self.pushed
+    }
+
+    /// The trailing `window_secs` (and a few seconds more, which slide out of the graph) as (seconds ago, values), oldest first, ending with the newest
     /// sample at 0. Longer windows are averaged in blocks of whole seconds; the blocks stay in place
     /// while time moves on, so the line slides instead of trembling.
     pub fn window(&self, window_secs: usize, max_points: usize) -> Vec<(f32, TelemetryPoint)> {
@@ -535,8 +539,8 @@ impl TelemetryHistory {
         if len == 0 || max_points == 0 {
             return Vec::new();
         }
-        let take = len.min(window_secs.max(1));
         let block = window_secs.max(1).div_ceil(max_points) as u64;
+        let take = len.min(window_secs.max(1) + 4 * block as usize);
         let first = self.pushed - take as u64;
         let mut out: Vec<(f32, TelemetryPoint)> = Vec::with_capacity(take / block as usize + 2);
         let mut at = first;
@@ -558,8 +562,8 @@ impl TelemetryHistory {
             ));
             at = end;
         }
-        if let (Some(last), Some(now)) = (out.last_mut(), self.samples.back()) {
-            *last = (0.0, now.clone());
+        if let Some(now) = self.samples.back().filter(|_| out.last().is_some_and(|l| l.0 > 0.0)) {
+            out.push((0.0, now.clone()));
         }
         out
     }
@@ -940,9 +944,9 @@ mod tests {
         }
         assert_eq!(h.len(), 100);
         let w = h.window(60, 20);
-        assert_eq!(w.len(), 20);
-        assert_eq!((w[0].0, w[0].1.cpu_pct), (58.0, 91.0), "average of 90, 91 and 92");
-        assert_eq!((w[19].0, w[19].1.cpu_pct), (0.0, 149.0), "ends with the newest sample");
+        assert_eq!(w.len(), 25);
+        assert_eq!((w[4].0, w[4].1.cpu_pct), (58.0, 91.0), "average of 90, 91 and 92");
+        assert_eq!((w[24].0, w[24].1.cpu_pct), (0.0, 149.0), "ends with the newest sample");
         // Not running for long yet: only as far back as there is data
         let mut h = TelemetryHistory::new(100);
         (0..10).for_each(|_| h.push(w[0].1.clone()));

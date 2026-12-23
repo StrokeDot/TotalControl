@@ -776,7 +776,7 @@ impl AppsPage {
             } else if ratio >= 0.85 {
                 theme::NEON_AMBER
             } else {
-                crate::ui::look::GPU
+                crate::ui::look::VRAM_USE
             };
             let fill = Rect::from_min_max(bar.min, pos2(bar.left() + bar.width() * ratio, bar.bottom()));
             p.rect_filled(fill, CornerRadius::same(4), fill_color);
@@ -1267,7 +1267,7 @@ fn vram_section_title(ui: &mut Ui, look: Look, groups: &[&AppGroup], dedicated_t
         ["...".into(), "...".into(), "...".into(), "...".into()]
     };
     for (text, cell) in texts.into_iter().zip(cols.cells) {
-        p.text(pos2(cell.right() - 10.0, y), Align2::RIGHT_CENTER, text, FontId::proportional(14.5), crate::ui::look::GPU);
+        p.text(pos2(cell.right() - 10.0, y), Align2::RIGHT_CENTER, text, FontId::proportional(14.5), crate::ui::look::VRAM_USE);
     }
 }
 

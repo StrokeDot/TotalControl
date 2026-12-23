@@ -7,11 +7,12 @@ use crate::ui::theme::{
 };
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, Vec2, pos2, vec2};
 
-/// Four lines that cross each other: checked to stay apart on the dark background, also for color-blind eyes.
-pub const SERIES_CPU: Color32 = Color32::from_rgb(34, 167, 224); // blue
-pub const SERIES_GPU: Color32 = Color32::from_rgb(224, 133, 31); // orange
-pub const SERIES_RAM: Color32 = Color32::from_rgb(139, 108, 240); // violet
-pub const SERIES_VRAM: Color32 = Color32::from_rgb(31, 169, 122); // green
+/// One color per part, the same everywhere in the app: the strip at the top of the Dashboard, the
+/// graphs, the bars and the Task Manager. Checked to stay apart, also for color-blind eyes.
+pub const SERIES_CPU: Color32 = Color32::from_rgb(56, 189, 248); // blue
+pub const SERIES_GPU: Color32 = Color32::from_rgb(63, 174, 58); // green
+pub const SERIES_RAM: Color32 = Color32::from_rgb(252, 208, 52); // gold
+pub const SERIES_VRAM: Color32 = Color32::from_rgb(169, 112, 255); // violet
 const PLOT_BG: Color32 = Color32::from_rgb(10, 14, 28);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,37 +59,119 @@ impl MetricSeries {
     }
 }
 
-/// Smooth Catmull-Rom spline sampler clamped safely inside the plot vertical bounds (zero overshoot).
-pub fn smooth_curve_points(raw: &[Pos2], min_y: f32, max_y: f32, subdivisions: usize) -> Vec<Pos2> {
+/// Moves a graph steadily to the left between two measurements, instead of one jump per second.
+/// The graph runs a moment behind, so the piece that comes into view is always already known.
+#[derive(Debug, Clone)]
+pub struct Slide {
+    /// How far behind the newest measurement the graph is when the next one arrives.
+    rest: f64,
+    shown: f64,
+    pushed: u64,
+    every: f64,
+    /// Measurements per second.
+    speed: f64,
+    arrived: f64,
+    last: f64,
+}
+
+impl Slide {
+    /// For curved lines: the shape of a piece depends on the measurement after it.
+    pub fn curved() -> Self {
+        Self::new(1.15)
+    }
+
+    pub fn straight() -> Self {
+        Self::new(0.15)
+    }
+
+    fn new(rest: f64) -> Self {
+        Self { rest, shown: 0.0, pushed: 0, every: 1.0, speed: 1.0, arrived: 0.0, last: 0.0 }
+    }
+
+    /// `pushed`: how many measurements there were ever; `now`: seconds on any steady clock.
+    /// Returns how many measurements the right edge of the graph is behind the newest one.
+    pub fn step(&mut self, pushed: u64, now: f64) -> f32 {
+        let passed = (now - self.last).max(0.0);
+        self.last = now;
+        self.shown += passed * self.speed;
+        if pushed != self.pushed {
+            let first = self.pushed == 0;
+            if !first && pushed == self.pushed + 1 {
+                self.every += ((now - self.arrived).clamp(0.5, 2.0) - self.every) * 0.2;
+            }
+            self.pushed = pushed;
+            self.arrived = now;
+            let behind = pushed as f64 - self.shown;
+            if first || !(self.rest - 0.15..self.rest + 3.0).contains(&behind) {
+                // Just opened, or it was hidden for a while: start in place
+                self.shown = pushed as f64 - self.rest - 1.0;
+                self.speed = 1.0 / self.every;
+            } else {
+                // Half way to the exact speed, so an uneven measurement is not seen as a jerk
+                self.speed += ((behind - self.rest).max(0.0) / self.every - self.speed) * 0.5;
+            }
+        }
+        self.shown = self.shown.min(self.pushed as f64 - self.rest + 0.15);
+        (self.pushed as f64 - self.shown) as f32
+    }
+}
+
+/// Glides values to their targets with a soft start and a soft stop. True while something moves.
+pub fn glide<const N: usize>(shown: &mut [f32; N], speed: &mut [f32; N], targets: [f32; N], dt: f32) -> bool {
+    const PULL: f32 = 5.0; // about a second to arrive
+    let fade = (-PULL * dt).exp();
+    let mut moving = false;
+    for ((x, v), target) in shown.iter_mut().zip(speed.iter_mut()).zip(targets) {
+        let away = *x - target;
+        if away.abs() < 0.05 && v.abs() < 0.2 {
+            (*x, *v) = (target, 0.0);
+            continue;
+        }
+        let part = (*v + PULL * away) * dt;
+        *v = (*v - PULL * part) * fade;
+        *x = target + (away + part) * fade;
+        moving = true;
+    }
+    moving
+}
+
+/// A soft line through all points that never goes above or below the two values it connects.
+pub fn smooth_curve_points(raw: &[Pos2]) -> Vec<Pos2> {
     let n = raw.len();
-    if n < 3 || subdivisions <= 1 {
+    if n < 3 {
         return raw.to_vec();
     }
-    let mut out = Vec::with_capacity((n - 1) * subdivisions + 1);
-    for i in 0..(n - 1) {
-        let p0 = raw[i.saturating_sub(1)];
-        let p1 = raw[i];
-        let p2 = raw[i + 1];
-        let p3 = raw[(i + 2).min(n - 1)];
-
-        out.push(p1);
-        for s in 1..subdivisions {
-            let t = s as f32 / subdivisions as f32;
-            let t2 = t * t;
-            let t3 = t2 * t;
-            let x = p1.x + (p2.x - p1.x) * t;
-            let y_raw = 0.5
-                * ((2.0 * p1.y)
-                    + (-p0.y + p2.y) * t
-                    + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
-                    + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
-            // Never above or below the two real values it connects
-            let y = y_raw.clamp(p1.y.min(p2.y), p1.y.max(p2.y)).clamp(min_y, max_y);
-            out.push(pos2(x, y));
+    let slope = |i: usize| (raw[i + 1].y - raw[i].y) / (raw[i + 1].x - raw[i].x).max(1e-3);
+    let tangent = |i: usize| {
+        if i == 0 || i == n - 1 {
+            return 0.0;
+        }
+        let (a, b) = (slope(i - 1), slope(i));
+        // Level at every peak and valley
+        if a * b <= 0.0 { 0.0 } else { 2.0 * a * b / (a + b) }
+    };
+    let mut out = Vec::with_capacity(n * 6);
+    for i in 0..n - 1 {
+        let (p, q) = (raw[i], raw[i + 1]);
+        let (from, to, dx) = (tangent(i), tangent(i + 1), q.x - p.x);
+        out.push(p);
+        let steps = (dx / 1.5).clamp(1.0, 12.0) as usize;
+        for s in 1..steps {
+            let t = s as f32 / steps as f32;
+            let (t2, t3) = (t * t, t * t * t);
+            let y = p.y * (2.0 * t3 - 3.0 * t2 + 1.0) + q.y * (3.0 * t2 - 2.0 * t3) + dx * (from * (t3 - 2.0 * t2 + t) + to * (t3 - t2));
+            out.push(pos2(p.x + dx * t, y));
         }
     }
     out.push(raw[n - 1]);
     out
+}
+
+/// Height of a line at `x`.
+fn height_at(line: &[Pos2], x: f32) -> Option<f32> {
+    let i = line.partition_point(|p| p.x < x);
+    let (a, b) = (line.get(i.checked_sub(1)?)?, line.get(i)?);
+    Some(a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x).max(1e-3))
 }
 
 fn format_time_offset(secs_ago: usize) -> String {
@@ -121,13 +204,14 @@ fn spread_labels(ys: &mut [f32], gap: f32, top: f32, bottom: f32) {
 
 /// Usage over time in percent, newest at the right. Each line is named with its value at its end;
 /// resting the pointer on the graph shows every value at that moment.
-/// `points`: (seconds ago, values), as `TelemetryHistory::window` gives them.
+/// `points`: (seconds ago, values), as `TelemetryHistory::window` gives them. `behind`: see `Slide`.
 pub fn paint_performance_chart(
     ui: &mut egui::Ui,
     points: &[(f32, TelemetryPoint)],
     height: f32,
     window_secs: usize,
     focused: Option<MetricSeries>,
+    behind: f32,
 ) {
     const NAMES: f32 = 78.0;
     let width = ui.available_width().max(260.0);
@@ -161,49 +245,56 @@ pub fn paint_performance_chart(
         painter.text(pos2(plot.left() + t * plot.width(), rect.bottom() - 12.0), align, format_time_offset(ago), font.clone(), color);
     }
 
-    if points.len() < 2 {
+    if points.iter().filter(|(ago, _)| *ago >= behind).count() < 2 {
         painter.text(plot.center(), egui::Align2::CENTER_CENTER, "Measuring...", FontId::proportional(13.0), TEXT_MUTED);
         return;
     }
 
     // Placed by its real age: with 40 seconds of data, a 5-minute graph is only filled at the right
-    let x_of = |ago: f32| plot.right() - (ago / window_secs.max(1) as f32).clamp(0.0, 1.0) * plot.width();
+    let x_of = |ago: f32| plot.right() - (ago - behind) / window_secs.max(1) as f32 * plot.width();
     let y_of = |pct: f32| plot.bottom() - (pct.clamp(0.0, 100.0) / 100.0) * plot.height();
     let shown = |s: MetricSeries| focused.is_none_or(|f| f == s);
 
+    // The lines slide in at the right edge and out at the left one
+    let window = Rect::from_x_y_ranges(plot.x_range(), plot.top() - 2.0..=plot.bottom() + 2.0);
+    let inside = painter.with_clip_rect(window.intersect(painter.clip_rect()));
+    let mut ends = [plot.bottom(); 4];
     let mut order = [MetricSeries::Vram, MetricSeries::Ram, MetricSeries::Gpu, MetricSeries::Cpu];
     order.sort_by_key(|s| focused == Some(*s)); // the chosen one on top
     for series in order {
         let color = series.color();
         let raw: Vec<Pos2> = points.iter().map(|(ago, p)| pos2(x_of(*ago), y_of(series.extract(p)))).collect();
-        let end = raw[raw.len() - 1];
-        let smooth = smooth_curve_points(&raw, plot.top(), plot.bottom(), 4);
+        let smooth = smooth_curve_points(&raw);
+        let end = pos2(plot.right(), height_at(&smooth, plot.right()).unwrap_or(raw[raw.len() - 1].y));
+        ends[series as usize] = end.y;
         if !shown(series) {
-            painter.add(Shape::line(smooth, Stroke::new(1.2_f32, color.gamma_multiply(0.22))));
+            inside.add(Shape::line(smooth, Stroke::new(1.2_f32, color.gamma_multiply(0.22))));
             continue;
         }
         // One filled area at most; more of them turn into mud
         if focused == Some(series) {
-            painter.add(Shape::mesh(fading_area(&smooth, plot.top(), plot.bottom(), color, 0.38)));
+            inside.add(Shape::mesh(fading_area(&smooth, plot.top(), plot.bottom(), color, 0.38)));
         }
-        painter.add(Shape::line(smooth, Stroke::new(2.0_f32, color)));
+        inside.add(Shape::line(smooth, Stroke::new(2.0_f32, color)));
         painter.circle(end, 4.0, color, Stroke::new(2.0_f32, PLOT_BG));
     }
 
     // Names with the current value, at the end of the lines
     let now = &points[points.len() - 1].1;
     let named: Vec<MetricSeries> = MetricSeries::ALL.into_iter().filter(|s| shown(*s)).collect();
-    let mut ys: Vec<f32> = named.iter().map(|s| y_of(s.extract(now))).collect();
+    let mut ys: Vec<f32> = named.iter().map(|s| ends[*s as usize]).collect();
     spread_labels(&mut ys, 15.0, plot.top(), plot.bottom());
     for (s, y) in named.iter().zip(ys) {
         let x = plot.right() + 11.0;
+        // Names change places softly when two lines cross
+        let y = ui.ctx().animate_value_with_time(resp.id.with(s.label()), y, 0.3);
         painter.rect_filled(Rect::from_center_size(pos2(x, y), vec2(3.0, 11.0)), CornerRadius::same(1), s.color());
         painter.text(pos2(x + 6.0, y), egui::Align2::LEFT_CENTER, s.label(), font.clone(), TEXT_SECONDARY);
         painter.text(pos2(rect.right() - 7.0, y), egui::Align2::RIGHT_CENTER, format!("{:.0}", s.extract(now)), font.clone(), TEXT_PRIMARY);
     }
 
     let Some(pointer) = resp.hover_pos().filter(|p| plot.expand(4.0).contains(*p)) else { return };
-    let nearest = points.iter().min_by(|a, b| (x_of(a.0) - pointer.x).abs().total_cmp(&(x_of(b.0) - pointer.x).abs()));
+    let nearest = points.iter().filter(|(ago, _)| *ago >= behind).min_by(|a, b| (x_of(a.0) - pointer.x).abs().total_cmp(&(x_of(b.0) - pointer.x).abs()));
     let Some((ago, point)) = nearest else { return };
     let cx = x_of(*ago);
     painter.vline(cx, plot.y_range(), Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(203, 213, 225, 95)));
@@ -215,7 +306,7 @@ pub fn paint_performance_chart(
     let tip = Rect::from_min_size(pos2(left, plot.top() + 2.0), size);
     let edge = Stroke::new(1.0_f32, Color32::from_rgb(56, 68, 108));
     painter.rect(tip, CornerRadius::same(8), Color32::from_rgba_unmultiplied(16, 22, 42, 245), edge, egui::StrokeKind::Inside);
-    let when = match ago.round() as usize {
+    let when = match (ago - behind).round() as usize {
         0 => "Now".to_string(),
         s if s < 60 => format!("{s} s ago"),
         s => format!("{} min {:02} s ago", s / 60, s % 60),
@@ -384,13 +475,51 @@ mod tests {
     #[test]
     fn spline_interpolation_preserves_endpoints_and_clamps_bounds() {
         let raw = vec![pos2(0.0, 100.0), pos2(10.0, 0.0), pos2(20.0, 100.0), pos2(30.0, 50.0)];
-        let smoothed = smooth_curve_points(&raw, 0.0, 100.0, 4);
+        let smoothed = smooth_curve_points(&raw);
         assert_eq!(smoothed.first().copied(), Some(raw[0]));
         assert_eq!(smoothed.last().copied(), Some(raw[3]));
         assert!(smoothed.iter().all(|p| p.y >= 0.0 && p.y <= 100.0));
         assert_eq!(format_time_offset(0), "Now");
         assert_eq!(format_time_offset(45), "-45s");
         assert_eq!(format_time_offset(300), "-5m");
+    }
+
+    /// Uneven measurements, 60 pictures a second: the graph never stops, jumps or runs backwards.
+    #[test]
+    fn the_graph_slides_evenly_between_measurements() {
+        for (mut slide, least) in [(Slide::curved(), 1.0), (Slide::straight(), 0.0)] {
+            let (mut pushed, mut next, mut before) = (1u64, 1.0, None);
+            for frame in 0..60 * 60 {
+                let now = frame as f64 / 60.0;
+                if now >= next {
+                    pushed += 1;
+                    next += 1.04 + 0.06 * (pushed as f64 * 2.3).sin();
+                }
+                let behind = slide.step(pushed, now);
+                assert!(behind >= least - 0.001 && behind < least + 1.6, "{behind} behind at {now}");
+                let place = pushed as f64 - behind as f64;
+                if let Some(before) = before.replace(place).filter(|_| now > 6.0) {
+                    let speed = (place - before) * 60.0;
+                    assert!((0.75..1.2).contains(&speed), "speed {speed} at {now}");
+                }
+            }
+            // Back from the tray after five minutes: in place at once
+            assert!(slide.step(pushed + 300, 360.0) < least as f32 + 1.2);
+        }
+    }
+
+    #[test]
+    fn bars_glide_without_a_jerk_and_arrive() {
+        let (mut shown, mut speed) = ([10.0], [0.0]);
+        let mut steps = Vec::new();
+        for _ in 0..120 {
+            let before = shown[0];
+            glide(&mut shown, &mut speed, [70.0], 1.0 / 60.0);
+            steps.push(shown[0] - before);
+        }
+        assert!(steps[0] < 1.0, "soft start, not a jump: {}", steps[0]);
+        assert!(steps.iter().all(|s| (-0.01..2.0).contains(s)), "{steps:?}");
+        assert!((shown[0] - 70.0).abs() < 0.3, "{shown:?}");
     }
 
     #[test]

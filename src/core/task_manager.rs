@@ -69,9 +69,26 @@ pub fn open() {
         return;
     }
     let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--tasks").spawn());
-    if let Err(e) = started {
-        crate::core::logger::error("tasks", format!("Could not open the Task Manager window: {e}"));
-    }
+    let mut window = match started {
+        Ok(window) => window,
+        Err(e) => return crate::core::logger::error("tasks", format!("Could not open the Task Manager window: {e}")),
+    };
+    // End task on the window ends Total Control too, instead of leaving it by the clock
+    std::thread::spawn(move || {
+        if window.wait().is_ok_and(|end| was_ended(end.code())) {
+            crate::core::logger::info("tasks", "The Task Manager window was ended -> ending Total Control");
+            crate::core::tray::end_total_control();
+        }
+    });
+}
+
+/// How the window's process says that it could not open.
+pub const COULD_NOT_OPEN: u8 = 2;
+
+/// True when another program ended the window's process. Not after a normal close, a window that
+/// could not open, or a crash (Rust's 101, or one of Windows' own error numbers).
+fn was_ended(code: Option<i32>) -> bool {
+    code.is_some_and(|c| c > 0 && c != COULD_NOT_OPEN as i32 && c != 101)
 }
 
 /// True when this process may show the window. The lock is held until the process ends.
@@ -104,7 +121,7 @@ fn same_exe_path(a: &str, b: &str) -> bool {
     !na.is_empty() && na == norm(b)
 }
 
-/// Closes an open Task Manager window when Total Control exits (polite WM_CLOSE first,
+/// Closes an open Task Manager window when Total Control exits (politely first,
 /// then TerminateProcess only if it does not close within 2 seconds and is our own executable).
 #[cfg(windows)]
 pub fn close_existing() {
@@ -113,7 +130,7 @@ pub fn close_existing() {
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, PostMessageW, SC_CLOSE, WM_SYSCOMMAND};
 
     struct Handle(HANDLE);
     impl Drop for Handle {
@@ -148,7 +165,8 @@ pub fn close_existing() {
         if !same_exe_path(&target_exe, &self_exe) {
             return;
         }
-        let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        // As if [X] was clicked: a bare WM_CLOSE would count as an End task
+        let _ = PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE as usize, 0);
         if WaitForSingleObject(proc_h.0, 2000) != WAIT_OBJECT_0 {
             let _ = TerminateProcess(proc_h.0, 0);
             crate::core::usage::stop_network(NET_WINDOW);
@@ -181,6 +199,20 @@ mod tests {
             r"C:\Windows\System32\Taskmgr.exe",
         ));
         assert!(!same_exe_path("", ""));
+    }
+
+    /// End task in Windows' Task Manager on a stand-in for the window, against every other ending.
+    #[test]
+    fn only_being_ended_counts_as_end_task() {
+        #[cfg(windows)]
+        {
+            let mut window = std::process::Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+            window.kill().unwrap();
+            assert!(was_ended(window.wait().unwrap().code()));
+        }
+        for other in [Some(0), Some(COULD_NOT_OPEN as i32), Some(101), Some(0xC0000005u32 as i32), None] {
+            assert!(!was_ended(other), "{other:?}");
+        }
     }
 
     #[test]

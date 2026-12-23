@@ -108,6 +108,11 @@ pub struct TotalControlApp {
     pub fan_angles: HashMap<String, f32>,
     /// Smoothly interpolated [CPU, RAM, GPU, VRAM] usage percentages (`0.0..=100.0`) for fluid consumption bars.
     pub perf_smooth: [f32; 4],
+    perf_speed: [f32; 4],
+    slide: charts::Slide,
+    /// How far the live graph runs behind the newest measurement (see `charts::Slide`).
+    pub graph_behind: f32,
+    started: Instant,
     /// Tracks whether the window was minimized or hidden to tray on the previous frame.
     was_window_sleeping: bool,
     /// Starts a smooth ~650ms fan spin-up & wake shimmer whenever un-minimized / restored from tray.
@@ -447,6 +452,10 @@ impl TotalControlApp {
             ram_stick_lifts: [0.0; 4],
             fan_angles: HashMap::new(),
             perf_smooth: initial_perf_smooth,
+            perf_speed: [0.0; 4],
+            slide: charts::Slide::curved(),
+            graph_behind: 0.0,
+            started: Instant::now(),
             was_window_sleeping: start_minimized,
             wake_anim_start: None,
             chart_window: ChartWindow::OneMin,
@@ -740,12 +749,18 @@ impl TotalControlApp {
             self.snapshot.gpu_usage_pct.unwrap_or(0.0).clamp(0.0, 100.0),
             self.snapshot.vram_usage_pct().clamp(0.0, 100.0),
         ];
-        let perf_animating = step_smooth_metrics(
-            &mut self.perf_smooth,
-            perf_targets,
-            dt,
-            self.config.low_gpu_mode,
-        );
+        // Bars and graph move only on the two pages that show them; hidden or minimized costs nothing
+        let shows_graph = matches!(self.page, NavPage::Dashboard | NavPage::Performance);
+        let perf_animating = if self.config.low_gpu_mode || !shows_graph {
+            self.perf_smooth = perf_targets;
+            self.perf_speed = [0.0; 4];
+            self.graph_behind = 0.0;
+            false
+        } else {
+            let pushed = self.hw_history.lock().map(|h| h.pushed()).unwrap_or(0);
+            self.graph_behind = self.slide.step(pushed, self.started.elapsed().as_secs_f64());
+            charts::glide(&mut self.perf_smooth, &mut self.perf_speed, perf_targets, dt)
+        };
 
         (ram_animating, tab_animating || wake_animating || perf_animating)
     }
@@ -1663,36 +1678,6 @@ pub(crate) fn clamp_custom_fan_percent(is_pump: bool, raw_pct: f32) -> f32 {
     raw_pct.clamp(min_p, 100.0).round()
 }
 
-/// Smoothly eases displayed `[CPU, RAM, GPU, VRAM]` percentages toward live targets so consumption
-/// bars glide smoothly (snaps immediately in Low-GPU Lite Mode so idle GPU stays at 0%).
-pub(crate) fn step_smooth_metrics(
-    current: &mut [f32; 4],
-    targets: [f32; 4],
-    dt: f32,
-    low_gpu_mode: bool,
-) -> bool {
-    if low_gpu_mode {
-        *current = targets;
-        return false;
-    }
-    let alpha = (dt * 7.5).clamp(0.0, 1.0);
-    let mut moving = false;
-    for (cur, tgt) in current.iter_mut().zip(targets.iter()) {
-        let diff = *tgt - *cur;
-        if diff.abs() < 0.2 {
-            *cur = *tgt;
-        } else {
-            *cur += diff * alpha;
-            if (*tgt - *cur).abs() < 0.2 {
-                *cur = *tgt;
-            } else {
-                moving = true;
-            }
-        }
-    }
-    moving
-}
-
 /// Adaptive UI repaint cadence so minimized/hidden states (and Low-GPU Lite Mode)
 /// cost near-zero GPU & CPU while visible animated pages stay smooth even before clicking inside.
 #[allow(clippy::too_many_arguments)]
@@ -1725,7 +1710,9 @@ pub(crate) fn choose_repaint_interval(
     if tab_animating || ram_animating {
         return Duration::from_millis(16);
     }
-    if (matches!(page, NavPage::Dashboard | NavPage::Cooling) && any_fan_spinning)
+    // The live graph slides all the time while it can be seen
+    if matches!(page, NavPage::Dashboard | NavPage::Performance)
+        || (page == NavPage::Cooling && any_fan_spinning)
         || (matches!(
             page,
             NavPage::Dashboard | NavPage::LightingMotherboard | NavPage::LightingRam
@@ -1817,17 +1804,6 @@ mod tests {
         assert_eq!(clamp_custom_fan_percent(true, 120.0), 100.0);
         assert_eq!(clamp_custom_fan_percent(false, 0.0), 0.0);
         assert_eq!(clamp_custom_fan_percent(false, 45.6), 46.0);
-    }
-
-    #[test]
-    fn smooth_metrics_glides_and_snaps_in_lite_mode() {
-        let mut cur = [10.0, 20.0, 30.0, 40.0];
-        let tgt = [50.0, 60.0, 70.0, 80.0];
-        assert!(step_smooth_metrics(&mut cur, tgt, 0.033, false));
-        assert!(cur[0] > 10.0 && cur[0] < 50.0);
-        // Low-GPU Lite mode snaps immediately without requesting extra frames
-        assert!(!step_smooth_metrics(&mut cur, tgt, 0.033, true));
-        assert_eq!(cur, tgt);
     }
 
     /// Picture of the switch in its three states: `TC_SHOTS=<folder> cargo test switch_picture -- --ignored`
