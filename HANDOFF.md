@@ -41,7 +41,7 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 
 ## Known limits, don't "fix" again
 - Websites per browser tab (H042): Windows does not tell. Tested 2026-12-23: Opera's own Task Manager (Shift+Esc) can be read through UI Automation (tab, process number, GPU memory), but it must open on screen, its GPU column must be switched on, and only visible rows are filled in.
-- Opera's 4.7 GB belongs to no tab: Opera itself accounts for 380 MB in its GPU process (biggest tab 68 MB) while Windows counts 4.7 GB there. Likely left behind in that process; not proven until it is ended and measured (needs the owner's OK).
+- Opera's 4.7 GB belonged to no tab: Opera itself accounted for 380 MB (biggest tab 68 MB). Proven 2026-12-23 20:48 with the owner's OK: ending only its GPU process (4,633 MB) took the card from 11,863 to 7,418 MB; Opera kept running and started a new one at 273 MB, 304 MB after 30 s. What makes it build up is not known. Idea, waiting for the owner's OK: a Free VRAM button on such rows.
 - Windows, security tools and services have no End button, on purpose (H042).
 - Disk and network per app need administrator rights; without them they show "–", never 0 (H041).
 - GPU memory per app (`usage::share_vram`, 0.13.4): "Dedicated Usage", except for the desktop (dwm), which counts every program's windows again and gets only what is left of the card's total. "Local Usage" alone misses most of Opera and CUDA programs. Never explain a gap with "Total Committed": that is reserved, not used.
