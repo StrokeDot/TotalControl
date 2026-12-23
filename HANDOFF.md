@@ -8,7 +8,8 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 ## What the owner wants
 - One fast, good-looking app for cooling, lighting, monitoring, drivers and the phone monitor, plus its own Task Manager. "You have to aim for a very high quality design." Dark, one look everywhere.
 - **"End task should be end task, no matter if you're doing that with task manager or with total control."** (2026-12-23; also reported in F048: it went to the background, then Close app, then Force close.)
-- Better live performance graphs, and a better look in general (2026-12-23).
+- Better live performance graphs, and a better look in general (2026-12-23). About 0.13.0: "The animation of the graphic is bad", "I didn't like the change". The graph and the bars must **move smoothly**, only while the window is open; closed, it must not use memory or VRAM for it.
+- **Colors must make sense and be the same everywhere**: "Why RAM is yellow up", and another color below. Leave the logos alone.
 - One row per app, with everything it runs inside it; end one piece without closing the rest (F039, F042).
 - Restart an app or Windows Explorer from the right-click menu, and Force close all there (2026-12-23).
 - Closing Total Control closes its Task Manager window too; [X] only hides it in the tray (F050).
@@ -17,15 +18,15 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 - Keep screens simple. No pile of old installers in `dist\` (F051).
 
 ## Current state
-- **NOT PUSHED**: everything after `cb92d56` (0.12.3), up to and including 0.13.0 (`2182ab1` End task, `6195537` graphs) and this handoff. Push only after the owner's OK.
-- **Installed: 0.13.0** in `C:\Program Files\Total Control\` (2026-12-23), not started. Total Control was not running.
+- **NOT PUSHED**: everything after `cb92d56` (0.12.3), up to and including 0.13.1 (`d86542b`) and this handoff. Push only after the owner's OK.
+- **0.13.1 is built, NOT INSTALLED**: `dist\TotalControl-Setup-0.13.1.exe`. The owner had Total Control open and the installer force-closes it, so it waits for their OK. Installed now: 0.13.0. Back that exe up to `dist\` first.
 - Roll back: with the app closed, copy `dist\TotalControl-0.12.6-installed-backup.exe` over the installed `TotalControl.exe` (as administrator). That is the build with HENRY IV's restart menu. Older: `dist\TotalControl-Setup-0.12.6.exe`.
-- 117 tests pass. `target\` 1.4 GB. `AGENTS.md` has an uncommitted rules sync, not from this session.
+- 119 tests pass. `target\` 1.4 GB. `AGENTS.md` has an uncommitted rules sync, not from this session.
 
 ## Open: the owner tests or decides
-1. End task (0.13.0): an app that asks something while closing (Opera did) must be gone about 3 seconds later.
-2. End task on Total Control: from its own Task Manager, and from Windows' Task Manager with the window open. It must quit, not go to the tray. [X] must still hide it. **Windows' Task Manager is not checked: how it asks was reasoned, not seen.**
-3. The new graphs and the Live System Performance page.
+1. End task: an app that asks something while closing (Opera did) must be gone about 3 seconds later.
+2. End task in Windows' Task Manager on Total Control **or** on its Task Manager window (0.13.1): both must go, also by the clock. [X] on the Task Manager closes only that window; [X] on Total Control hides it. If an icon still stays by the clock, does it vanish when the pointer touches it? (Then it is only Windows' leftover picture.)
+3. Movement of the graph and the bars, and the colors (0.13.1): Dashboard, Performance, and the big graphs in the Task Manager.
 4. Restart app / Restart Windows Explorer / Force close all in the right-click menu (HENRY IV, `9731a98`, `573f83c`, `a652788`).
 5. Quit in the tray closes the Task Manager window too (H051).
 6. VRAM tab (H050). GameVault games switch to full speed (H049); unlocking with any real game (H047).
@@ -33,7 +34,7 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 8. OK to push and to publish a release.
 
 ## Open: to do or find out
-1. The processor reached 97 to 100 °C in short peaks during builds, with the pump at 82%. Cooler check still open (PC HANDOFF-102, H044).
+1. **The processor reaches 100 °C**: at 08:26 and 08:27 on 2026-12-23 during builds, pump 82%; at 15% load in the Task Manager; 83 °C at 10% load with the pump and radiator fans at 100% (owner's screenshot). Cooler check still open (PC HANDOFF-102, H044).
 2. Native PC Pulse Android app in the Total Control look (H036, H037, later no longer mentioned).
 3. A few apps have technical names or a letter instead of an icon (H039, H040).
 
@@ -48,8 +49,9 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 - End task asks a windowed app to close, waits 3 s, then ends it with everything it runs. Without a window, or hanging: ended at once. Restart never forces: it waits 8 s and then says so.
 - End task on Total Control is a normal Quit, so the fans are handed back. Ended after 8 s if it does not react; the guard then tidies up.
 - [X], Alt+F4 and the taskbar arrive as a system command; a bare WM_CLOSE is only posted by another program. `tray::close_is_end_task` uses that, or Windows' Task Manager being in front.
-- The Task Manager is a separate process, so it cannot disturb fan control (H041).
-- Graph colors were checked for color-blind readability: blue CPU, orange GPU, violet RAM, green VRAM. Long graphs are averages per block of seconds, placed at their real time.
+- The Task Manager is a separate process, so it cannot disturb fan control (H041). Total Control waits for it: any ending by another program (exit code 1) ends Total Control too. Total Control closes it with SC_CLOSE, because a bare WM_CLOSE counts as End task.
+- Graphs slide on a clock (`charts::Slide`) and run 1 to 2 seconds behind the numbers, so each new piece is known before it shows. Bars glide (`charts::glide`). Both only on the Dashboard and Performance pages, not when hidden, minimized or in Low-GPU mode.
+- One color per part everywhere, taken from the Dashboard's top strip and checked for color-blind readability: CPU blue, GPU green, RAM gold, VRAM violet (`charts::SERIES_*`; disks teal). Long graphs are averages per block of seconds, placed at their real time.
 - Never stop FanControl, Mystic Light or LightKeeper services without the owner's OK.
 
 ## Build and key files
@@ -59,8 +61,8 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 - `src/core/apps.rs` (closing), `src/core/tray.rs`, `src/core/guard.rs`, `src/ui/apps_page.rs`, `src/ui/perf_page.rs`, `src/ui/charts.rs`, `src/ui/views.rs`. Specs in `specs\`.
 
 ## Last 5 sessions (newest first; drop the oldest)
+- 2026-12-23 HENRY II, 0.13.1: owner rejected 0.13.0's motion and colors, and End task still left Total Control by the clock. All three redone. Security: no new rights or network. Lessons added: End task with two processes, live graph motion, color per part.
 - 2026-12-23 HENRY II, 0.13.0: End task really ends, also Total Control itself; graphs and Performance page redone; living handoff made. Security: ending still checks process number plus start time; user write access on the installed files removed. Lesson added: End task, graph time axis, installed file owner.
 - 2026-12-23 HENRY IV, 0.12.6: right-click Restart and Force close all (ran at the same time as the session above, not signed in).
 - 2026-12-20 HENRY IV: cleanup, 87 MB (H052).
 - 2026-12-20 HENRY IV, 0.12.6: Task Manager closes with Total Control (H051).
-- 2026-12-20 HENRY IV, 0.12.5: VRAM tab (H050).
