@@ -760,13 +760,17 @@ pub fn restart_explorer() -> RestartOutcome {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    // Give Windows' AutoRestartShell a short moment so we do not open a duplicate Explorer window.
-    std::thread::sleep(Duration::from_millis(600));
-    let already_back = win::list_processes(&mut Known::default())
-        .into_iter()
-        .any(|p| is_explorer_process(&p) && !old.contains(&(p.pid, p.created)));
-    if already_back {
-        return RestartOutcome::Restarted;
+    // Let Windows' own AutoRestartShell (winlogon.exe) bring Explorer back first so Explorer
+    // runs under its normal trusted Windows parent instead of being spawned by Total Control.
+    let wait_back = Instant::now();
+    while wait_back.elapsed() < Duration::from_secs(3) {
+        let already_back = win::list_processes(&mut Known::default())
+            .into_iter()
+            .any(|p| is_explorer_process(&p) && !old.contains(&(p.pid, p.created)));
+        if already_back {
+            return RestartOutcome::Restarted;
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
     match crate::core::run_task::start_program(&explorer_path, desktop.as_ref()) {
         Ok(()) => RestartOutcome::Restarted,
