@@ -1,6 +1,6 @@
 [package]
 name = "total-control"
-version = "0.12.6"
+version = "0.13.0"
 edition = "2024"
 description = "Total Control — Unified PC Cooling, RGB Lighting, Live Monitoring, Phone Monitor & Safe Motherboard Driver Checker"
 license = "MIT"
@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
 egui = "0.31"
+# The version eframe uses; only for the hook that notices a close asked by another program
+winit = { version = "0.30", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }

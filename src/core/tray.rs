@@ -57,6 +57,9 @@ const WM_TRAY_ICON: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 
 #[cfg(windows)]
 const WM_SHOW_EXISTING: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 2;
 #[cfg(windows)]
+/// Sent by the Task Manager window: quit the way the tray menu does.
+const WM_QUIT_EXISTING: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 4;
+#[cfg(windows)]
 const WM_UPDATE_TOOLTIP: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 3;
 
 #[cfg(windows)]
@@ -173,6 +176,93 @@ pub fn is_running() -> bool {
         CloseHandle(handle);
         true
     }
+}
+
+/// Another program asked the main window to close (End task), instead of the owner clicking [X].
+static CLOSE_FROM_OUTSIDE: AtomicBool = AtomicBool::new(false);
+
+/// Sees every message posted to the main window. Clicking [X], Alt+F4 and the taskbar's Close reach
+/// the window as a system command; a bare WM_CLOSE is only ever posted by another program.
+#[cfg(windows)]
+pub fn watch_posted_message(msg: *const core::ffi::c_void) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, WM_CLOSE};
+    if unsafe { (*msg.cast::<MSG>()).message } == WM_CLOSE {
+        CLOSE_FROM_OUTSIDE.store(true, Ordering::SeqCst);
+    }
+}
+
+/// True when the close that just arrived is an End task: Total Control must quit, not hide in the tray.
+pub fn close_is_end_task() -> bool {
+    if CLOSE_FROM_OUTSIDE.swap(false, Ordering::SeqCst) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // Clicking our own [X] brings our window to the front first, so this is not that
+        front_program().is_some_and(|exe| is_windows_task_manager(&exe))
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_task_manager(exe: &str) -> bool {
+    exe.rsplit('\\').next().is_some_and(|n| n.eq_ignore_ascii_case("taskmgr.exe"))
+}
+
+#[cfg(windows)]
+fn front_program() -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(h);
+        (ok != 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// End task on Total Control itself: a normal Quit, so the fans go back to the motherboard. When it
+/// does not react it is ended, and the guard tidies up. Waits; call it from a background thread.
+/// True when Total Control is gone (this never returns inside Total Control itself).
+#[cfg(windows)]
+pub fn end_total_control() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, PostMessageW};
+    unsafe {
+        let tray = FindWindowW(to_wide(TRAY_CLASS_NAME).as_ptr(), std::ptr::null());
+        if tray.is_null() {
+            return !is_running();
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(tray, &mut pid);
+        let app = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid);
+        if app.is_null() {
+            return false;
+        }
+        PostMessageW(tray, WM_QUIT_EXISTING, 0, 0);
+        let mut gone = WaitForSingleObject(app, 8000) == WAIT_OBJECT_0;
+        if !gone {
+            logger::warn("tray", "Total Control did not quit in time -> ending it");
+            gone = TerminateProcess(app, 1) != 0 && WaitForSingleObject(app, 3000) == WAIT_OBJECT_0;
+        }
+        CloseHandle(app);
+        gone
+    }
+}
+
+#[cfg(not(windows))]
+pub fn end_total_control() -> bool {
+    false
 }
 
 impl Drop for SingleInstanceGuard {
@@ -929,6 +1019,11 @@ unsafe extern "system" fn tray_wnd_proc(
                     return 0;
                 }
             }
+            WM_QUIT_EXISTING => {
+                logger::info("tray", "End task on Total Control -> quitting");
+                dispatch_tray_command(&shared, hwnd, TrayCommand::QuitApp);
+                return 0;
+            }
             WM_SHOW_EXISTING => {
                 dispatch_tray_command(&shared, hwnd, TrayCommand::ShowWindow);
                 return 0;
@@ -1085,6 +1180,25 @@ fn run_win32_tray_loop(shared: Arc<TrayShared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [X] hides in the tray, End task quits.
+    #[test]
+    fn a_close_posted_by_another_program_is_an_end_task() {
+        assert!(is_windows_task_manager(r"C:\Windows\System32\Taskmgr.exe"));
+        assert!(!is_windows_task_manager(r"C:\Windows\explorer.exe"));
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, WM_CLOSE, WM_SYSCOMMAND};
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            msg.message = WM_SYSCOMMAND;
+            watch_posted_message((&raw const msg).cast());
+            assert!(!CLOSE_FROM_OUTSIDE.load(Ordering::SeqCst));
+            msg.message = WM_CLOSE;
+            watch_posted_message((&raw const msg).cast());
+            assert!(close_is_end_task());
+            assert!(!CLOSE_FROM_OUTSIDE.load(Ordering::SeqCst), "counts once");
+        }
+    }
 
     #[test]
     fn cooling_mode_atomic_roundtrip_covers_all_modes() {

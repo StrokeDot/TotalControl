@@ -1073,6 +1073,15 @@ impl eframe::App for TotalControlApp {
         if ctx.input(|i| i.viewport().close_requested())
             && !self.allow_exit.load(Ordering::SeqCst)
             && self.config.minimize_to_tray
+            && crate::core::tray::close_is_end_task()
+        {
+            // End task means end: quit (fans handed back in on_exit) instead of hiding in the tray
+            crate::core::logger::info("ui", "End task -> quitting");
+            self.allow_exit.store(true, Ordering::SeqCst);
+        }
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_exit.load(Ordering::SeqCst)
+            && self.config.minimize_to_tray
         {
             crate::core::logger::info("ui", "Close [X] clicked -> hiding window to System Tray");
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);

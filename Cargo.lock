@@ -2248,7 +2248,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "total-control"
-version = "0.12.6"
+version = "0.13.0"
 dependencies = [
  "chrono",
  "eframe",
@@ -2265,6 +2265,7 @@ dependencies = [
  "sha2",
  "ureq",
  "windows-sys 0.59.0",
+ "winit",
  "winresource",
 ]
 

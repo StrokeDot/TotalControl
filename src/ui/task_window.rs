@@ -403,13 +403,14 @@ mod tests {
         let normal = vec2(1240.0, 800.0);
         shot(&mut w, "processes", normal, Some(pos2(500.0, 160.0)));
         shot(&mut w, "all", vec2(1000.0, 2100.0), None);
-        w.apps.open_for_pictures("opera");
+        let sample = w.apps.sample_app_for_pictures();
+        w.apps.open_for_pictures(&sample);
         shot(&mut w, "pieces", normal, Some(pos2(500.0, 260.0)));
         w.run.show_box();
         w.run.as_admin = true;
         shot(&mut w, "run", normal, None);
         w.run.open = false;
-        w.apps.ask_for_pictures("opera");
+        w.apps.ask_for_pictures(&sample);
         shot(&mut w, "ask", normal, None);
         w.apps.cancel_for_pictures();
         w.tab = Tab::Performance;

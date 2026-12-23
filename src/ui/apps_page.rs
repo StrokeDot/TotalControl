@@ -55,7 +55,9 @@ const VRAM_CELL_IDLE: Color32 = Color32::from_rgb(34, 24, 46);
 const VRAM_CELL_FULL: Color32 = Color32::from_rgb(112, 46, 134);
 
 enum ConfirmAction {
-    Close { force: bool, background_only: bool },
+    Close { force: bool },
+    /// End task on Total Control itself.
+    QuitSelf,
     EndPiece(Piece),
     RestartApp,
     RestartExplorer,
@@ -95,7 +97,7 @@ impl Piece {
     fn warning(&self, app: &str) -> String {
         match self.kind {
             PieceKind::Main => format!(
-                "This part runs all the others, so ALL of {app} closes at once and anything you have not saved in it is lost. To close {app} normally, use Close app instead."
+                "This part runs all the others, so ALL of {app} closes at once and anything you have not saved in it is lost. To let {app} close by itself first, use End task instead."
             ),
             PieceKind::WebMain => format!("Everything {app} shows as a web page stops. {app} may need to be restarted."),
             PieceKind::Page => format!(
@@ -156,8 +158,6 @@ pub struct AppsPage {
     confirm: Option<Confirm>,
     closing: HashSet<String>,
     restarting: HashSet<String>,
-    /// Apps that ignored a normal close; these get the "Force close" button.
-    stubborn: HashSet<String>,
     close_rx: Vec<Closing>,
     restart_rx: Vec<Restarting>,
     /// Apps whose whole list of pieces is shown, not only the biggest.
@@ -185,7 +185,6 @@ impl AppsPage {
                 let live: HashSet<&String> = self.groups.iter().map(|g| &g.key).collect();
                 self.expanded.retain(|k| live.contains(k));
                 self.vram_expanded.retain(|k| live.contains(k));
-                self.stubborn.retain(|k| live.contains(k));
                 self.show_all.retain(|k| live.contains(k));
                 self.vram_show_all.retain(|k| live.contains(k));
                 self.textures.retain(|k, _| live.contains(k));
@@ -214,13 +213,12 @@ impl AppsPage {
                 }
                 (CloseOutcome::StillRunning(_), Some(p)) => format!("Windows did not let {} of {name} be ended.", p.label),
                 (CloseOutcome::Closed, None) => {
-                    self.stubborn.remove(&key);
                     self.groups.retain(|g| g.key != key);
-                    format!("{name} is closed.")
+                    format!("{name} was ended.")
                 }
                 (CloseOutcome::StillRunning(_), None) => {
-                    self.stubborn.insert(key);
-                    format!("{name} is still running. A window may be asking you to save, or Windows refused to close it. You can use Force close.")
+                    crate::core::logger::warn("apps", format!("{key} is still running after End task"));
+                    format!("Windows did not let {name} be ended, or it starts itself again.")
                 }
                 (CloseOutcome::Refused, _) => format!("{name} is protected and was not closed."),
             });
@@ -239,13 +237,9 @@ impl AppsPage {
             self.restarting.remove(&key);
             let label = if explorer { "Windows Explorer" } else { name.as_str() };
             message = Some(match outcome {
-                RestartOutcome::Restarted => {
-                    self.stubborn.remove(&key);
-                    format!("{label} was restarted.")
-                }
+                RestartOutcome::Restarted => format!("{label} was restarted."),
                 RestartOutcome::StillRunning(_) => {
-                    self.stubborn.insert(key);
-                    format!("{label} is still running. Save or close it first, then try again.")
+                    format!("{label} is still running, so it was not restarted. Save or close it first, then try again.")
                 }
                 RestartOutcome::Refused => format!("{label} is protected and was not restarted."),
                 RestartOutcome::Failed(err) => format!("Could not restart {label}: {err}"),
@@ -278,7 +272,13 @@ impl AppsPage {
 
     fn start_confirm(&mut self, ctx: &egui::Context, c: Confirm) {
         match c.action {
-            ConfirmAction::Close { force, .. } => self.start_close(ctx, c.key, c.name, force, None),
+            ConfirmAction::Close { force } => self.start_close(ctx, c.key, c.name, force, None),
+            ConfirmAction::QuitSelf => {
+                crate::core::logger::info("apps", "End task: Total Control itself");
+                self.start_end(ctx, c.key, c.name, None, || {
+                    if crate::core::tray::end_total_control() { CloseOutcome::Closed } else { CloseOutcome::StillRunning(1) }
+                });
+            }
             ConfirmAction::EndPiece(p) => self.start_close(ctx, c.key, c.name, true, Some(p)),
             ConfirmAction::RestartApp => self.start_restart(ctx, c.key, c.name, false),
             ConfirmAction::RestartExplorer => self.start_restart(ctx, c.key, c.name, true),
@@ -286,23 +286,27 @@ impl AppsPage {
     }
 
     fn start_close(&mut self, ctx: &egui::Context, key: String, name: String, force: bool, piece: Option<Piece>) {
+        let what = piece.as_ref().map_or(String::new(), |p| format!(", only {}", p.label));
+        crate::core::logger::info("apps", format!("End task: {key}{what} (at once={force})"));
+        let (key_bg, piece_bg) = (key.clone(), piece.clone());
+        self.start_end(ctx, key, name, piece, move || match piece_bg {
+            Some(p) => apps::end_piece(&key_bg, p.pid, p.created),
+            None if force => apps::force_close_app(&key_bg),
+            None => apps::end_app(&key_bg),
+        });
+    }
+
+    /// Runs `end` in the background; the row says "Ending..." until it is done.
+    fn start_end(&mut self, ctx: &egui::Context, key: String, name: String, piece: Option<Piece>, end: impl FnOnce() -> CloseOutcome + Send + 'static) {
         let id = piece.as_ref().map_or_else(|| key.clone(), |p| piece_id(&key, p.pid));
         if !self.closing.insert(id.clone()) {
             return;
         }
-        let what = piece.as_ref().map_or(String::new(), |p| format!(", only {}", p.label));
-        crate::core::logger::info("apps", format!("Closing {key}{what} (force={force})"));
         let (tx, rx) = mpsc::channel();
-        let (key_bg, piece_bg) = (key.clone(), piece.clone());
         self.close_rx.push(Closing { id, key, name, piece, rx });
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let outcome = match piece_bg {
-                Some(p) => apps::end_piece(&key_bg, p.pid, p.created),
-                None if force => apps::force_close_app(&key_bg),
-                None => apps::close_app(&key_bg),
-            };
-            let _ = tx.send(outcome);
+            let _ = tx.send(end());
             ctx.request_repaint();
         });
     }
@@ -520,7 +524,8 @@ enum RowAction {
     Toggle,
     ShowAll,
     AskEnd(Piece),
-    AskClose { force: bool, background_only: bool },
+    AskClose { force: bool },
+    AskQuitSelf,
     AskRestartApp,
     AskRestartExplorer,
 }
@@ -654,7 +659,6 @@ impl AppsPage {
                 open,
                 closing: page.closing.contains(&g.key),
                 restarting: page.restarting.contains(&g.key),
-                force: page.stubborn.contains(&g.key),
                 ready,
                 mem_total,
                 icon: tex,
@@ -705,8 +709,11 @@ impl AppsPage {
                 RowAction::ShowAll => {
                     page.show_all.insert(key);
                 }
-                RowAction::AskClose { force, background_only } => {
-                    page.confirm = Some(Confirm { key, name, action: ConfirmAction::Close { force, background_only } });
+                RowAction::AskClose { force } => {
+                    page.confirm = Some(Confirm { key, name, action: ConfirmAction::Close { force } });
+                }
+                RowAction::AskQuitSelf => {
+                    page.confirm = Some(Confirm { key, name, action: ConfirmAction::QuitSelf });
                 }
                 RowAction::AskEnd(p) => {
                     page.confirm = Some(Confirm { key, name, action: ConfirmAction::EndPiece(p) });
@@ -886,7 +893,6 @@ impl AppsPage {
                     open,
                     closing: self.closing.contains(&g.key),
                     restarting: self.restarting.contains(&g.key),
-                    force: self.stubborn.contains(&g.key),
                     ready,
                     dedicated_total,
                     shared_total,
@@ -919,8 +925,11 @@ impl AppsPage {
                 RowAction::ShowAll => {
                     self.vram_show_all.insert(key);
                 }
-                RowAction::AskClose { force, background_only } => {
-                    self.confirm = Some(Confirm { key, name, action: ConfirmAction::Close { force, background_only } });
+                RowAction::AskClose { force } => {
+                    self.confirm = Some(Confirm { key, name, action: ConfirmAction::Close { force } });
+                }
+                RowAction::AskQuitSelf => {
+                    self.confirm = Some(Confirm { key, name, action: ConfirmAction::QuitSelf });
                 }
                 RowAction::AskEnd(p) => {
                     self.confirm = Some(Confirm { key, name, action: ConfirmAction::EndPiece(p) });
@@ -1000,7 +1009,6 @@ struct RowState {
     open: bool,
     closing: bool,
     restarting: bool,
-    force: bool,
     ready: bool,
     mem_total: u64,
     icon: Option<egui::TextureId>,
@@ -1012,6 +1020,15 @@ fn app_context_menu(resp: &egui::Response, g: &AppGroup, busy: bool, action: &mu
     }
     let can_restart = apps::can_restart_app(g);
     let can_explorer = !g.can_close && apps::has_restartable_explorer(g);
+    if g.is_self {
+        resp.context_menu(|ui| {
+            if ui.button("End task").clicked() {
+                *action = Some(RowAction::AskQuitSelf);
+                ui.close_menu();
+            }
+        });
+        return;
+    }
     if !g.can_close && !can_explorer {
         return;
     }
@@ -1023,18 +1040,17 @@ fn app_context_menu(resp: &egui::Response, g: &AppGroup, busy: bool, action: &mu
                 ui.close_menu();
             }
         } else {
-            let background_only = !g.procs.iter().any(|p| p.has_window);
             if can_restart && ui.button("Restart app").clicked() {
                 *action = Some(RowAction::AskRestartApp);
                 ui.close_menu();
             }
-            if ui.button("Close app").clicked() {
-                *action = Some(RowAction::AskClose { force: false, background_only });
+            if ui.button("End task").clicked() {
+                *action = Some(RowAction::AskClose { force: false });
                 ui.close_menu();
             }
             ui.separator();
             if ui.button(RichText::new("Force close all").color(NEON_RED)).clicked() {
-                *action = Some(RowAction::AskClose { force: true, background_only });
+                *action = Some(RowAction::AskClose { force: true });
                 ui.close_menu();
             }
         }
@@ -1059,7 +1075,6 @@ fn process_context_menu(resp: &egui::Response, g: &AppGroup, piece: &ProcInfo, b
                 ui.close_menu();
             }
         } else {
-            let background_only = !g.procs.iter().any(|p| p.has_window);
             if can_restart && ui.button("Restart app").clicked() {
                 *action = Some(RowAction::AskRestartApp);
                 ui.close_menu();
@@ -1070,7 +1085,7 @@ fn process_context_menu(resp: &egui::Response, g: &AppGroup, piece: &ProcInfo, b
             }
             ui.separator();
             if ui.button(RichText::new("Force close all").color(NEON_RED)).clicked() {
-                *action = Some(RowAction::AskClose { force: true, background_only });
+                *action = Some(RowAction::AskClose { force: true });
                 ui.close_menu();
             }
         }
@@ -1130,12 +1145,14 @@ fn app_row(ui: &mut Ui, g: &AppGroup, st: &RowState) -> Option<RowAction> {
     if st.restarting {
         p.text(button.center(), Align2::CENTER_CENTER, "Restarting...", FontId::proportional(12.0), look.text_faint);
     } else if st.closing {
-        p.text(button.center(), Align2::CENTER_CENTER, "Closing...", FontId::proportional(12.0), look.text_faint);
+        p.text(button.center(), Align2::CENTER_CENTER, "Ending...", FontId::proportional(12.0), look.text_faint);
     } else if g.can_close {
-        let (label, color) = if st.force { ("Force close", NEON_RED) } else { ("Close app", look.text_soft) };
-        let background_only = !g.procs.iter().any(|p| p.has_window);
-        if row_button(ui, look, button, ui.id().with(("tc_close", &g.key)), label, color, hovered) {
-            action = Some(RowAction::AskClose { force: st.force, background_only });
+        if row_button(ui, look, button, ui.id().with(("tc_close", &g.key)), "End task", look.text_soft, hovered) {
+            action = Some(RowAction::AskClose { force: false });
+        }
+    } else if g.is_self {
+        if row_button(ui, look, button, ui.id().with(("tc_close", &g.key)), "End task", look.text_soft, hovered) {
+            action = Some(RowAction::AskQuitSelf);
         }
     } else {
         let label = if g.background { "Service" } else { "Protected" };
@@ -1223,7 +1240,6 @@ struct VramRowState {
     open: bool,
     closing: bool,
     restarting: bool,
-    force: bool,
     ready: bool,
     dedicated_total: u64,
     shared_total: u64,
@@ -1326,11 +1342,14 @@ fn vram_app_row(ui: &mut Ui, g: &AppGroup, st: &VramRowState) -> Option<RowActio
     if st.restarting {
         p.text(button.center(), Align2::CENTER_CENTER, "Restarting...", FontId::proportional(12.0), look.text_faint);
     } else if st.closing {
-        p.text(button.center(), Align2::CENTER_CENTER, "Closing...", FontId::proportional(12.0), look.text_faint);
+        p.text(button.center(), Align2::CENTER_CENTER, "Ending...", FontId::proportional(12.0), look.text_faint);
     } else if g.can_close {
-        let (label, color) = if st.force { ("Force close", NEON_RED) } else { ("Close app", look.text_soft) };
-        if row_button(ui, look, button, ui.id().with(("tc_vram_close", &g.key)), label, color, hovered) {
-            action = Some(RowAction::AskClose { force: st.force, background_only: !has_window });
+        if row_button(ui, look, button, ui.id().with(("tc_vram_close", &g.key)), "End task", look.text_soft, hovered) {
+            action = Some(RowAction::AskClose { force: false });
+        }
+    } else if g.is_self {
+        if row_button(ui, look, button, ui.id().with(("tc_vram_close", &g.key)), "End task", look.text_soft, hovered) {
+            action = Some(RowAction::AskQuitSelf);
         }
     } else {
         let label = if g.background { "Service" } else { "Protected" };
@@ -1442,23 +1461,23 @@ fn confirm_dialog(page: &mut AppsPage, ctx: &egui::Context) {
             let title = if all { format!("End all of {}?", c.name) } else { format!("End {} of {}?", p.label, c.name) };
             (title, p.warning(&c.name), if all { "End everything" } else { "End this one" }, true)
         }
-        ConfirmAction::Close { force: true, .. } => (
+        ConfirmAction::Close { force: true } => (
             format!("Force close {}?", c.name),
             "It ends immediately, including any background processes. Anything you have not saved in it is lost.".to_string(),
             "Force close",
             true,
         ),
-        ConfirmAction::Close { background_only: true, .. } => (
-            format!("Close {}?", c.name),
-            "This app has no open window. Confirming will close all of its background processes immediately. Anything you have not saved in it is lost.".to_string(),
-            "Close app",
-            false,
+        ConfirmAction::Close { force: false } => (
+            format!("End {}?", c.name),
+            "It ends completely, with everything it runs in the background. If it does not close by itself within 3 seconds it is ended anyway, so save your work first.".to_string(),
+            "End task",
+            true,
         ),
-        ConfirmAction::Close { .. } => (
-            format!("Close {}?", c.name),
-            "Closes all windows of this app, including any background processes it leaves behind. Save your work first.".to_string(),
-            "Close app",
-            false,
+        ConfirmAction::QuitSelf => (
+            "End Total Control?".to_string(),
+            "It quits completely, also from the tray, and this window closes with it. Fan control, lighting and the phone monitor stop until you open it again.".to_string(),
+            "End task",
+            true,
         ),
         ConfirmAction::RestartApp => (
             format!("Restart {}?", c.name),
@@ -1509,6 +1528,12 @@ mod tests {
             let g = self.groups.iter().find(|g| g.key == key).unwrap();
             let piece = Piece::new(&g.procs[0], g);
             self.confirm = Some(Confirm { key: key.into(), name: g.name.clone(), action: ConfirmAction::EndPiece(piece) });
+        }
+
+        /// An app that runs right now, has a window and more than one piece.
+        pub fn sample_app_for_pictures(&self) -> String {
+            let fits = |g: &&AppGroup| g.can_close && g.procs.len() > 1 && g.procs.iter().any(|p| p.has_window);
+            self.groups.iter().find(fits).unwrap().key.clone()
         }
 
         pub fn cancel_for_pictures(&mut self) {
@@ -1690,10 +1715,10 @@ mod tests {
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.set_width(760.0);
-                for (closing, force) in [(false, false), (true, false), (false, true)] {
-                    let st = RowState { open: true, closing, restarting: false, force, look: Look::WINDOWS, ready: true, mem_total: 1, icon: None };
+                for (closing, all) in [(false, false), (true, false), (false, true)] {
+                    let st = RowState { open: true, closing, restarting: false, look: Look::WINDOWS, ready: true, mem_total: 1, icon: None };
                     app_row(ui, &group, &st);
-                    process_list(ui, &group, &st, force, &HashSet::new());
+                    process_list(ui, &group, &st, all, &HashSet::new());
                 }
                 page.heading(ui, 760.0);
                 page.rows(ui);

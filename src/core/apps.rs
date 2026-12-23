@@ -138,6 +138,8 @@ pub struct AppGroup {
     pub gpu_shared_bytes: u64,
     pub hung: bool,
     pub can_close: bool,
+    /// Total Control itself: it is not force-closed, it is asked to quit so the fans are handed back.
+    pub is_self: bool,
     /// Every process runs as a Windows service (session 0).
     pub background: bool,
 }
@@ -242,9 +244,8 @@ pub fn group_processes(procs: Vec<ProcInfo>, own_pid: u32) -> Vec<AppGroup> {
     let mut out: Vec<AppGroup> = groups.into_values().collect();
     for g in &mut out {
         g.background = g.key != WINDOWS_KEY && g.procs.iter().all(|p| p.session == 0);
-        g.can_close = !is_protected(&g.key)
-            && !g.background
-            && !g.procs.iter().any(|p| p.pid == own_pid);
+        g.is_self = g.procs.iter().any(|p| p.pid == own_pid);
+        g.can_close = !is_protected(&g.key) && !g.background && !g.is_self;
         g.name = if g.key == WINDOWS_KEY {
             "Windows".into()
         } else {
@@ -578,11 +579,15 @@ fn current_members(key: &str) -> Result<Vec<ProcInfo>, CloseOutcome> {
 }
 
 const CLOSE_POLL: Duration = Duration::from_millis(250);
+/// How long a restart waits for the app to close by itself.
 const CLOSE_WINDOW_WAIT: Duration = Duration::from_secs(8);
+/// How long End task lets an app close by itself before it is ended.
+const END_WINDOW_WAIT: Duration = Duration::from_secs(3);
 const BACKGROUND_GRACE: Duration = Duration::from_millis(1500);
 const TERMINATE_POLL: Duration = Duration::from_millis(200);
 const TERMINATE_PASS_WAIT: Duration = Duration::from_secs(2);
-const TERMINATE_PASSES: usize = 2;
+/// Some apps start themselves again at once; those need more than one round.
+const TERMINATE_PASSES: usize = 4;
 
 fn terminate_all_with(
     mut members: impl FnMut() -> Result<Vec<ProcInfo>, CloseOutcome>,
@@ -620,7 +625,9 @@ fn terminate_all_with(
     }
 }
 
+/// `insist`: end the app when it does not close by itself (End task). Otherwise it is left running (Restart).
 fn close_app_with(
+    insist: bool,
     mut members: impl FnMut() -> Result<Vec<ProcInfo>, CloseOutcome>,
     mut ask_close: impl FnMut(&HashSet<u32>) -> usize,
     terminate_one: impl FnMut(u32, u64) -> bool,
@@ -632,7 +639,8 @@ fn close_app_with(
         Ok(_) => return CloseOutcome::Closed,
         Err(outcome) => return outcome,
     };
-    if !initial.iter().any(|p| p.has_window) {
+    // Without a window, or with one that hangs, there is nobody to ask
+    if !initial.iter().any(|p| p.has_window) || (insist && initial.iter().any(|p| p.hung)) {
         return terminate_all_with(members, terminate_one, sleep, now);
     }
     let pids: HashSet<u32> = initial.into_iter().map(|p| p.pid).collect();
@@ -654,7 +662,11 @@ fn close_app_with(
             }
         } else {
             windows_gone_at = None;
-            if tick.saturating_duration_since(start) >= CLOSE_WINDOW_WAIT {
+            let waited = tick.saturating_duration_since(start);
+            if insist && waited >= END_WINDOW_WAIT {
+                return terminate_all_with(members, terminate_one, sleep, now);
+            }
+            if waited >= CLOSE_WINDOW_WAIT {
                 return CloseOutcome::StillRunning(current.len());
             }
         }
@@ -662,10 +674,15 @@ fn close_app_with(
     }
 }
 
-/// Closes the app along with any background processes it leaves behind.
-/// Windowed apps are asked politely first; background-only apps (or ones that hide to tray) are ended after confirmation.
-pub fn close_app(key: &str) -> CloseOutcome {
+/// End task: the app is gone afterwards, with everything it runs in the background. An app with a
+/// window gets a moment to close by itself; one that asks something, hides or hangs is ended.
+pub fn end_app(key: &str) -> CloseOutcome {
+    close_with_windows(key, true)
+}
+
+fn close_with_windows(key: &str, insist: bool) -> CloseOutcome {
     close_app_with(
+        insist,
         || current_members(key),
         win::ask_windows_to_close,
         win::terminate,
@@ -674,7 +691,7 @@ pub fn close_app(key: &str) -> CloseOutcome {
     )
 }
 
-/// Ends every process of the app at once. Only called after a second confirmation.
+/// Ends every process of the app at once, without asking it first.
 pub fn force_close_app(key: &str) -> CloseOutcome {
     terminate_all_with(|| current_members(key), win::terminate, std::thread::sleep, Instant::now)
 }
@@ -717,7 +734,7 @@ pub fn restart_app(key: &str) -> RestartOutcome {
         Ok(t) => t,
         Err(e) => return RestartOutcome::Failed(e),
     };
-    match close_app(key) {
+    match close_with_windows(key, false) {
         CloseOutcome::Refused => RestartOutcome::Refused,
         CloseOutcome::StillRunning(n) => RestartOutcome::StillRunning(n),
         CloseOutcome::Closed => {
@@ -1194,6 +1211,7 @@ mod tests {
         );
         for x in &g {
             assert_eq!(x.can_close, x.key == "opera", "{}", x.key);
+            assert_eq!(x.is_self, x.procs.iter().any(|p| p.pid == 5), "{}", x.key);
         }
         assert!(find(&g, "lghub").background);
         assert_eq!(find(&g, WINDOWS_KEY).procs.len(), 2);
@@ -1314,6 +1332,7 @@ mod tests {
         let asked = Cell::new(0usize);
         let terminated = Cell::new(0usize);
         let outcome = close_app_with(
+            true,
             || {
                 let n = calls.get();
                 calls.set(n + 1);
@@ -1350,6 +1369,7 @@ mod tests {
         let gone_once = Cell::new(false);
         let terminated = Cell::new(false);
         let outcome = close_app_with(
+            true,
             || {
                 if terminated.get() {
                     return Ok(Vec::new());
@@ -1378,6 +1398,38 @@ mod tests {
         assert!(clock.get().duration_since(start) < BACKGROUND_GRACE + Duration::from_secs(1));
     }
 
+    /// Opera, 2026-12-23: it asked something instead of closing, and End task gave up after 8 seconds.
+    #[test]
+    fn end_task_ends_an_app_that_does_not_close_by_itself() {
+        use std::cell::{Cell, RefCell};
+        for hung in [false, true] {
+            let start = Instant::now();
+            let clock = Cell::new(start);
+            let members = RefCell::new(vec![
+                ProcInfo { has_window: true, hung, ..proc(10, 1, OPERA, false) },
+                proc(11, 10, OPERA, false),
+            ]);
+            let asked = Cell::new(false);
+            let outcome = close_app_with(
+                true,
+                || Ok(members.borrow().clone()),
+                |_| {
+                    asked.set(true);
+                    1
+                },
+                |pid, _| {
+                    members.borrow_mut().retain(|p| p.pid != pid);
+                    true
+                },
+                |d| clock.set(clock.get() + d),
+                || clock.get(),
+            );
+            assert_eq!(outcome, CloseOutcome::Closed);
+            assert_eq!(asked.get(), !hung, "a hanging app cannot answer");
+            assert!(clock.get().duration_since(start) <= END_WINDOW_WAIT + Duration::from_secs(1));
+        }
+    }
+
     #[test]
     fn window_reappearing_resets_background_grace_timer() {
         use std::cell::Cell;
@@ -1385,6 +1437,7 @@ mod tests {
         let clock = Cell::new(start);
         let terminated = Cell::new(0usize);
         let outcome = close_app_with(
+            false,
             || {
                 let elapsed = clock.get().duration_since(start);
                 // Starts with a window, briefly hides it (1.0 s), then pops a Save dialog again before grace expires
@@ -1411,6 +1464,7 @@ mod tests {
         let asked = Cell::new(0usize);
         let members = RefCell::new(vec![proc(20, 1, DISCORD, false), proc(21, 20, DISCORD, false)]);
         let outcome = close_app_with(
+            true,
             || Ok(members.borrow().clone()),
             |_| {
                 asked.set(asked.get() + 1);
@@ -1460,6 +1514,7 @@ mod tests {
         let asked = Cell::new(0usize);
         let terminated = Cell::new(0usize);
         let outcome = close_app_with(
+            true,
             || Err(CloseOutcome::Refused),
             |_| {
                 asked.set(asked.get() + 1);

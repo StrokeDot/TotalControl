@@ -155,6 +155,14 @@ fn main() -> ExitCode {
 
     let options = eframe::NativeOptions {
         viewport,
+        #[cfg(windows)]
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+            builder.with_msg_hook(|msg| {
+                core::tray::watch_posted_message(msg);
+                false // the window still gets the message
+            });
+        })),
         ..Default::default()
     };
 
