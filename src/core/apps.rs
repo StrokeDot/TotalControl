@@ -506,6 +506,13 @@ impl AppSampler {
         let now = Instant::now();
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
         let elapsed = self.prev_at.map(|at| now - at).unwrap_or(Duration::from_secs(1));
+        let vram = reading.gpu_vram.as_ref().map(|local| match (&reading.gpu_dedicated, reading.gpu_card_used) {
+            (Some(dedicated), Some(card)) => {
+                let desktop = procs.iter().filter(|p| p.exe.eq_ignore_ascii_case("dwm.exe")).map(|p| p.pid).collect();
+                usage::share_vram(local, dedicated, &desktop, card)
+            }
+            _ => local.clone(),
+        });
         let mut seen = HashMap::with_capacity(procs.len());
         for p in &mut procs {
             let prev = self.prev.get(&(p.pid, p.created));
@@ -517,7 +524,7 @@ impl AppSampler {
             p.disk_rate = rate(prev.and_then(|x| x.disk), disk, elapsed);
             p.net_rate = rate(prev.and_then(|x| x.net), net, elapsed);
             p.gpu = reading.gpu.as_mut().and_then(|m| m.remove(&p.pid)).unwrap_or_default();
-            p.vram_bytes = reading.gpu_vram.as_ref().and_then(|m| m.get(&p.pid).copied()).unwrap_or(0);
+            p.vram_bytes = vram.as_ref().and_then(|m| m.get(&p.pid).copied()).unwrap_or(0);
             p.gpu_shared_bytes = reading.gpu_shared.as_ref().and_then(|m| m.get(&p.pid).copied()).unwrap_or(0);
             p.engine = reading.gpu_compute.contains(&p.pid);
             seen.insert((p.pid, p.created), Previous { cpu: p.cpu_ticks, disk, net });
@@ -1711,6 +1718,8 @@ mod tests {
         let t = Instant::now();
         let (groups, totals) = s.sample();
         println!("{totals:?}");
+        let sum: u64 = groups.iter().map(|g| g.vram_bytes).sum();
+        println!("VRAM of all rows: {} MB, card: {:?} MB", sum >> 20, s.usage.read().gpu_card_used.map(|b| b >> 20));
         println!("first sample {first:?}, next {:?}", t.elapsed());
         if let Ok(file) = std::env::var("TC_ICON_SHEET") {
             let shown: Vec<_> = groups.iter().filter(|g| !g.background).collect();

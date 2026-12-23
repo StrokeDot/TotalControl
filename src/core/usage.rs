@@ -90,8 +90,12 @@ pub struct Reading {
     /// Bytes since the feed started; `None` while the feed is not running.
     pub net: Option<HashMap<u32, u64>>,
     pub gpu: Option<HashMap<u32, EngineLoad>>,
-    /// Resident dedicated GPU memory (VRAM) in bytes per process.
+    /// "Local Usage" per process: too low for browsers and CUDA programs, see `share_vram`.
     pub gpu_vram: Option<HashMap<u32, u64>>,
+    /// "Dedicated Usage" per process: far too high for the desktop (dwm).
+    pub gpu_dedicated: Option<HashMap<u32, u64>>,
+    /// VRAM in use on the whole card.
+    pub gpu_card_used: Option<u64>,
     /// Resident shared GPU memory in bytes per process.
     pub gpu_shared: Option<HashMap<u32, u64>>,
     /// Programs that use the card only for computing (AI engines).
@@ -109,34 +113,39 @@ pub const GPU_ENGINES: &str = r"\GPU Engine(*)\Utilization Percentage";
 pub const GPU_VRAM_LOCAL: &str = r"\GPU Process Memory(*)\Local Usage";
 pub const GPU_VRAM_SHARED: &str = r"\GPU Process Memory(*)\Non Local Usage";
 
-/// Everything a process reserved on the card, also in shared memory.
-pub const GPU_COMMITTED: &str = r"\GPU Process Memory(*)\Total Committed";
+pub const GPU_DEDICATED: &str = r"\GPU Process Memory(*)\Dedicated Usage";
 pub const GPU_ADAPTER_VRAM: &str = r"\GPU Adapter Memory(*)\Dedicated Usage";
 
-/// Windows reports "Local Usage" 0 for programs that only compute (CUDA), although their memory is on the
-/// card. Their reserved memory is used instead, together never more than what nobody else accounts for.
-pub(crate) fn add_compute_vram(
-    vram: &mut HashMap<u32, u64>,
-    committed: &HashMap<u32, u64>,
-    shared: &HashMap<u32, u64>,
-    compute: &HashSet<u32>,
+/// VRAM per program, adding up to no more than the card really uses.
+///
+/// "Local Usage" misses most of what a browser or a CUDA program holds. "Dedicated Usage" has it, but the
+/// desktop (dwm) also counts the windows of all other programs there. So: everybody's dedicated memory,
+/// scaled back when shared pieces are counted twice, and the desktop gets at most what is left.
+pub(crate) fn share_vram(
+    local: &HashMap<u32, u64>,
+    dedicated: &HashMap<u32, u64>,
+    desktop: &HashSet<u32>,
     card_used: u64,
-) {
-    let of = |m: &HashMap<u32, u64>, pid: &u32| m.get(pid).copied().unwrap_or(0);
-    let missing: Vec<(u32, u64)> = compute
-        .iter()
-        .map(|pid| (*pid, of(committed, pid).saturating_sub(of(shared, pid)).saturating_sub(of(vram, pid))))
-        .filter(|(_, bytes)| *bytes > 0)
+) -> HashMap<u32, u64> {
+    let programs: HashSet<u32> = local.keys().chain(dedicated.keys()).copied().filter(|p| !desktop.contains(p)).collect();
+    let of = |m: &HashMap<u32, u64>, pid: u32| m.get(&pid).copied().unwrap_or(0);
+    let sure: u64 = programs.iter().map(|p| of(local, *p)).sum();
+    let extra: u64 = programs.iter().map(|p| of(dedicated, *p).saturating_sub(of(local, *p))).sum();
+    let part = if extra == 0 { 0.0 } else { (card_used.saturating_sub(sure) as f64 / extra as f64).min(1.0) };
+    let mut out: HashMap<u32, u64> = programs
+        .into_iter()
+        .map(|p| {
+            let base = of(local, p);
+            (p, base + (of(dedicated, p).saturating_sub(base) as f64 * part) as u64)
+        })
         .collect();
-    let wanted: u64 = missing.iter().map(|(_, b)| b).sum();
-    let gap = card_used.saturating_sub(vram.values().sum());
-    if wanted == 0 || gap == 0 {
-        return;
+    let mut left = card_used.saturating_sub(out.values().sum());
+    for p in desktop {
+        let own = of(local, *p).min(left);
+        left -= own;
+        out.insert(*p, own);
     }
-    let part = (gap as f64 / wanted as f64).min(1.0);
-    for (pid, bytes) in missing {
-        *vram.entry(pid).or_default() += (bytes as f64 * part) as u64;
-    }
+    out
 }
 
 /// Sums PDH `pid_<N>_...` byte counters per process, ignoring totals and invalid readings.
@@ -261,7 +270,7 @@ mod win {
         gpu: isize,
         gpu_vram: isize,
         gpu_shared: isize,
-        gpu_committed: isize,
+        gpu_dedicated: isize,
         gpu_card: isize,
         disk_idle: isize,
     }
@@ -272,11 +281,11 @@ mod win {
             let gpu = pdh.add(GPU_ENGINES);
             let gpu_vram = pdh.add(GPU_VRAM_LOCAL);
             let gpu_shared = pdh.add(GPU_VRAM_SHARED);
-            let gpu_committed = pdh.add(GPU_COMMITTED);
+            let gpu_dedicated = pdh.add(GPU_DEDICATED);
             let gpu_card = pdh.add(GPU_ADAPTER_VRAM);
             let disk_idle = pdh.add(r"\PhysicalDisk(*)\% Idle Time");
             pdh.collect();
-            Some(Self { pdh, gpu, gpu_vram, gpu_shared, gpu_committed, gpu_card, disk_idle })
+            Some(Self { pdh, gpu, gpu_vram, gpu_shared, gpu_dedicated, gpu_card, disk_idle })
         }
     }
 
@@ -487,20 +496,19 @@ mod win {
             let per_pid = |counter: fn(&Counters) -> isize| {
                 self.counters.as_ref().and_then(|c| c.pdh.values(counter(c))).map(|v| parse_pid_bytes(&v))
             };
-            let mut gpu_vram = per_pid(|c| c.gpu_vram);
+            let gpu_vram = per_pid(|c| c.gpu_vram);
+            let gpu_dedicated = per_pid(|c| c.gpu_dedicated);
             let gpu_shared = per_pid(|c| c.gpu_shared);
             let gpu_compute = self.nvidia.as_ref().and_then(|n| n.compute_only()).unwrap_or_default();
-            if let (Some(vram), false) = (&mut gpu_vram, gpu_compute.is_empty()) {
-                let card = self.counters.as_ref().and_then(|c| c.pdh.values(c.gpu_card)).unwrap_or_default();
-                let card_used = card.iter().map(|(_, b)| *b).fold(0.0, f64::max) as u64;
-                let committed = per_pid(|c| c.gpu_committed).unwrap_or_default();
-                add_compute_vram(vram, &committed, gpu_shared.as_ref().unwrap_or(&HashMap::new()), &gpu_compute, card_used);
-            }
+            let card = self.counters.as_ref().and_then(|c| c.pdh.values(c.gpu_card));
+            let gpu_card_used = card.map(|v| v.iter().map(|(_, b)| *b).fold(0.0, f64::max) as u64);
             let r = Reading {
                 disk: system_processes(148).map(|b| parse_disk_totals(&b)),
                 net: self.read_network(),
                 gpu: self.read_gpu(),
                 gpu_vram,
+                gpu_dedicated,
+                gpu_card_used,
                 gpu_shared,
                 gpu_compute,
                 disk_pct,
@@ -542,6 +550,8 @@ impl UsageReader {
             net: None,
             gpu: None,
             gpu_vram: None,
+            gpu_dedicated: None,
+            gpu_card_used: None,
             gpu_shared: None,
             gpu_compute: HashSet::new(),
             disk_pct: None,
@@ -572,22 +582,21 @@ mod tests {
         assert_eq!(parse_pid_bytes(&rows), HashMap::from([(42, 3073), (7, 512)]));
     }
 
+    /// Measured in MB on 2026-12-23: 4.4 GB of Opera was shown as 48 MB, the rest as "Driver, Windows and display".
     #[test]
-    fn compute_programs_get_the_memory_windows_reports_as_zero() {
-        // Measured with Hunyuan3D (pid 1): 0.1 MB "local", 5279 MB reserved, 4813 MB unexplained
-        let mut vram = HashMap::from([(2, 7570)]);
-        let committed = HashMap::from([(1, 5279), (2, 9000)]);
-        add_compute_vram(&mut vram, &committed, &HashMap::new(), &HashSet::from([1]), 12383);
-        assert_eq!(vram, HashMap::from([(1, 4813), (2, 7570)]), "never more than the card holds");
+    fn vram_per_program_adds_up_to_the_card() {
+        const DWM: u32 = 9;
+        let local = HashMap::from([(1, 48), (2, 4372), (DWM, 1027), (4, 2084)]);
+        let dedicated = HashMap::from([(1, 4506), (2, 4372), (3, 1029), (DWM, 7158), (4, 2496)]);
+        let v = share_vram(&local, &dedicated, &HashSet::from([DWM]), 12800);
+        assert_eq!((v[&1], v[&2], v[&3], v[&4]), (4506, 4372, 1029, 2496));
+        assert_eq!(v[&DWM], 397, "the desktop gets only what is left, not everybody's windows again");
 
-        let mut vram = HashMap::from([(1, 100)]);
-        add_compute_vram(&mut vram, &HashMap::from([(1, 600)]), &HashMap::from([(1, 200)]), &HashSet::from([1]), 5000);
-        assert_eq!(vram[&1], 400, "shared memory is not on the card");
-
-        let mut vram = HashMap::new();
-        let both = HashMap::from([(1, 3000), (2, 1000)]);
-        add_compute_vram(&mut vram, &both, &HashMap::new(), &HashSet::from([1, 2]), 2000);
-        assert_eq!(vram, HashMap::from([(1, 1500), (2, 500)]));
+        // Shared pieces counted twice: scaled back, but never below what is surely there
+        let v = share_vram(&HashMap::from([(1, 100), (2, 500)]), &HashMap::from([(1, 1100), (2, 1500)]), &HashSet::new(), 1600);
+        assert_eq!(v, HashMap::from([(1, 600), (2, 1000)]));
+        let v = share_vram(&HashMap::from([(1, 100)]), &HashMap::from([(1, 900)]), &HashSet::new(), 50);
+        assert_eq!(v[&1], 100);
     }
 
     #[test]
