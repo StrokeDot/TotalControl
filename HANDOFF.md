@@ -19,10 +19,10 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 - Keep screens simple. No pile of old installers in `dist\` (F051).
 
 ## Current state
-- **NOT PUSHED**: everything after `cb92d56` (0.12.3), up to and including 0.13.4 and this handoff. Push only after the owner's OK.
-- **Installed: 0.13.4** in `C:\Program Files\Total Control\` (2026-12-23), not started, not yet tested by the owner.
-- Roll back: with the app closed, copy `dist\TotalControl-0.13.3-installed-backup.exe` (or the 0.13.2, 0.13.1, 0.13.0 or 0.12.6 one) over the installed `TotalControl.exe` (as administrator). The 0.12.6 one is the build with HENRY IV's restart menu. Older: `dist\TotalControl-Setup-0.12.6.exe`.
-- 122 tests pass. `target\` 1.4 GB. `AGENTS.md` has an uncommitted rules sync, not from this session.
+- **NOT PUSHED**: everything after `cb92d56` (0.12.3), up to and including 0.13.5 and this handoff. Push only after the owner's OK.
+- **Installed: 0.13.5** in `C:\Program Files\Total Control\` (2026-12-23), not started, not yet tested by the owner.
+- Roll back: with the app closed, copy `dist\TotalControl-0.13.4-installed-backup.exe` (or the 0.13.3, 0.13.2, 0.13.1, 0.13.0 or 0.12.6 one) over the installed `TotalControl.exe` (as administrator). The 0.12.6 one is the build with HENRY IV's restart menu. Older: `dist\TotalControl-Setup-0.12.6.exe`.
+- 124 tests pass. `target\` 1.4 GB. `AGENTS.md` has an uncommitted rules sync, not from this session.
 
 ## Open: the owner tests or decides
 1. End task: an app that asks something while closing (Opera did) must be gone about 3 seconds later.
@@ -30,7 +30,7 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 3. The look of the live graph (0.13.2, style A; Dashboard and Performance; the Task Manager graphs still have the old look). Movement is liked. Colors (0.13.1): Dashboard, Performance, and the big graphs in the Task Manager.
 4. Restart app / Restart Windows Explorer / Force close all in the right-click menu (HENRY IV, `9731a98`, `573f83c`, `a652788`).
 5. Quit in the tray closes the Task Manager window too (H051).
-6. VRAM tab (H050), counted anew in 0.13.4: Opera must show about 4 GB, and "Driver, Windows and display" must be small. Ending Opera's Graphics part should free its VRAM. AI engines have their own row (0.13.3). GameVault games switch to full speed (H049); unlocking with any real game (H047).
+6. VRAM tab (H050), counted anew in 0.13.4: Opera must show about 4 GB, and "Driver, Windows and display" must be small. Ending Opera's Graphics part should free its VRAM. AI engines have their own row (0.13.3). GameVault games switch to full speed (H049); unlocking with any real game (H047). Free VRAM button (0.13.5): shows on an app's row once its Graphics part holds 1.5 GB; it asks, ends only that part, and about 6 s later says how much came free.
 7. Phone Monitor with the PC Pulse Android app, and the Acer laptop (H030, H033, later no longer mentioned).
 8. OK to push and to publish a release.
 
@@ -41,7 +41,7 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 
 ## Known limits, don't "fix" again
 - Websites per browser tab (H042): Windows does not tell. Tested 2026-12-23: Opera's own Task Manager (Shift+Esc) can be read through UI Automation (tab, process number, GPU memory), but it must open on screen, its GPU column must be switched on, and only visible rows are filled in.
-- Opera's 4.7 GB belonged to no tab: Opera itself accounted for 380 MB (biggest tab 68 MB). Proven 2026-12-23 20:48 with the owner's OK: ending only its GPU process (4,633 MB) took the card from 11,863 to 7,418 MB; Opera kept running and started a new one at 273 MB, 304 MB after 30 s. What makes it build up is not known. Idea, waiting for the owner's OK: a Free VRAM button on such rows.
+- Opera's 4.7 GB belonged to no tab: Opera itself accounted for 380 MB (biggest tab 68 MB). Proven 2026-12-23 20:48 with the owner's OK: ending only its GPU process (4,633 MB) took the card from 11,863 to 7,418 MB; Opera kept running and started a new one at 273 MB, 304 MB after 30 s. Why it builds up is not proven. Suspect: about 8 or more open Speed Dial (start page) tabs, with 9 `chrome://rich-wallpaper/` animated wallpaper pieces in Opera's list; Opera forum users report the same and fixed it with a still wallpaper. Test: still wallpaper, then compare the Graphics part after an hour (448 MB at 20:52, 3 minutes after its restart).
 - Windows, security tools and services have no End button, on purpose (H042).
 - Disk and network per app need administrator rights; without them they show "–", never 0 (H041).
 - GPU memory per app (`usage::share_vram`, 0.13.4): "Dedicated Usage", except for the desktop (dwm), which counts every program's windows again and gets only what is left of the card's total. "Local Usage" alone misses most of Opera and CUDA programs. Never explain a gap with "Total Committed": that is reserved, not used.
@@ -64,6 +64,7 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 - `src/core/apps.rs` (closing), `src/core/tray.rs`, `src/core/guard.rs`, `src/ui/apps_page.rs`, `src/ui/perf_page.rs`, `src/ui/charts.rs`, `src/ui/views.rs`. Specs in `specs\`.
 
 ## Last 5 sessions (newest first; drop the oldest)
+- 2026-12-23 HENRY II, 0.13.5: Free VRAM button (`apps_page::freeable`, `freed_text`; pictures: `free_vram_pictures`). Security: same checks as End (protected apps and services excluded, process number plus start time). Lesson: none.
 - 2026-12-23 HENRY II, 0.13.4: the hidden memory was mostly Opera (4.4 GB, shown as 48 MB). Counting replaced; checked in 5 samples: dedicated without dwm is within 4% of the card. Security: nothing new, read-only counters. Lesson corrected.
 - 2026-12-23 HENRY II, 0.13.3: AI engines get their own row. Its VRAM estimate was WRONG: it blamed Hunyuan3D for 5 GB; that held about 1 GB.
 - 2026-12-23 HENRY II, 0.13.1: owner rejected 0.13.0's motion and colors, and End task still left Total Control by the clock. All three redone. Security: no new rights or network. Lessons added: End task with two processes, live graph motion, color per part.

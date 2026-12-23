@@ -59,6 +59,8 @@ enum ConfirmAction {
     /// End task on Total Control itself.
     QuitSelf,
     EndPiece(Piece),
+    /// Ends only the part that draws, which holds this much VRAM.
+    FreeVram(Piece, u64),
     RestartApp,
     RestartExplorer,
 }
@@ -126,6 +128,38 @@ struct Closing {
     rx: Receiver<CloseOutcome>,
 }
 
+/// From this size on, an app's part that draws gets a Free VRAM button.
+const FREE_VRAM_FROM: u64 = 1536 << 20;
+/// The app needs a moment to start that part again before the result means anything.
+const FREE_VRAM_SETTLE: Duration = Duration::from_secs(6);
+
+/// VRAM that is being freed; the result is told once the app has settled.
+struct Freeing {
+    name: String,
+    pid: u32,
+    /// What the whole app held before.
+    before: u64,
+    ended: Option<Instant>,
+}
+
+/// The part of an app that draws, when it holds a lot of VRAM and may be ended.
+fn freeable(g: &AppGroup) -> Option<&ProcInfo> {
+    g.procs
+        .iter()
+        .filter(|p| g.can_close && p.kind == PieceKind::Graphics && p.session != 0 && p.created > 0 && p.vram_bytes >= FREE_VRAM_FROM)
+        .max_by_key(|p| p.vram_bytes)
+}
+
+/// `now`: what the app holds afterwards; `None` when it is no longer running.
+fn freed_text(name: &str, before: u64, now: Option<u64>) -> String {
+    let Some(now) = now else { return format!("{name} closed completely, so its {} of VRAM is free.", format_vram(before)) };
+    let freed = before.saturating_sub(now);
+    if freed < 100 << 20 {
+        return format!("{name} took its VRAM back at once and uses {}, so its open pages seem to need it.", format_vram(now));
+    }
+    format!("{} of VRAM came free. {name} now uses {}.", format_vram(freed), format_vram(now))
+}
+
 /// A restart that is under way.
 struct Restarting {
     key: String,
@@ -158,6 +192,8 @@ pub struct AppsPage {
     confirm: Option<Confirm>,
     closing: HashSet<String>,
     restarting: HashSet<String>,
+    /// By app.
+    freeing: HashMap<String, Freeing>,
     close_rx: Vec<Closing>,
     restart_rx: Vec<Restarting>,
     /// Apps whose whole list of pieces is shown, not only the biggest.
@@ -182,6 +218,19 @@ impl AppsPage {
                 self.groups = groups;
                 self.samples += 1;
                 self.sample_rx = None;
+                let settled: Vec<String> = self
+                    .freeing
+                    .iter()
+                    .filter(|(_, f)| f.ended.is_some_and(|t| t.elapsed() >= FREE_VRAM_SETTLE))
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                for key in settled {
+                    let Some(f) = self.freeing.remove(&key) else { continue };
+                    let now = self.groups.iter().find(|g| g.key == key).map(|g| g.vram_bytes);
+                    let text = freed_text(&f.name, f.before, now);
+                    crate::core::logger::info("apps", format!("Free VRAM: {text}"));
+                    message = Some(text);
+                }
                 let live: HashSet<&String> = self.groups.iter().map(|g| &g.key).collect();
                 self.expanded.retain(|k| live.contains(k));
                 self.vram_expanded.retain(|k| live.contains(k));
@@ -204,6 +253,18 @@ impl AppsPage {
         self.close_rx = waiting;
         for (Closing { id, key, name, piece, .. }, outcome) in finished {
             self.closing.remove(&id);
+            if let Some(p) = piece.as_ref().filter(|p| self.freeing.get(&key).is_some_and(|f| f.pid == p.pid)) {
+                if outcome == CloseOutcome::Closed {
+                    if let Some(f) = self.freeing.get_mut(&key) {
+                        f.ended = Some(Instant::now());
+                    }
+                    if let Some(g) = self.groups.iter_mut().find(|g| g.key == key) {
+                        g.procs.retain(|q| q.pid != p.pid);
+                    }
+                    continue;
+                }
+                self.freeing.remove(&key);
+            }
             message = Some(match (outcome, piece) {
                 (CloseOutcome::Closed, Some(p)) => {
                     if let Some(g) = self.groups.iter_mut().find(|g| g.key == key) {
@@ -280,6 +341,11 @@ impl AppsPage {
                 });
             }
             ConfirmAction::EndPiece(p) => self.start_close(ctx, c.key, c.name, true, Some(p)),
+            ConfirmAction::FreeVram(p, _) => {
+                let before = self.groups.iter().find(|g| g.key == c.key).map_or(0, |g| g.vram_bytes);
+                self.freeing.insert(c.key.clone(), Freeing { name: c.name.clone(), pid: p.pid, before, ended: None });
+                self.start_close(ctx, c.key, c.name, true, Some(p));
+            }
             ConfirmAction::RestartApp => self.start_restart(ctx, c.key, c.name, false),
             ConfirmAction::RestartExplorer => self.start_restart(ctx, c.key, c.name, true),
         }
@@ -523,6 +589,7 @@ fn chevron(p: &Painter, c: Pos2, open: bool, color: Color32) {
 enum RowAction {
     Toggle,
     ShowAll,
+    AskFreeVram(Piece, u64),
     AskEnd(Piece),
     AskClose { force: bool },
     AskQuitSelf,
@@ -715,6 +782,9 @@ impl AppsPage {
                 RowAction::AskQuitSelf => {
                     page.confirm = Some(Confirm { key, name, action: ConfirmAction::QuitSelf });
                 }
+                RowAction::AskFreeVram(p, held) => {
+                    page.confirm = Some(Confirm { key, name, action: ConfirmAction::FreeVram(p, held) });
+                }
                 RowAction::AskEnd(p) => {
                     page.confirm = Some(Confirm { key, name, action: ConfirmAction::EndPiece(p) });
                 }
@@ -893,6 +963,7 @@ impl AppsPage {
                     open,
                     closing: self.closing.contains(&g.key),
                     restarting: self.restarting.contains(&g.key),
+                    freeing: self.freeing.contains_key(&g.key),
                     ready,
                     dedicated_total,
                     shared_total,
@@ -930,6 +1001,9 @@ impl AppsPage {
                 }
                 RowAction::AskQuitSelf => {
                     self.confirm = Some(Confirm { key, name, action: ConfirmAction::QuitSelf });
+                }
+                RowAction::AskFreeVram(p, held) => {
+                    self.confirm = Some(Confirm { key, name, action: ConfirmAction::FreeVram(p, held) });
                 }
                 RowAction::AskEnd(p) => {
                     self.confirm = Some(Confirm { key, name, action: ConfirmAction::EndPiece(p) });
@@ -1240,6 +1314,7 @@ struct VramRowState {
     open: bool,
     closing: bool,
     restarting: bool,
+    freeing: bool,
     ready: bool,
     dedicated_total: u64,
     shared_total: u64,
@@ -1321,7 +1396,21 @@ fn vram_app_row(ui: &mut Ui, g: &AppGroup, st: &VramRowState) -> Option<RowActio
     }
     let cols = vram_columns(rect);
     let x = rect.left() + 58.0;
-    let room = cols.name_right - x;
+    let mut room = cols.name_right - x;
+    let big = freeable(g).filter(|_| !st.closing && !st.restarting);
+    if st.freeing || big.is_some() {
+        let free = Rect::from_center_size(pos2(cols.name_right - 40.0, y), vec2(80.0, 24.0));
+        room = free.left() - 10.0 - x;
+        if st.freeing {
+            p.text(free.center(), Align2::CENTER_CENTER, "Freeing...", FontId::proportional(12.0), look.text_faint);
+        } else if let Some(piece) = big {
+            let color = crate::ui::look::VRAM_USE;
+            p.rect_filled(free, CornerRadius::same(4), color.gamma_multiply(0.18));
+            if row_button(ui, look, free, ui.id().with(("tc_free_vram", &g.key)), "Free VRAM", color, false) {
+                action = Some(RowAction::AskFreeVram(Piece::new(piece, g), piece.vram_bytes));
+            }
+        }
+    }
     let has_window = g.procs.iter().any(|p| p.has_window);
     let note = if g.procs.len() > 1 {
         format!("({})", g.procs.len())
@@ -1461,6 +1550,16 @@ fn confirm_dialog(page: &mut AppsPage, ctx: &egui::Context) {
             let title = if all { format!("End all of {}?", c.name) } else { format!("End {} of {}?", p.label, c.name) };
             (title, p.warning(&c.name), if all { "End everything" } else { "End this one" }, true)
         }
+        ConfirmAction::FreeVram(_, held) => (
+            format!("Free the VRAM of {}?", c.name),
+            format!(
+                "Only the part of {} that draws is ended; it holds {}. The app normally stays open and starts that part again by itself. The picture may flicker, and a video, game or 3D page may reload, so save what you are doing first. If a page really needs this memory, it fills up again.",
+                c.name,
+                format_vram(*held)
+            ),
+            "Free VRAM",
+            false,
+        ),
         ConfirmAction::Close { force: true } => (
             format!("Force close {}?", c.name),
             "It ends immediately, including any background processes. Anything you have not saved in it is lost.".to_string(),
@@ -1646,6 +1745,75 @@ mod tests {
         assert_eq!(order(VramSortBy::Shared), "Blender");
         assert_eq!(order(VramSortBy::Gpu), "Opera");
         assert_eq!(order(VramSortBy::Name), "Blender");
+    }
+
+    fn browser(vram: u64) -> AppGroup {
+        let graphics = ProcInfo {
+            pid: 11,
+            created: 5,
+            session: 1,
+            exe: "opera.exe".into(),
+            kind: PieceKind::Graphics,
+            vram_bytes: vram,
+            ..Default::default()
+        };
+        AppGroup {
+            key: "opera".into(),
+            name: "Opera Internet Browser".into(),
+            procs: vec![ProcInfo { pid: 10, has_window: true, kind: PieceKind::Main, ..graphics.clone() }, graphics],
+            vram_bytes: vram,
+            can_close: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn free_vram_is_offered_only_for_a_big_part_that_draws() {
+        assert_eq!(freeable(&browser(4 << 30)).map(|p| p.pid), Some(11), "the part that draws, never the main part");
+        assert!(freeable(&browser(300 << 20)).is_none());
+        assert!(freeable(&AppGroup { can_close: false, ..browser(4 << 30) }).is_none());
+        let mut service = browser(4 << 30);
+        service.procs[1].session = 0;
+        assert!(freeable(&service).is_none());
+    }
+
+    #[test]
+    fn free_vram_tells_what_really_came_free() {
+        let mb = |n: u64| n << 20;
+        assert_eq!(freed_text("Opera", mb(4633), Some(mb(304))), "4.2 GB of VRAM came free. Opera now uses 304 MB.");
+        assert!(freed_text("Opera", mb(4633), Some(mb(4600))).contains("took its VRAM back"));
+        assert!(freed_text("Opera", mb(4633), None).contains("closed completely"));
+    }
+
+    /// `TC_SHOTS=<folder> cargo test free_vram_pictures -- --ignored`
+    #[test]
+    #[ignore]
+    fn free_vram_pictures() {
+        let folder = std::path::PathBuf::from(std::env::var("TC_SHOTS").unwrap());
+        let long = AppGroup { key: "long".into(), name: "A very long application name ".repeat(4), ..browser(2 << 30) };
+        let busy = AppGroup { key: "busy".into(), name: "Discord".into(), ..browser(2 << 30) };
+        let small = AppGroup { key: "small".into(), name: "Steam".into(), ..browser(200 << 20) };
+        let mut page = AppsPage { groups: vec![browser(4633 << 20), long, busy, small], samples: 2, look: Look::WINDOWS, ..Default::default() };
+        page.freeing.insert("busy".into(), Freeing { name: "Discord".into(), pid: 11, before: 2 << 30, ended: None });
+        let gpu = crate::core::perf::Gpu { dedicated: 12 << 30, dedicated_total: 16 << 30, ..Default::default() };
+        let ctx = egui::Context::default();
+        crate::ui::look::apply(&ctx);
+        let mut textures = Default::default();
+        for (name, width, ask) in [("rows", 1240.0, false), ("narrow", 760.0, false), ("ask", 1240.0, true)] {
+            if ask {
+                let piece = Piece::new(&page.groups[0].procs[1], &page.groups[0]);
+                page.confirm = Some(Confirm { key: "opera".into(), name: "Opera Internet Browser".into(), action: ConfirmAction::FreeVram(piece, 4633 << 20) });
+            }
+            let file = folder.join(format!("free-{name}.png"));
+            crate::ui::snapshot::save(&ctx, &mut textures, &file, vec2(width, 420.0), 1.5, None, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let width = ui.available_width();
+                    page.vram_heading(ui, width, Some(&gpu));
+                    page.vram_rows(ui, Some(&gpu));
+                });
+                page.dialogs(ctx);
+            });
+        }
     }
 
     #[test]
