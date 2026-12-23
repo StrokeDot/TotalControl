@@ -7,7 +7,7 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 
 ## What the owner wants
 - One fast, good-looking app for cooling, lighting, monitoring, drivers and the phone monitor, plus its own Task Manager. "You have to aim for a very high quality design." Dark, one look everywhere.
-- **"End task should be end task, no matter if you're doing that with task manager or with total control."** (2026-12-23; also reported in F048: it went to the background, then Close app, then Force close.)
+- **"End task should be end task, no matter if you're doing that with task manager or with total control."** (2026-12-23; also reported in F048: it went to the background, then Close app, then Force close.) And it must not ask: "if I end the task, it shouldn't ask if you're sure that you want to close the tabs".
 - Better live performance graphs, and a better look in general (2026-12-23). About 0.13.0: "The animation of the graphic is bad", "I didn't like the change". The graph and the bars must **move smoothly**, only while the window is open; closed, it must not use memory or VRAM for it. About 0.13.1: "I like the animation, but I don't like how it's presented visually", "they're just lines". Shown three moving styles, chose A: glow and depth (0.13.2).
 - **Colors must make sense and be the same everywhere**: "Why RAM is yellow up", and another color below. Leave the logos alone.
 - **See everything that uses VRAM, and be able to close it**: "give me the information when everything goes and ability to close it if necessary" (2026-12-23; 5 GB was shown as "Driver, Windows and display"). Again after 0.13.3: "I terminated a process, and it still is consuming a lot of VRAM." And which tab, inside Total Control itself: "I want that my task manager point me out where is each one" (not a separate Opera window).
@@ -19,13 +19,13 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 - Keep screens simple. No pile of old installers in `dist\` (F051).
 
 ## Current state
-- **NOT PUSHED**: everything after `cb92d56` (0.12.3), up to and including 0.13.5 and this handoff. Push only after the owner's OK.
-- **Installed: 0.13.5** in `C:\Program Files\Total Control\` (2026-12-23), not started, not yet tested by the owner.
+- **NOT PUSHED**: everything after `cb92d56` (0.12.3), up to and including 0.13.6 and this handoff. Push only after the owner's OK.
+- **Installed: 0.13.5** in `C:\Program Files\Total Control\` (2026-12-23), in use. **Built, not installed: `dist\TotalControl-Setup-0.13.6.exe`** (Total Control was running).
 - Roll back: with the app closed, copy `dist\TotalControl-0.13.4-installed-backup.exe` (or the 0.13.3, 0.13.2, 0.13.1, 0.13.0 or 0.12.6 one) over the installed `TotalControl.exe` (as administrator). The 0.12.6 one is the build with HENRY IV's restart menu. Older: `dist\TotalControl-Setup-0.12.6.exe`.
-- 124 tests pass. `target\` 1.4 GB. `AGENTS.md` has an uncommitted rules sync, not from this session.
+- 125 tests pass. `target\` 1.4 GB. `AGENTS.md` has an uncommitted rules sync, not from this session.
 
 ## Open: the owner tests or decides
-1. End task: an app that asks something while closing (Opera did) must be gone about 3 seconds later.
+1. End task on Opera (0.13.6): no question about the tabs, gone within about a second, and it opens again without recovering. Other apps may still show their "save?" question for up to 3 seconds, then they are ended.
 2. End task in Windows' Task Manager on Total Control **or** on its Task Manager window (0.13.1): both must go, also by the clock. [X] on the Task Manager closes only that window; [X] on Total Control hides it. If an icon still stays by the clock, does it vanish when the pointer touches it? (Then it is only Windows' leftover picture.)
 3. The look of the live graph (0.13.2, style A; Dashboard and Performance; the Task Manager graphs still have the old look). Movement is liked. Colors (0.13.1): Dashboard, Performance, and the big graphs in the Task Manager.
 4. Restart app / Restart Windows Explorer / Force close all in the right-click menu (HENRY IV, `9731a98`, `573f83c`, `a652788`).
@@ -42,12 +42,14 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 ## Known limits, don't "fix" again
 - Websites per browser tab (H042): Windows does not tell. Tested 2026-12-23: Opera's own Task Manager (Shift+Esc) can be read through UI Automation (tab, process number, GPU memory), but it must open on screen, its GPU column must be switched on, and only visible rows are filled in.
 - Opera's 4.7 GB belonged to no tab: Opera itself accounted for 380 MB (biggest tab 68 MB). Proven 2026-12-23 20:48 with the owner's OK: ending only its GPU process (4,633 MB) took the card from 11,863 to 7,418 MB; Opera kept running and started a new one at 273 MB, 304 MB after 30 s. Why it builds up is not proven. Suspect: about 8 or more open Speed Dial (start page) tabs, with 9 `chrome://rich-wallpaper/` animated wallpaper pieces in Opera's list; Opera forum users report the same and fixed it with a still wallpaper. Test: still wallpaper, then compare the Graphics part after an hour (448 MB at 20:52, 3 minutes after its restart).
+- After Opera was closed the card stayed at 7.1 GB (21:04): that was Blender, a constant 4,372 MB since at least 20:24, with `Book_Both_Hands_Anatomy_fixed.blend` (2 GB, unsaved changes) in Material Preview; six 8192 x 8192 pictures, 1.8 GB of pictures loaded. Nothing was locked and Opera left nothing behind.
 - Windows, security tools and services have no End button, on purpose (H042).
 - Disk and network per app need administrator rights; without them they show "–", never 0 (H041).
 - GPU memory per app (`usage::share_vram`, 0.13.4): "Dedicated Usage", except for the desktop (dwm), which counts every program's windows again and gets only what is left of the card's total. "Local Usage" alone misses most of Opera and CUDA programs. Never explain a gap with "Total Committed": that is reserved, not used.
 - Shared GPU memory is not in the small GPU graph: another scale (H048).
 
 ## Decisions that still hold
+- Browsers (`apps::BROWSERS`) get WM_ENDSESSION instead of WM_CLOSE, for End task and Restart: they save the session and leave without asking. Checked on Edge with its own empty profile (`live_browser` ignored test): 17 pieces gone in 0.5 s, none forced, exit "SessionEnded". Before, Opera asked, was ended after 3 s, noted "Crashed" and opened slowly.
 - End task asks a windowed app to close, waits 3 s, then ends it with everything it runs. Without a window, or hanging: ended at once. Restart never forces: it waits 8 s and then says so.
 - End task on Total Control is a normal Quit, so the fans are handed back. Ended after 8 s if it does not react; the guard then tidies up.
 - [X], Alt+F4 and the taskbar arrive as a system command; a bare WM_CLOSE is only posted by another program. `tray::close_is_end_task` uses that, or Windows' Task Manager being in front.
@@ -64,10 +66,9 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 - `src/core/apps.rs` (closing), `src/core/tray.rs`, `src/core/guard.rs`, `src/ui/apps_page.rs`, `src/ui/perf_page.rs`, `src/ui/charts.rs`, `src/ui/views.rs`. Specs in `specs\`.
 
 ## Last 5 sessions (newest first; drop the oldest)
+- 2026-12-23 HENRY II, 0.13.6: End task on a browser no longer asks about the tabs; Blender found as the holder of the remaining VRAM. Security: nothing new, same process checks. Lesson added: closing a browser from outside.
 - 2026-12-23 HENRY II, 0.13.5: Free VRAM button (`apps_page::freeable`, `freed_text`; pictures: `free_vram_pictures`). Security: same checks as End (protected apps and services excluded, process number plus start time). Lesson: none.
 - 2026-12-23 HENRY II, 0.13.4: the hidden memory was mostly Opera (4.4 GB, shown as 48 MB). Counting replaced; checked in 5 samples: dedicated without dwm is within 4% of the card. Security: nothing new, read-only counters. Lesson corrected.
 - 2026-12-23 HENRY II, 0.13.3: AI engines get their own row. Its VRAM estimate was WRONG: it blamed Hunyuan3D for 5 GB; that held about 1 GB.
 - 2026-12-23 HENRY II, 0.13.1: owner rejected 0.13.0's motion and colors, and End task still left Total Control by the clock. All three redone. Security: no new rights or network. Lessons added: End task with two processes, live graph motion, color per part.
 - 2026-12-23 HENRY II, 0.13.0: End task really ends, also Total Control itself; graphs and Performance page redone; living handoff made. Security: ending still checks process number plus start time; user write access on the installed files removed. Lesson added: End task, graph time axis, installed file owner.
-- 2026-12-23 HENRY IV, 0.12.6: right-click Restart and Force close all (ran at the same time as the session above, not signed in).
-- 2026-12-20 HENRY IV: cleanup, 87 MB (H052).

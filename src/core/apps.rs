@@ -23,6 +23,12 @@ const LAUNCHERS: &[&str] = &[
 /// Terminals: an AI engine started through one is a program of its own, whichever app opened the terminal.
 const SHELLS: &[&str] = &["cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "sh.exe"];
 
+/// Browsers ask "close all tabs?" on a normal close. They are told what Windows tells them when it shuts
+/// down instead: they save the open tabs and leave without asking.
+const BROWSERS: &[&str] = &[
+    "opera.exe", "chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "firefox.exe", "chromium.exe",
+];
+
 /// Programs last seen using the graphics card only for computing, by process number and start time.
 /// Closing an app reads the processes again, and must then find the same rows.
 static ENGINES: Mutex<BTreeSet<(u32, u64)>> = Mutex::new(BTreeSet::new());
@@ -719,7 +725,7 @@ fn terminate_all_with(
 fn close_app_with(
     insist: bool,
     mut members: impl FnMut() -> Result<Vec<ProcInfo>, CloseOutcome>,
-    mut ask_close: impl FnMut(&HashSet<u32>) -> usize,
+    mut ask_close: impl FnMut(&[ProcInfo]) -> usize,
     terminate_one: impl FnMut(u32, u64) -> bool,
     mut sleep: impl FnMut(Duration),
     mut now: impl FnMut() -> Instant,
@@ -733,8 +739,7 @@ fn close_app_with(
     if !initial.iter().any(|p| p.has_window) || (insist && initial.iter().any(|p| p.hung)) {
         return terminate_all_with(members, terminate_one, sleep, now);
     }
-    let pids: HashSet<u32> = initial.into_iter().map(|p| p.pid).collect();
-    let _ = ask_close(&pids);
+    let _ = ask_close(&initial);
 
     let start = now();
     let mut windows_gone_at: Option<Instant> = None;
@@ -888,7 +893,7 @@ pub fn restart_explorer() -> RestartOutcome {
 #[cfg(windows)]
 mod win {
     use super::{IconRgba, Known, ProcInfo, piece_kind, script_dir};
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::io::{Read, Seek, SeekFrom};
     use windows_sys::Win32::Foundation::{BOOL, CloseHandle, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -909,6 +914,7 @@ mod win {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DestroyIcon, EnumWindows, GW_OWNER, GetIconInfo, GetWindow, GetWindowTextLengthW, GetWindowThreadProcessId,
         ICONINFO, IsHungAppWindow, IsWindowVisible, PostMessageW, PrivateExtractIconsW, WM_CLOSE,
+        WM_ENDSESSION,
     };
 
     struct Handle(HANDLE);
@@ -1076,10 +1082,20 @@ mod win {
         out
     }
 
-    pub fn ask_windows_to_close(pids: &HashSet<u32>) -> usize {
+    /// The message that closes this program's windows: (message, wParam).
+    pub fn close_message(exe: &str) -> (u32, usize) {
+        if super::BROWSERS.iter().any(|b| b.eq_ignore_ascii_case(exe)) { (WM_ENDSESSION, 1) } else { (WM_CLOSE, 0) }
+    }
+
+    pub fn ask_windows_to_close(procs: &[ProcInfo]) -> usize {
         app_windows()
             .into_iter()
-            .filter(|(hwnd, pid)| pids.contains(pid) && unsafe { PostMessageW(*hwnd as HWND, WM_CLOSE, 0, 0) } != 0)
+            .filter(|(hwnd, pid)| {
+                procs.iter().find(|p| p.pid == *pid).is_some_and(|p| {
+                    let (message, wparam) = close_message(&p.exe);
+                    unsafe { PostMessageW(*hwnd as HWND, message, wparam, 0) != 0 }
+                })
+            })
             .count()
     }
 
@@ -1178,7 +1194,7 @@ mod win {
     use super::{IconRgba, ProcInfo};
     use std::collections::{HashMap, HashSet};
     pub fn list_processes(_: &mut super::Known) -> Vec<ProcInfo> { Vec::new() }
-    pub fn ask_windows_to_close(_: &HashSet<u32>) -> usize { 0 }
+    pub fn ask_windows_to_close(_: &[ProcInfo]) -> usize { 0 }
     pub fn terminate(_: u32, _: u64) -> bool { false }
     pub fn file_description(_: &str) -> Option<String> { None }
     pub fn file_icon(_: &str) -> Option<IconRgba> { None }
@@ -1562,6 +1578,65 @@ mod tests {
             assert_eq!(asked.get(), !hung, "a hanging app cannot answer");
             assert!(clock.get().duration_since(start) <= END_WINDOW_WAIT + Duration::from_secs(1));
         }
+    }
+
+    /// Opera, 2026-12-23: End task made it ask whether to close all tabs, then it was ended and "crashed".
+    #[test]
+    fn browsers_are_closed_without_a_question() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_CLOSE, WM_ENDSESSION};
+        for exe in ["opera.exe", "Chrome.exe", "msedge.exe", "firefox.exe"] {
+            assert_eq!(win::close_message(exe), (WM_ENDSESSION, 1), "{exe}");
+        }
+        for exe in ["blender.exe", "notepad.exe", "Discord.exe"] {
+            assert_eq!(win::close_message(exe), (WM_CLOSE, 0), "{exe}");
+        }
+    }
+
+    /// Opens Edge with an empty profile of its own in a temporary folder and ends it for real.
+    #[test]
+    #[ignore = "opens a browser window"]
+    fn live_browser_saves_its_tabs_and_leaves() {
+        let edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+        let profile = std::env::temp_dir().join(format!("tc-end-task-{}", std::process::id()));
+        let mut child = std::process::Command::new(edge)
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .args(["--no-first-run", "--no-default-browser-check", "--disable-sync", "--window-size=500,400"])
+            .args(["about:blank", "data:text/html,<title>two</title>", "data:text/html,<title>three</title>"])
+            .spawn()
+            .expect("Edge");
+        let main = child.id();
+        std::thread::sleep(Duration::from_secs(8));
+        let ours = || -> Vec<ProcInfo> {
+            win::list_processes(&mut Known::default())
+                .into_iter()
+                .filter(|p| p.exe.eq_ignore_ascii_case("msedge.exe") && (p.pid == main || p.parent == main))
+                .collect()
+        };
+        let before = ours();
+        assert!(before.iter().any(|p| p.pid == main && p.has_window), "the test browser has no window");
+        let killed = std::cell::Cell::new(0);
+        let start = Instant::now();
+        let outcome = close_app_with(
+            true,
+            || Ok(ours()),
+            win::ask_windows_to_close,
+            |pid, created| {
+                killed.set(killed.get() + 1);
+                win::terminate(pid, created)
+            },
+            std::thread::sleep,
+            Instant::now,
+        );
+        let took = start.elapsed();
+        let _ = child.wait();
+        let prefs = std::fs::read_to_string(profile.join("Default").join("Preferences")).unwrap_or_default();
+        let exit = prefs.split("\"exit_type\":\"").nth(1).and_then(|t| t.split('"').next()).unwrap_or("?").to_string();
+        println!("{} pieces, {outcome:?} in {took:?}, ended by force: {}, exit_type: {exit}", before.len(), killed.get());
+        std::thread::sleep(Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&profile);
+        assert_eq!(outcome, CloseOutcome::Closed);
+        assert_eq!(killed.get(), 0, "it had to be ended by force");
+        assert_ne!(exit, "Crashed");
     }
 
     #[test]
