@@ -10,6 +10,7 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 - **"End task should be end task, no matter if you're doing that with task manager or with total control."** (2026-12-23; also reported in F048: it went to the background, then Close app, then Force close.)
 - Better live performance graphs, and a better look in general (2026-12-23). About 0.13.0: "The animation of the graphic is bad", "I didn't like the change". The graph and the bars must **move smoothly**, only while the window is open; closed, it must not use memory or VRAM for it. About 0.13.1: "I like the animation, but I don't like how it's presented visually", "they're just lines". Shown three moving styles, chose A: glow and depth (0.13.2).
 - **Colors must make sense and be the same everywhere**: "Why RAM is yellow up", and another color below. Leave the logos alone.
+- **See everything that uses VRAM, and be able to close it**: "give me the information when everything goes and ability to close it if necessary" (2026-12-23; 5 GB was shown as "Driver, Windows and display").
 - One row per app, with everything it runs inside it; end one piece without closing the rest (F039, F042).
 - Restart an app or Windows Explorer from the right-click menu, and Force close all there (2026-12-23).
 - Closing Total Control closes its Task Manager window too; [X] only hides it in the tray (F050).
@@ -18,10 +19,11 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 - Keep screens simple. No pile of old installers in `dist\` (F051).
 
 ## Current state
-- **NOT PUSHED**: everything after `cb92d56` (0.12.3), up to and including 0.13.2 and this handoff. Push only after the owner's OK.
+- **NOT PUSHED**: everything after `cb92d56` (0.12.3), up to and including 0.13.3 and this handoff. Push only after the owner's OK.
+- **0.13.3 is built, NOT INSTALLED** (Total Control was running): `dist\TotalControl-Setup-0.13.3.exe`. Backup of the installed version: `dist\TotalControl-0.13.2-installed-backup.exe`.
 - **Installed: 0.13.2** in `C:\Program Files\Total Control\` (2026-12-23), not started, not yet tested by the owner.
 - Roll back: with the app closed, copy `dist\TotalControl-0.13.1-installed-backup.exe` (or the 0.13.0 or 0.12.6 one) over the installed `TotalControl.exe` (as administrator). The 0.12.6 one is the build with HENRY IV's restart menu. Older: `dist\TotalControl-Setup-0.12.6.exe`.
-- 119 tests pass. `target\` 1.4 GB. `AGENTS.md` has an uncommitted rules sync, not from this session.
+- 122 tests pass. `target\` 1.4 GB. `AGENTS.md` has an uncommitted rules sync, not from this session.
 
 ## Open: the owner tests or decides
 1. End task: an app that asks something while closing (Opera did) must be gone about 3 seconds later.
@@ -29,7 +31,7 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 3. The look of the live graph (0.13.2, style A; Dashboard and Performance; the Task Manager graphs still have the old look). Movement is liked. Colors (0.13.1): Dashboard, Performance, and the big graphs in the Task Manager.
 4. Restart app / Restart Windows Explorer / Force close all in the right-click menu (HENRY IV, `9731a98`, `573f83c`, `a652788`).
 5. Quit in the tray closes the Task Manager window too (H051).
-6. VRAM tab (H050). GameVault games switch to full speed (H049); unlocking with any real game (H047).
+6. VRAM tab (H050), now with AI engines (0.13.3): Hunyuan3D-2 in its own row at about 5 GB, and End task on it frees that memory. GameVault games switch to full speed (H049); unlocking with any real game (H047).
 7. Phone Monitor with the PC Pulse Android app, and the Acer laptop (H030, H033, later no longer mentioned).
 8. OK to push and to publish a release.
 
@@ -42,7 +44,7 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 - Names of websites per browser tab are not available to other programs (H042).
 - Windows, security tools and services have no End button, on purpose (H042).
 - Disk and network per app need administrator rights; without them they show "–", never 0 (H041).
-- GPU memory per app comes from "Local Usage"; "Dedicated Usage" counts far too much (H050).
+- GPU memory per app comes from "Local Usage"; "Dedicated Usage" counts far too much (H050). Windows reports "Local Usage" 0 for programs that only compute (CUDA). For those (NVIDIA's compute list minus its graphics list) it is an estimate: "Total Committed" minus shared, together never more than the unexplained part of the card (`usage::add_compute_vram`).
 - Shared GPU memory is not in the small GPU graph: another scale (H048).
 
 ## Decisions that still hold
@@ -52,6 +54,7 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 - The Task Manager is a separate process, so it cannot disturb fan control (H041). Total Control waits for it: any ending by another program (exit code 1) ends Total Control too. Total Control closes it with SC_CLOSE, because a bare WM_CLOSE counts as End task.
 - Graphs slide on a clock (`charts::Slide`) and run 1 to 2 seconds behind the numbers, so each new piece is known before it shows. Bars glide (`charts::glide`). Both only on the Dashboard and Performance pages, not when hidden, minimized or in Low-GPU mode.
 - One color per part everywhere, taken from the Dashboard's top strip and checked for color-blind readability: CPU blue, GPU green, RAM gold, VRAM violet (`charts::SERIES_*`; disks teal). Long graphs are averages per block of seconds, placed at their real time.
+- An AI engine started through a terminal or .bat has its own row, named after its script's folder, also when Claude or Codex opened that terminal; an app's own engine stays in that app's row (`apps::engine_rows`). No Restart there: its command would be lost.
 - Never stop FanControl, Mystic Light or LightKeeper services without the owner's OK.
 
 ## Build and key files
@@ -61,8 +64,8 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 - `src/core/apps.rs` (closing), `src/core/tray.rs`, `src/core/guard.rs`, `src/ui/apps_page.rs`, `src/ui/perf_page.rs`, `src/ui/charts.rs`, `src/ui/views.rs`. Specs in `specs\`.
 
 ## Last 5 sessions (newest first; drop the oldest)
+- 2026-12-23 HENRY II, 0.13.3: the hidden 5 GB was Hunyuan3D, started by a Claude session at 19:26 and left running, counted as 0 inside the Claude row. Number and row corrected, checked on live data. Security: read-only driver lists, no new rights; ending still checks process number plus start time. Lesson added: GPU memory of CUDA programs.
 - 2026-12-23 HENRY II, 0.13.1: owner rejected 0.13.0's motion and colors, and End task still left Total Control by the clock. All three redone. Security: no new rights or network. Lessons added: End task with two processes, live graph motion, color per part.
 - 2026-12-23 HENRY II, 0.13.0: End task really ends, also Total Control itself; graphs and Performance page redone; living handoff made. Security: ending still checks process number plus start time; user write access on the installed files removed. Lesson added: End task, graph time axis, installed file owner.
 - 2026-12-23 HENRY IV, 0.12.6: right-click Restart and Force close all (ran at the same time as the session above, not signed in).
 - 2026-12-20 HENRY IV: cleanup, 87 MB (H052).
-- 2026-12-20 HENRY IV, 0.12.6: Task Manager closes with Total Control (H051).

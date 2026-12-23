@@ -7,7 +7,7 @@
 //!
 //! Anything Windows refuses to tell is `None`, never a made-up zero.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Load of each part of the graphics card a process uses: (part, percent).
@@ -94,6 +94,8 @@ pub struct Reading {
     pub gpu_vram: Option<HashMap<u32, u64>>,
     /// Resident shared GPU memory in bytes per process.
     pub gpu_shared: Option<HashMap<u32, u64>>,
+    /// Programs that use the card only for computing (AI engines).
+    pub gpu_compute: HashSet<u32>,
     pub disk_pct: Option<f32>,
     pub cpu_pct: f32,
     pub mem_used: u64,
@@ -106,6 +108,36 @@ pub use win::{Pdh, UsageReader, stop_network};
 pub const GPU_ENGINES: &str = r"\GPU Engine(*)\Utilization Percentage";
 pub const GPU_VRAM_LOCAL: &str = r"\GPU Process Memory(*)\Local Usage";
 pub const GPU_VRAM_SHARED: &str = r"\GPU Process Memory(*)\Non Local Usage";
+
+/// Everything a process reserved on the card, also in shared memory.
+pub const GPU_COMMITTED: &str = r"\GPU Process Memory(*)\Total Committed";
+pub const GPU_ADAPTER_VRAM: &str = r"\GPU Adapter Memory(*)\Dedicated Usage";
+
+/// Windows reports "Local Usage" 0 for programs that only compute (CUDA), although their memory is on the
+/// card. Their reserved memory is used instead, together never more than what nobody else accounts for.
+pub(crate) fn add_compute_vram(
+    vram: &mut HashMap<u32, u64>,
+    committed: &HashMap<u32, u64>,
+    shared: &HashMap<u32, u64>,
+    compute: &HashSet<u32>,
+    card_used: u64,
+) {
+    let of = |m: &HashMap<u32, u64>, pid: &u32| m.get(pid).copied().unwrap_or(0);
+    let missing: Vec<(u32, u64)> = compute
+        .iter()
+        .map(|pid| (*pid, of(committed, pid).saturating_sub(of(shared, pid)).saturating_sub(of(vram, pid))))
+        .filter(|(_, bytes)| *bytes > 0)
+        .collect();
+    let wanted: u64 = missing.iter().map(|(_, b)| b).sum();
+    let gap = card_used.saturating_sub(vram.values().sum());
+    if wanted == 0 || gap == 0 {
+        return;
+    }
+    let part = (gap as f64 / wanted as f64).min(1.0);
+    for (pid, bytes) in missing {
+        *vram.entry(pid).or_default() += (bytes as f64 * part) as u64;
+    }
+}
 
 /// Sums PDH `pid_<N>_...` byte counters per process, ignoring totals and invalid readings.
 pub(crate) fn parse_pid_bytes(values: &[(String, f64)]) -> HashMap<u32, u64> {
@@ -124,8 +156,8 @@ pub(crate) fn parse_pid_bytes(values: &[(String, f64)]) -> HashMap<u32, u64> {
 #[cfg(windows)]
 mod win {
     use super::*;
+    use crate::core::hardware::nvidia::NvidiaMonitor;
     use crate::core::logger;
-    use std::collections::HashSet;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
@@ -229,6 +261,8 @@ mod win {
         gpu: isize,
         gpu_vram: isize,
         gpu_shared: isize,
+        gpu_committed: isize,
+        gpu_card: isize,
         disk_idle: isize,
     }
 
@@ -238,9 +272,11 @@ mod win {
             let gpu = pdh.add(GPU_ENGINES);
             let gpu_vram = pdh.add(GPU_VRAM_LOCAL);
             let gpu_shared = pdh.add(GPU_VRAM_SHARED);
+            let gpu_committed = pdh.add(GPU_COMMITTED);
+            let gpu_card = pdh.add(GPU_ADAPTER_VRAM);
             let disk_idle = pdh.add(r"\PhysicalDisk(*)\% Idle Time");
             pdh.collect();
-            Some(Self { pdh, gpu, gpu_vram, gpu_shared, disk_idle })
+            Some(Self { pdh, gpu, gpu_vram, gpu_shared, gpu_committed, gpu_card, disk_idle })
         }
     }
 
@@ -355,6 +391,7 @@ mod win {
         counters: Option<Counters>,
         prev_times: Option<(u64, u64)>,
         engines: HashSet<Arc<str>>,
+        nvidia: Option<NvidiaMonitor>,
         logged: bool,
     }
 
@@ -368,6 +405,7 @@ mod win {
                 counters: Counters::open(),
                 prev_times: None,
                 engines: HashSet::new(),
+                nvidia: NvidiaMonitor::open().ok(),
                 logged: false,
             }
         }
@@ -446,12 +484,25 @@ mod win {
             let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
             mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
             unsafe { GlobalMemoryStatusEx(&mut mem) };
+            let per_pid = |counter: fn(&Counters) -> isize| {
+                self.counters.as_ref().and_then(|c| c.pdh.values(counter(c))).map(|v| parse_pid_bytes(&v))
+            };
+            let mut gpu_vram = per_pid(|c| c.gpu_vram);
+            let gpu_shared = per_pid(|c| c.gpu_shared);
+            let gpu_compute = self.nvidia.as_ref().and_then(|n| n.compute_only()).unwrap_or_default();
+            if let (Some(vram), false) = (&mut gpu_vram, gpu_compute.is_empty()) {
+                let card = self.counters.as_ref().and_then(|c| c.pdh.values(c.gpu_card)).unwrap_or_default();
+                let card_used = card.iter().map(|(_, b)| *b).fold(0.0, f64::max) as u64;
+                let committed = per_pid(|c| c.gpu_committed).unwrap_or_default();
+                add_compute_vram(vram, &committed, gpu_shared.as_ref().unwrap_or(&HashMap::new()), &gpu_compute, card_used);
+            }
             let r = Reading {
                 disk: system_processes(148).map(|b| parse_disk_totals(&b)),
                 net: self.read_network(),
                 gpu: self.read_gpu(),
-                gpu_vram: self.counters.as_ref().and_then(|c| c.pdh.values(c.gpu_vram)).map(|v| parse_pid_bytes(&v)),
-                gpu_shared: self.counters.as_ref().and_then(|c| c.pdh.values(c.gpu_shared)).map(|v| parse_pid_bytes(&v)),
+                gpu_vram,
+                gpu_shared,
+                gpu_compute,
                 disk_pct,
                 cpu_pct: self.read_cpu(),
                 mem_used: mem.ullTotalPhys.saturating_sub(mem.ullAvailPhys),
@@ -492,6 +543,7 @@ impl UsageReader {
             gpu: None,
             gpu_vram: None,
             gpu_shared: None,
+            gpu_compute: HashSet::new(),
             disk_pct: None,
             cpu_pct: 0.0,
             mem_used: 0,
@@ -518,6 +570,24 @@ mod tests {
             ("bad_name".into(), 500.0),
         ];
         assert_eq!(parse_pid_bytes(&rows), HashMap::from([(42, 3073), (7, 512)]));
+    }
+
+    #[test]
+    fn compute_programs_get_the_memory_windows_reports_as_zero() {
+        // Measured with Hunyuan3D (pid 1): 0.1 MB "local", 5279 MB reserved, 4813 MB unexplained
+        let mut vram = HashMap::from([(2, 7570)]);
+        let committed = HashMap::from([(1, 5279), (2, 9000)]);
+        add_compute_vram(&mut vram, &committed, &HashMap::new(), &HashSet::from([1]), 12383);
+        assert_eq!(vram, HashMap::from([(1, 4813), (2, 7570)]), "never more than the card holds");
+
+        let mut vram = HashMap::from([(1, 100)]);
+        add_compute_vram(&mut vram, &HashMap::from([(1, 600)]), &HashMap::from([(1, 200)]), &HashSet::from([1]), 5000);
+        assert_eq!(vram[&1], 400, "shared memory is not on the card");
+
+        let mut vram = HashMap::new();
+        let both = HashMap::from([(1, 3000), (2, 1000)]);
+        add_compute_vram(&mut vram, &both, &HashMap::new(), &HashSet::from([1, 2]), 2000);
+        assert_eq!(vram, HashMap::from([(1, 1500), (2, 500)]));
     }
 
     #[test]

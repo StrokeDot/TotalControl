@@ -5,10 +5,11 @@
 //! - Everything else belongs to the app folder it runs from, so a browser opened from a chat link
 //!   keeps its own entry.
 //! - Anything under C:\Windows is one protected "Windows" entry.
+//! - An AI engine started through a terminal is a row of its own, named after its folder.
 
 use crate::core::usage::{self, EngineLoad, PcTotals, UsageReader};
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const WINDOWS_KEY: &str = "windows";
@@ -18,6 +19,13 @@ const LAUNCHERS: &[&str] = &[
     "explorer.exe", "services.exe", "svchost.exe", "sihost.exe", "userinit.exe", "winlogon.exe",
     "wininit.exe", "smss.exe", "csrss.exe", "system", "taskhostw.exe", "runtimebroker.exe",
 ];
+
+/// Terminals: an AI engine started through one is a program of its own, whichever app opened the terminal.
+const SHELLS: &[&str] = &["cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "sh.exe"];
+
+/// Programs last seen using the graphics card only for computing, by process number and start time.
+/// Closing an app reads the processes again, and must then find the same rows.
+static ENGINES: Mutex<BTreeSet<(u32, u64)>> = Mutex::new(BTreeSet::new());
 
 /// Folders that hold several unrelated products, so the product folder inside is used instead.
 const VENDORS: &[&str] = &[
@@ -107,6 +115,10 @@ pub struct ProcInfo {
     /// Its window does not react.
     pub hung: bool,
     pub kind: PieceKind,
+    /// Uses the graphics card only for computing (an AI engine).
+    pub engine: bool,
+    /// Folder of the Python script it runs.
+    pub script_dir: Option<String>,
 }
 
 /// What was already found out about running programs, so it is read only once.
@@ -114,7 +126,7 @@ pub struct ProcInfo {
 pub struct Known {
     console: HashMap<String, bool>,
     /// By process number and start time.
-    kinds: HashMap<(u32, u64), PieceKind>,
+    kinds: HashMap<(u32, u64), (PieceKind, Option<String>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +152,8 @@ pub struct AppGroup {
     pub can_close: bool,
     /// Total Control itself: it is not force-closed, it is asked to quit so the fans are handed back.
     pub is_self: bool,
+    /// An AI engine with its own row. It was started with a command, so it cannot simply be started again.
+    pub engine: bool,
     /// Every process runs as a Windows service (session 0).
     pub background: bool,
 }
@@ -198,21 +212,79 @@ fn own_key(p: &ProcInfo) -> String {
     }
 }
 
-fn resolve_key(p: &ProcInfo, by_pid: &HashMap<u32, &ProcInfo>, depth: usize) -> String {
+/// The folder of the script in `python.exe "D:\Tool\main.py"`; only a full path says which tool it is.
+fn script_dir(command: &str) -> Option<String> {
+    let mut words = Vec::new();
+    let (mut word, mut quoted) = (String::new(), false);
+    for c in command.chars().chain([' ']) {
+        match c {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            c => word.push(c),
+        }
+    }
+    if !stem(words.first()?.rsplit(['\\', '/']).next()?).to_ascii_lowercase().starts_with("python") {
+        return None;
+    }
+    let script = words[1..].iter().find(|w| w.to_ascii_lowercase().ends_with(".py"))?.replace('/', "\\");
+    let (dir, _) = script.rsplit_once('\\')?;
+    (dir.as_bytes().get(1) == Some(&b':') && dir.len() > 3).then(|| dir.to_string())
+}
+
+/// The process that really started this one. Windows reuses process numbers: a "parent" younger
+/// than its child is a different program.
+fn parent_of<'a>(p: &ProcInfo, by_pid: &HashMap<u32, &'a ProcInfo>) -> Option<&'a ProcInfo> {
+    by_pid.get(&p.parent).copied().filter(|q| q.pid != p.pid && q.created > 0 && q.created <= p.created)
+}
+
+/// AI engines started through a terminal: process number -> (row, name of the row).
+fn engine_rows(procs: &[ProcInfo], by_pid: &HashMap<u32, &ProcInfo>) -> HashMap<u32, (String, String)> {
+    let mut rows = HashMap::new();
+    for p in procs.iter().filter(|p| p.engine && p.session != 0) {
+        let mut chain = vec![p.pid];
+        let mut at = p;
+        let from_shell = loop {
+            let Some(q) = parent_of(at, by_pid) else { break false };
+            if SHELLS.iter().any(|s| q.exe.eq_ignore_ascii_case(s)) {
+                break true;
+            }
+            if !q.is_console || q.has_window || chain.len() > 24 {
+                break false;
+            }
+            chain.push(q.pid);
+            at = q;
+        };
+        if !from_shell {
+            continue;
+        }
+        let (key, name) = match &p.script_dir {
+            Some(dir) => (dir.to_lowercase(), dir.rsplit('\\').next().unwrap_or(dir).to_string()),
+            None => (own_key(p), tidy_name(stem(&p.exe))),
+        };
+        if key != WINDOWS_KEY {
+            rows.extend(chain.into_iter().map(|pid| (pid, (key.clone(), name.clone()))));
+        }
+    }
+    rows
+}
+
+fn resolve_key(p: &ProcInfo, by_pid: &HashMap<u32, &ProcInfo>, engines: &HashMap<u32, (String, String)>, depth: usize) -> String {
+    if let Some((key, _)) = engines.get(&p.pid) {
+        return key.clone();
+    }
     let own = own_key(p);
     if depth > 24 || is_launcher(p) {
         return own;
     }
-    // Windows reuses process numbers: a "parent" younger than its child is a different program.
-    let parent = by_pid
-        .get(&p.parent)
-        .copied()
-        .filter(|q| q.pid != p.pid && q.created > 0 && q.created <= p.created && !is_launcher(q));
-    let Some(parent) = parent else { return own };
+    let Some(parent) = parent_of(p, by_pid).filter(|q| !is_launcher(q)) else { return own };
     let is_helper = (p.is_console && !p.has_window)
         || p.exe.eq_ignore_ascii_case("msedgewebview2.exe")
         || p.exe.eq_ignore_ascii_case(&parent.exe);
-    if is_helper { resolve_key(parent, by_pid, depth + 1) } else { own }
+    if is_helper { resolve_key(parent, by_pid, engines, depth + 1) } else { own }
 }
 
 /// Security tools, Windows and this app stay off limits.
@@ -222,9 +294,11 @@ fn is_protected(key: &str) -> bool {
 
 /// Groups processes into apps, biggest memory use first. Names default to the main program's file name.
 pub fn group_processes(procs: Vec<ProcInfo>, own_pid: u32) -> Vec<AppGroup> {
-    let keys: Vec<String> = {
+    let (keys, engine_names) = {
         let by_pid: HashMap<u32, &ProcInfo> = procs.iter().map(|p| (p.pid, p)).collect();
-        procs.iter().map(|p| resolve_key(p, &by_pid, 0)).collect()
+        let engines = engine_rows(&procs, &by_pid);
+        let keys: Vec<String> = procs.iter().map(|p| resolve_key(p, &by_pid, &engines, 0)).collect();
+        (keys, engines.into_values().collect::<HashMap<String, String>>())
     };
     let mut groups: HashMap<String, AppGroup> = HashMap::new();
     for (p, key) in procs.into_iter().zip(keys) {
@@ -251,6 +325,11 @@ pub fn group_processes(procs: Vec<ProcInfo>, own_pid: u32) -> Vec<AppGroup> {
         } else {
             main_process(g).map(|p| tidy_name(stem(&p.exe))).unwrap_or_else(|| g.key.clone())
         };
+        // An engine that belongs to an installed app (Ollama) stays an ordinary row of that app
+        if let Some(name) = engine_names.get(&g.key).filter(|_| g.procs.iter().any(|p| p.script_dir.is_some())) {
+            g.name = name.clone();
+            g.engine = true;
+        }
         if g.key.contains("windows defender") {
             g.name = "Microsoft Defender".into();
         }
@@ -440,7 +519,11 @@ impl AppSampler {
             p.gpu = reading.gpu.as_mut().and_then(|m| m.remove(&p.pid)).unwrap_or_default();
             p.vram_bytes = reading.gpu_vram.as_ref().and_then(|m| m.get(&p.pid).copied()).unwrap_or(0);
             p.gpu_shared_bytes = reading.gpu_shared.as_ref().and_then(|m| m.get(&p.pid).copied()).unwrap_or(0);
+            p.engine = reading.gpu_compute.contains(&p.pid);
             seen.insert((p.pid, p.created), Previous { cpu: p.cpu_ticks, disk, net });
+        }
+        if let Ok(mut engines) = ENGINES.lock() {
+            *engines = procs.iter().filter(|p| p.engine).map(|p| (p.pid, p.created)).collect();
         }
         self.known.kinds.retain(|id, _| seen.contains_key(id));
         self.prev = seen;
@@ -465,7 +548,7 @@ impl AppSampler {
                 continue;
             }
             let Some(path) = main_process(g).and_then(|p| p.path.clone()) else { continue };
-            if g.key != WINDOWS_KEY {
+            if g.key != WINDOWS_KEY && !g.engine {
                 let name = self.names.entry(path.clone()).or_insert_with(|| win::file_description(&path));
                 if let Some(n) = name {
                     g.name = tidy_name(n);
@@ -546,7 +629,7 @@ pub fn has_restartable_explorer(g: &AppGroup) -> bool {
 }
 
 fn restart_target_path(g: &AppGroup) -> Option<String> {
-    if !g.can_close {
+    if !g.can_close || g.engine {
         return None;
     }
     main_process(g)
@@ -797,7 +880,7 @@ pub fn restart_explorer() -> RestartOutcome {
 
 #[cfg(windows)]
 mod win {
-    use super::{IconRgba, Known, ProcInfo, piece_kind};
+    use super::{IconRgba, Known, ProcInfo, piece_kind, script_dir};
     use std::collections::{HashMap, HashSet};
     use std::io::{Read, Seek, SeekFrom};
     use windows_sys::Win32::Foundation::{BOOL, CloseHandle, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
@@ -937,6 +1020,7 @@ mod win {
     }
 
     pub fn list_processes(known: &mut Known) -> Vec<ProcInfo> {
+        let engines = super::ENGINES.lock().map(|e| e.clone()).unwrap_or_default();
         let mut windowed: HashMap<u32, bool> = HashMap::new(); // pid -> not responding
         for (hwnd, pid) in app_windows() {
             *windowed.entry(pid).or_default() |= unsafe { IsHungAppWindow(hwnd as HWND) != 0 };
@@ -971,10 +1055,9 @@ mod win {
                     }
                     p.mem_bytes = memory(&h);
                     p.path = image_path(&h);
-                    p.kind = *known
-                        .kinds
-                        .entry((pid, p.created))
-                        .or_insert_with(|| command_line(&h).map(|c| piece_kind(&c)).unwrap_or_default());
+                    let read = || command_line(&h).map(|c| (piece_kind(&c), script_dir(&c))).unwrap_or_default();
+                    (p.kind, p.script_dir) = known.kinds.entry((pid, p.created)).or_insert_with(read).clone();
+                    p.engine = engines.contains(&(pid, p.created));
                 }
                 if let Some(path) = &p.path {
                     p.is_console = *known.console.entry(path.clone()).or_insert_with(|| is_console_program(path));
@@ -1251,6 +1334,50 @@ mod tests {
         let best = files.iter().filter_map(|f| Some((logo_rank(f, "AppList")?, *f))).min().unwrap().1;
         assert_eq!(best, "AppList.targetsize-48_altform-unplated.png");
         assert!(logo_rank("AppListWide.png", "AppList").is_none());
+    }
+
+    #[test]
+    fn script_folder_comes_from_the_command() {
+        let hunyuan = r#""D:\AI Engines\conda\envs\wan2gp\python.exe" "D:\AI Engines\Hunyuan3D-2\local_ui.py""#;
+        assert_eq!(script_dir(hunyuan).as_deref(), Some(r"D:\AI Engines\Hunyuan3D-2"));
+        assert_eq!(script_dir(r"python -u D:/Tools/ComfyUI/main.py --port 1").as_deref(), Some(r"D:\Tools\ComfyUI"));
+        assert_eq!(script_dir("python.exe app.py"), None);
+        assert_eq!(script_dir("python.exe -m http.server"), None);
+        assert_eq!(script_dir(r"code.exe D:\Tools\x\main.py"), None);
+        assert_eq!(script_dir(""), None);
+    }
+
+    /// Hunyuan3D, started by a Claude session through a .bat, was hidden inside the Claude row.
+    #[test]
+    fn ai_engine_started_from_a_terminal_has_its_own_row() {
+        const CMD: &str = r"C:\Windows\System32\cmd.exe";
+        const PYTHON: &str = r"D:\AI Engines\conda\envs\wan2gp\python.exe";
+        let list = |shell_parent: u32, engine: bool| {
+            let script = |p: ProcInfo| ProcInfo { script_dir: Some(r"D:\AI Engines\Hunyuan3D-2".into()), ..p };
+            vec![
+                proc(1, 0, EXPLORER, false),
+                proc(2, 1, CLAUDE, false),
+                proc(3, shell_parent, CMD, true),
+                script(proc(4, 3, r"D:\AI Engines\Hunyuan3D-2\.venv\Scripts\python.exe", true)),
+                ProcInfo { engine, ..script(proc(5, 4, PYTHON, true)) },
+                proc(6, 5, PYTHON, true),
+            ]
+        };
+        let key = r"d:\ai engines\hunyuan3d-2";
+        for shell_parent in [2, 1] {
+            let g = group_processes(list(shell_parent, true), 999);
+            let row = find(&g, key);
+            assert_eq!((row.name.as_str(), row.procs.len(), row.can_close), ("Hunyuan3D-2", 3, true));
+            assert!(!can_restart_app(row), "its command would be lost");
+        }
+        let g = group_processes(list(2, false), 999);
+        assert_eq!(find(&g, "claude").procs.len(), 5, "ordinary helpers stay with their app");
+
+        // An app's own engine, started without a terminal, stays inside that app
+        let mut own = proc(7, 2, PYTHON, true);
+        own.engine = true;
+        let g = group_processes(vec![proc(1, 0, EXPLORER, false), proc(2, 1, CLAUDE, false), own], 999);
+        assert_eq!(find(&g, "claude").procs.len(), 2);
     }
 
     #[test]
@@ -1599,8 +1726,8 @@ mod tests {
         }
         for g in &groups {
             println!(
-                "{:8.0} MB cpu{:5.1}% gpu{:5.1}% x{:<3} close={:5} bg={:5} icon={:5} {} [{}]",
-                g.mem_bytes as f64 / 1048576.0, g.cpu_pct, g.gpu_pct, g.procs.len(), g.can_close, g.background, g.icon.is_some(), g.name, g.key
+                "{:8.0} MB vram{:6.0} cpu{:5.1}% gpu{:5.1}% x{:<3} close={:5} bg={:5} icon={:5} {} [{}]",
+                g.mem_bytes as f64 / 1048576.0, g.vram_bytes as f64 / 1048576.0, g.cpu_pct, g.gpu_pct, g.procs.len(), g.can_close, g.background, g.icon.is_some(), g.name, g.key
             );
             let mut kinds: std::collections::BTreeMap<&str, usize> = Default::default();
             g.procs.iter().filter_map(|p| p.kind.label()).for_each(|k| *kinds.entry(k).or_default() += 1);

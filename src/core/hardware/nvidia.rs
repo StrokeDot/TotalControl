@@ -2,6 +2,7 @@
 //! Zero subprocess spawning (`nvidia-smi` is never invoked).
 
 use libloading::{Library, Symbol};
+use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_uint, c_void};
 
 type NvmlReturn = c_uint;
@@ -30,6 +31,17 @@ struct NvmlFanSpeedInfo {
     speed: c_uint,
 }
 
+/// `nvmlProcessInfo_t`, the layout of the `_v3` calls.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NvmlProcessInfo {
+    pid: c_uint,
+    used_memory: u64,
+    gpu_instance: c_uint,
+    compute_instance: c_uint,
+}
+
+type FnGetProcesses = unsafe extern "C" fn(device: NvmlDevice, count: *mut c_uint, infos: *mut NvmlProcessInfo) -> NvmlReturn;
 type FnInitV2 = unsafe extern "C" fn() -> NvmlReturn;
 type FnShutdown = unsafe extern "C" fn() -> NvmlReturn;
 type FnGetHandle = unsafe extern "C" fn(index: c_uint, device: *mut NvmlDevice) -> NvmlReturn;
@@ -75,6 +87,8 @@ pub struct NvidiaMonitor {
     fn_get_fan_rpm: Option<FnGetFanRpm>,
     fn_set_fan_v2: Option<FnSetFanSpeedV2>,
     fn_set_default_fan_v2: Option<FnSetDefaultFanV2>,
+    fn_compute: Option<FnGetProcesses>,
+    fn_graphics: Option<FnGetProcesses>,
 }
 
 unsafe impl Send for NvidiaMonitor {}
@@ -101,6 +115,9 @@ impl NvidiaMonitor {
             let get_fan_rpm: Option<FnGetFanRpm> = lib.get::<FnGetFanRpm>(b"nvmlDeviceGetFanSpeedRPM\0").ok().map(|s| *s);
             let set_fan_v2: Option<FnSetFanSpeedV2> = lib.get::<FnSetFanSpeedV2>(b"nvmlDeviceSetFanSpeed_v2\0").ok().map(|s| *s);
             let set_default_fan_v2: Option<FnSetDefaultFanV2> = lib.get::<FnSetDefaultFanV2>(b"nvmlDeviceSetDefaultFanSpeed_v2\0").ok().map(|s| *s);
+
+            let compute = lib.get::<FnGetProcesses>(b"nvmlDeviceGetComputeRunningProcesses_v3\0").ok().map(|s| *s);
+            let graphics = lib.get::<FnGetProcesses>(b"nvmlDeviceGetGraphicsRunningProcesses_v3\0").ok().map(|s| *s);
 
             if init() != NVML_SUCCESS {
                 return Err("nvmlInit_v2 failed".into());
@@ -139,6 +156,8 @@ impl NvidiaMonitor {
                 fn_get_fan_rpm: get_fan_rpm,
                 fn_set_fan_v2: set_fan_v2,
                 fn_set_default_fan_v2: set_default_fan_v2,
+                fn_compute: compute,
+                fn_graphics: graphics,
             })
         }
     }
@@ -226,6 +245,18 @@ impl NvidiaMonitor {
             power_w,
             fans,
         })
+    }
+
+    /// Programs that use the card only for computing (AI engines), not for drawing.
+    pub fn compute_only(&self) -> Option<HashSet<u32>> {
+        let list = |f: FnGetProcesses| -> Option<HashSet<u32>> {
+            let mut buf = [NvmlProcessInfo { pid: 0, used_memory: 0, gpu_instance: 0, compute_instance: 0 }; 512];
+            let mut count = buf.len() as c_uint;
+            let ok = unsafe { f(self.device, &mut count, buf.as_mut_ptr()) } == NVML_SUCCESS;
+            ok.then(|| buf.iter().take(count as usize).map(|p| p.pid).collect())
+        };
+        let (compute, graphics) = (list(self.fn_compute?)?, list(self.fn_graphics?)?);
+        Some(compute.difference(&graphics).copied().collect())
     }
 
     pub fn set_fan_duty(&self, fan_index: u32, percent: u32) -> Result<(), String> {
