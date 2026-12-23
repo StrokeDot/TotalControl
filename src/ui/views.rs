@@ -6,7 +6,9 @@ use crate::core::driver_checker::{self, DriverItem, MSI_SUPPORT_URL, UpdateKind,
 use crate::core::engine::{CoolingMode, preset_cpu_curve, preset_gpu_curve};
 use crate::core::rgb::RgbEffect;
 use crate::core::updater::CURRENT_VERSION;
-use crate::ui::charts::{paint_fan_curve_graph, paint_performance_chart, paint_qr_code};
+use crate::core::hardware::{HardwareSnapshot, TelemetryPoint};
+use crate::ui::charts::{MetricSeries, paint_fan_curve_graph, paint_performance_chart, paint_qr_code};
+use crate::ui::look::fit_text;
 use crate::ui::logo::{
     format_rpm, interactive_ram_preview, neon_color_picker_row, neon_slider, neon_toggle,
     paint_fan_duty_bar, paint_lite_fan_gauge, paint_motherboard_preview, paint_studio_fan, status_pill,
@@ -554,71 +556,116 @@ pub fn render_lighting_page(app: &mut TotalControlApp, ui: &mut Ui, is_motherboa
 }
 
 pub fn render_performance_page(app: &mut TotalControlApp, ui: &mut Ui) {
+    let points = app.history_window(app.chart_window.seconds(), 180);
+    performance_page(ui, &app.snapshot, &points, &mut app.chart_window, &mut app.focused_metric);
+}
+
+/// The graph, four tiles that pick a line in it, and the remaining figures in two lists.
+fn performance_page(ui: &mut Ui, s: &HardwareSnapshot, points: &[(f32, TelemetryPoint)], window: &mut ChartWindow, focused: &mut Option<MetricSeries>) {
     ui.label(RichText::new("Live System Performance").size(22.0).strong());
     ui.add_space(8.0);
-
     card_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Telemetry History").size(15.0).strong());
+            ui.label(RichText::new("Usage over time").size(15.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 for w in ChartWindow::ALL.into_iter().rev() {
-                    if ui.selectable_label(app.chart_window == w, w.label()).clicked() {
-                        app.chart_window = w;
+                    if ui.selectable_label(*window == w, w.label()).clicked() {
+                        *window = w;
                     }
                 }
             });
         });
-        ui.add_space(8.0);
-        let pts = app.history_window(app.chart_window.seconds(), 140);
-        paint_performance_chart(ui, &pts, 240.0, app.chart_window.seconds(), app.focused_metric);
+        ui.add_space(6.0);
+        paint_performance_chart(ui, points, 300.0, window.seconds(), *focused);
     });
-
     ui.add_space(10.0);
-    let s = &app.snapshot;
+
+    let temp = |t: Option<f32>| t.map_or("–".to_string(), |t| format!("{t:.0} °C"));
+    let gb = |mb: Option<f32>| mb.map(|m| format!("{:.1}", m / 1024.0));
+    let vram = match (gb(s.vram_used_mb), gb(s.vram_total_mb)) {
+        (Some(used), Some(total)) => format!("{used} / {total} GB"),
+        _ => "Not available".into(),
+    };
+    let gpu_name = s.gpu_name.as_deref().unwrap_or(&s.identity.gpu_name).replace("NVIDIA GeForce ", "");
+    let tiles = [
+        (MetricSeries::Cpu, Some(s.cpu_usage_pct), temp(s.cpu_temp_c), s.identity.clean_cpu_name()),
+        (MetricSeries::Gpu, s.gpu_usage_pct, temp(s.gpu_temp_c), gpu_name),
+        (MetricSeries::Ram, Some(s.ram_usage_pct), String::new(), format!("{:.1} / {:.1} GB", s.ram_used_gb, s.ram_total_gb)),
+        (MetricSeries::Vram, s.vram_used_mb.map(|_| s.vram_usage_pct()), String::new(), vram),
+    ];
+    ui.columns(4, |cols| {
+        for (ui, (series, pct, side, below)) in cols.iter_mut().zip(tiles) {
+            if usage_tile(ui, series, pct, &side, &below, *focused == Some(series)) {
+                *focused = (*focused != Some(series)).then_some(series);
+            }
+        }
+    });
+    ui.add_space(4.0);
+    ui.label(RichText::new("Click a tile to see only that line. Click it again to see all four.").size(12.0).color(TEXT_MUTED));
+    ui.add_space(8.0);
+
+    let speed = |mb: f32| format!("{mb:.2} MB/s");
     ui.columns(2, |cols| {
-        card_frame().show(&mut cols[0], |ui| {
-            ui.label(RichText::new("Processor & Memory").size(15.0).strong().color(NEON_CYAN));
-            ui.label(format!("CPU: {}", s.identity.cpu_name));
-            ui.label(format!("CPU Usage: {:.1}%", s.cpu_usage_pct));
-            ui.label(format!(
-                "CPU Package Temp: {} ({})",
-                s.cpu_temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "--".into()),
-                s.cpu_temp_source
-            ));
-            ui.label(format!(
-                "Motherboard Temp: {}",
-                s.motherboard_temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "--".into())
-            ));
-            ui.label(format!(
-                "VRM / MOS Temp: {}",
-                s.vrm_temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "--".into())
-            ));
-            ui.label(format!(
-                "Chipset (PCH) Temp: {}",
-                s.pch_temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "--".into())
-            ));
-            ui.label(format!("RAM: {:.2} / {:.2} GB ({:.1}%)", s.ram_used_gb, s.ram_total_gb, s.ram_usage_pct));
-        });
-        card_frame().show(&mut cols[1], |ui| {
-            ui.label(RichText::new("Graphics & Network").size(15.0).strong().color(NEON_PURPLE));
-            ui.label(format!("GPU: {}", s.gpu_name.as_deref().unwrap_or(&s.identity.gpu_name)));
-            ui.label(format!("GPU Usage: {:.1}%", s.gpu_usage_pct.unwrap_or(0.0)));
-            ui.label(format!(
-                "GPU Temp: {}",
-                s.gpu_temp_c.map(|t| format!("{t:.1}°C")).unwrap_or_else(|| "--".into())
-            ));
-            ui.label(format!(
-                "GPU Power: {}",
-                s.gpu_power_w.map(|w| format!("{w:.1} W")).unwrap_or_else(|| "--".into())
-            ));
-            ui.label(format!(
-                "VRAM: {:.0} / {:.0} MB ({:.1}%)",
-                s.vram_used_mb.unwrap_or(0.0),
-                s.vram_total_mb.unwrap_or(0.0),
-                s.vram_usage_pct()
-            ));
-            ui.label(format!("Network: Down {:.2} MB/s · Up {:.2} MB/s", s.net_down_mbs, s.net_up_mbs));
-        });
+        fact_card(&mut cols[0], "Temperatures", &[
+            ("Processor", temp(s.cpu_temp_c)),
+            ("Graphics card", temp(s.gpu_temp_c)),
+            ("Motherboard", temp(s.motherboard_temp_c)),
+            ("Power stages (VRM)", temp(s.vrm_temp_c)),
+            ("Chipset", temp(s.pch_temp_c)),
+        ]);
+        fact_card(&mut cols[1], "Power and network", &[
+            ("Graphics card power", s.gpu_power_w.map_or("–".into(), |w| format!("{w:.0} W"))),
+            ("Download", speed(s.net_down_mbs)),
+            ("Upload", speed(s.net_up_mbs)),
+            ("Processor model", s.identity.clean_cpu_name()),
+            ("Temperature read from", s.cpu_temp_source.clone()),
+        ]);
+    });
+}
+
+/// One big percentage with a bar. Returns true when clicked.
+fn usage_tile(ui: &mut Ui, series: MetricSeries, pct: Option<f32>, side: &str, below: &str, chosen: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 92.0), egui::Sense::click());
+    let p = ui.painter();
+    let edge = if chosen { series.color() } else if resp.hovered() { TEXT_MUTED } else { BORDER_SUBTLE };
+    let fill = if chosen || resp.hovered() { CARD_BG_ALT } else { CARD_BG };
+    p.rect(rect, CornerRadius::same(12), fill, Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
+    let inner = rect.shrink2(vec2(14.0, 11.0));
+    let small = egui::FontId::proportional(12.0);
+    p.rect_filled(egui::Rect::from_min_size(inner.min + vec2(0.0, 1.0), vec2(3.0, 13.0)), CornerRadius::same(1), series.color());
+    p.text(inner.min + vec2(9.0, 8.0), egui::Align2::LEFT_CENTER, series.label(), small.clone(), TEXT_SECONDARY);
+    p.text(egui::pos2(inner.right(), inner.top() + 8.0), egui::Align2::RIGHT_CENTER, side, small.clone(), TEXT_SECONDARY);
+    let value = pct.map_or("–".to_string(), |v| format!("{v:.0}%"));
+    let value = p.text(egui::pos2(inner.left(), inner.top() + 36.0), egui::Align2::LEFT_CENTER, value, egui::FontId::proportional(26.0), TEXT_PRIMARY);
+    let room = inner.right() - value.right() - 10.0;
+    fit_text(p, egui::pos2(inner.right(), inner.top() + 40.0), egui::Align2::RIGHT_CENTER, below, small, TEXT_MUTED, room);
+    let bar = egui::Rect::from_min_max(egui::pos2(inner.left(), inner.bottom() - 6.0), inner.max);
+    p.rect_filled(bar, CornerRadius::same(3), series.color().gamma_multiply(0.18));
+    let share = pct.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
+    if share > 0.0 {
+        let full = egui::Rect::from_min_size(bar.min, vec2((bar.width() * share).max(6.0), bar.height()));
+        p.rect_filled(full, CornerRadius::same(3), series.color());
+    }
+    resp.clicked()
+}
+
+/// Names on the left, values lined up on the right.
+fn fact_card(ui: &mut Ui, title: &str, facts: &[(&str, String)]) {
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.label(RichText::new(title).size(15.0).strong());
+        ui.add_space(4.0);
+        for (i, (name, value)) in facts.iter().enumerate() {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), egui::Sense::hover());
+            let p = ui.painter();
+            if i > 0 {
+                p.hline(rect.x_range(), rect.top(), Stroke::new(1.0_f32, BORDER_SUBTLE.gamma_multiply(0.6)));
+            }
+            let font = egui::FontId::proportional(13.0);
+            let name = p.text(rect.left_center(), egui::Align2::LEFT_CENTER, *name, font.clone(), TEXT_SECONDARY);
+            fit_text(p, rect.right_center(), egui::Align2::RIGHT_CENTER, value, font, TEXT_PRIMARY, rect.right() - name.right() - 12.0);
+        }
     });
 }
 
@@ -1712,4 +1759,67 @@ pub fn render_settings_page(app: &mut TotalControlApp, ui: &mut Ui) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> (HardwareSnapshot, Vec<(f32, TelemetryPoint)>) {
+        let s = HardwareSnapshot {
+            cpu_usage_pct: 31.0,
+            cpu_temp_c: Some(62.0),
+            ram_usage_pct: 70.0,
+            ram_used_gb: 44.6,
+            ram_total_gb: 63.8,
+            gpu_name: Some("NVIDIA GeForce RTX 4070 Ti SUPER".into()),
+            gpu_usage_pct: Some(48.0),
+            gpu_temp_c: Some(55.0),
+            gpu_power_w: Some(141.0),
+            vram_used_mb: Some(7400.0),
+            vram_total_mb: Some(16376.0),
+            ..Default::default()
+        };
+        let points = (0..200).rev().map(|ago| {
+            let t = ago as f32;
+            let point = TelemetryPoint {
+                cpu_pct: 31.0 + 14.0 * (t / 5.0).sin() + if ago % 47 == 9 { 45.0 } else { 0.0 },
+                gpu_pct: 48.0 + 22.0 * (t / 17.0).sin(),
+                ram_pct: 70.0 - t * 0.03,
+                vram_pct: 45.0 - (t / 40.0).floor() * 4.0,
+                cpu_temp_c: 62.0,
+                gpu_temp_c: 55.0,
+            };
+            (t, point)
+        });
+        (s, points.collect())
+    }
+
+    #[test]
+    fn performance_page_draws_with_and_without_data() {
+        let (snapshot, points) = sample();
+        let ctx = egui::Context::default();
+        for (s, p, mut focus) in [(&snapshot, &points[..], None), (&snapshot, &points[..], Some(MetricSeries::Vram)), (&HardwareSnapshot::default(), &[][..], None)] {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| performance_page(ui, s, p, &mut ChartWindow::FiveMin, &mut focus));
+            });
+        }
+    }
+
+    /// `TC_SHOTS=<folder> cargo test live_page_pictures -- --ignored`
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn live_page_pictures() {
+        let folder = std::path::PathBuf::from(std::env::var("TC_SHOTS").unwrap());
+        let (s, points) = sample();
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply_theme(&ctx);
+        let mut textures = Default::default();
+        for (name, mut focus, pointer) in [("live", None, Some(egui::pos2(760.0, 200.0))), ("live-one", Some(MetricSeries::Gpu), None)] {
+            crate::ui::snapshot::save(&ctx, &mut textures, &folder.join(format!("{name}.png")), vec2(1100.0, 740.0), 1.5, pointer, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| performance_page(ui, &s, &points, &mut ChartWindow::FiveMin, &mut focus));
+            });
+        }
+    }
 }

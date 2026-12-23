@@ -2,6 +2,7 @@
 //! chosen one on the right, like Windows' own. The graphs take exactly the room the figures leave.
 
 use crate::core::perf::{self, Disk, ENGINES, Gpu, Net, SECONDS, Snapshot, gib, gib_of, mib, nice_top};
+use crate::ui::charts::fading_area;
 use crate::ui::look::{self, CHART_BG, Look, SELECTED, fit_text, semibold};
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use std::collections::VecDeque;
@@ -116,12 +117,12 @@ fn disk_title(d: &Disk) -> String {
     if d.letters.is_empty() { format!("Disk {}", d.number) } else { format!("Disk {} ({})", d.number, d.letters) }
 }
 
-/// Grid, filled area and line for each series; the newest value is at the right edge.
+/// Quiet frame and grid, then a fading area and a line for each series; the newest value is at the right edge.
 fn paint_chart(p: &Painter, rect: Rect, history: &VecDeque<Snapshot>, series: &[Series], top: f64, rows: usize) {
-    let edge = series.first().map_or(LOOK.line, |s| s.color);
-    p.rect_filled(rect, CornerRadius::ZERO, CHART_BG);
+    let round = CornerRadius::same(if rows > 0 { 6 } else { 4 });
+    p.rect_filled(rect, round, CHART_BG);
     if rows > 0 {
-        let grid = Stroke::new(1.0_f32, Color32::from_rgb(44, 44, 44));
+        let grid = Stroke::new(1.0_f32, Color32::from_rgb(40, 40, 40));
         for i in 1..rows {
             p.hline(rect.x_range(), rect.top() + rect.height() * i as f32 / rows as f32, grid);
         }
@@ -130,57 +131,83 @@ fn paint_chart(p: &Painter, rect: Rect, history: &VecDeque<Snapshot>, series: &[
         }
     }
     let inside = p.with_clip_rect(rect.intersect(p.clip_rect()));
-    let step = rect.width() / (SECONDS - 1) as f32;
-    let first = SECONDS.saturating_sub(history.len());
     for s in series {
         let points: Vec<_> = history
             .iter()
             .enumerate()
-            .filter_map(|(i, snap)| {
-                let share = ((s.read)(snap)? / top.max(1e-9)).clamp(0.0, 1.0) as f32;
-                Some(pos2(rect.left() + step * (first + i) as f32, rect.bottom() - 0.5 - share * (rect.height() - 1.0)))
-            })
+            .filter_map(|(i, snap)| Some(point_at(rect, history.len(), i, (s.read)(snap)?, top)))
             .collect();
-        let mut area = egui::Mesh::default();
-        let fill = s.color.gamma_multiply(0.26);
-        for (i, at) in points.iter().enumerate() {
-            area.colored_vertex(*at, fill);
-            area.colored_vertex(pos2(at.x, rect.bottom()), fill);
-            if i > 0 {
-                let n = i as u32 * 2;
-                area.add_triangle(n - 2, n - 1, n);
-                area.add_triangle(n - 1, n, n + 1);
-            }
-        }
-        inside.add(Shape::mesh(area));
-        inside.add(Shape::line(points, Stroke::new(1.2_f32, s.color)));
+        inside.add(Shape::mesh(fading_area(&points, rect.top(), rect.bottom(), s.color, 0.5)));
+        inside.add(Shape::line(points, Stroke::new(if rows > 0 { 1.8_f32 } else { 1.3 }, s.color)));
     }
-    p.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.0_f32, edge.gamma_multiply(0.75)), StrokeKind::Inside);
+    p.rect_stroke(rect, round, Stroke::new(1.0_f32, Color32::from_rgb(58, 58, 58)), StrokeKind::Inside);
 }
 
-/// A chart with its title above; resting the pointer on it shows the value at that moment.
+/// Where measurement number `i` (oldest first) sits in the graph.
+fn point_at(rect: Rect, count: usize, i: usize, value: f64, top: f64) -> egui::Pos2 {
+    let step = rect.width() / (SECONDS - 1) as f32;
+    let share = (value / top.max(1e-9)).clamp(0.0, 1.0) as f32;
+    pos2(rect.left() + step * (SECONDS.saturating_sub(count) + i) as f32, rect.bottom() - 1.0 - share * (rect.height() - 2.0))
+}
+
+/// A chart with its title and current value above; resting the pointer on it shows the value at that moment.
 fn chart(ui: &mut Ui, at: Rect, history: &VecDeque<Snapshot>, c: &Chart) {
     let font = FontId::proportional(12.0);
     let p = ui.painter();
-    let right = p.text(pos2(at.right(), at.top() + 8.0), Align2::RIGHT_CENTER, &c.right, font.clone(), LOOK.text_soft);
-    fit_text(p, pos2(at.left(), at.top() + 8.0), Align2::LEFT_CENTER, c.title, font, LOOK.text_soft, right.left() - at.left() - 10.0);
-    let area = Rect::from_min_max(pos2(at.left(), at.top() + CAPTION), at.max);
-    let rows = if area.height() > 100.0 { 10 } else { 5 };
-    paint_chart(p, area, history, c.series, c.top, rows);
+    let y = at.top() + 8.0;
+    let mut right = at.right();
+    if let Some(now) = history.back() {
+        for s in c.series.iter().rev() {
+            let Some(v) = (s.read)(now) else { continue };
+            // With two lines, each value says which one it belongs to
+            let text = if c.series.len() > 1 { format!("{} {}", s.name, (c.show)(v)) } else { (c.show)(v) };
+            let r = p.text(pos2(right, y), Align2::RIGHT_CENTER, text, semibold(13.0), LOOK.text);
+            right = r.left() - 7.0;
+            if c.series.len() > 1 {
+                p.rect_filled(Rect::from_center_size(pos2(right, y), vec2(3.0, 11.0)), CornerRadius::same(1), s.color);
+                right -= 16.0;
+            }
+        }
+    }
+    fit_text(p, pos2(at.left(), y), Align2::LEFT_CENTER, c.title, font, LOOK.text_soft, right - at.left() - 10.0);
+
+    // The time line only where there is height to spare
+    let foot = if at.height() > 150.0 { 17.0 } else { 0.0 };
+    let area = Rect::from_min_max(pos2(at.left(), at.top() + CAPTION), pos2(at.right(), at.bottom() - foot));
+    paint_chart(p, area, history, c.series, c.top, 4);
+    let tiny = FontId::proportional(10.5);
+    if area.height() > 40.0 {
+        p.text(area.min + vec2(7.0, 10.0), Align2::LEFT_CENTER, &c.right, tiny.clone(), LOOK.text_faint);
+    }
+    if foot > 0.0 {
+        let y = at.bottom() - 6.0;
+        p.text(pos2(area.left(), y), Align2::LEFT_CENTER, "60 seconds ago", tiny.clone(), LOOK.text_faint);
+        p.text(pos2(area.right(), y), Align2::RIGHT_CENTER, "Now", tiny, LOOK.text_faint);
+    }
 
     let resp = ui.interact(area, ui.id().with(("perf_chart", c.title)), Sense::hover());
     let Some(pointer) = resp.hover_pos() else { return };
     let slot = ((pointer.x - area.left()) / area.width() * (SECONDS - 1) as f32).round() as usize;
-    let Some(snap) = (slot + history.len()).checked_sub(SECONDS).and_then(|i| history.get(i)) else { return };
+    let Some(i) = (slot + history.len()).checked_sub(SECONDS).filter(|i| *i < history.len()) else { return };
+    let snap = &history[i];
     let x = area.left() + area.width() * slot as f32 / (SECONDS - 1) as f32;
     ui.painter().vline(x, area.y_range(), Stroke::new(1.0_f32, LOOK.text_faint));
+    for s in c.series {
+        if let Some(v) = (s.read)(snap) {
+            ui.painter().circle(point_at(area, history.len(), i, v, c.top), 4.5, s.color, Stroke::new(2.0_f32, CHART_BG));
+        }
+    }
     resp.on_hover_ui_at_pointer(|ui| {
         let ago = SECONDS - 1 - slot.min(SECONDS - 1);
-        let when = if ago == 0 { "Now".to_string() } else { format!("{ago} seconds ago") };
+        let when = match ago {
+            0 => "Now".to_string(),
+            1 => "1 second ago".to_string(),
+            _ => format!("{ago} seconds ago"),
+        };
         ui.label(RichText::new(when).size(11.5).color(LOOK.text_faint));
         for s in c.series {
             if let Some(v) = (s.read)(snap) {
-                ui.label(RichText::new(format!("{}: {}", s.name, (c.show)(v))).size(12.5).color(s.color));
+                ui.label(RichText::new(format!("{}: {}", s.name, (c.show)(v))).size(12.5).color(LOOK.text));
             }
         }
     });
@@ -407,7 +434,8 @@ impl PerfPage {
             let text = [g.name.clone(), format!("{:.0}%{memory}{}", g.pct, warm(g.temp))];
             let busy = |s: &Snapshot| s.gpu.as_ref().map(|g| g.pct as f64);
             let series = [line("", &gpu_memory_pct, look::GPU), line("", &busy, look::GPU_BUSY)];
-            self.entry(ui, Part::Gpu, "GPU 0", text, &series, 100.0);
+            self.entry(ui, Part::Gpu, "GPU 0", text, &series, 100.0)
+                .on_hover_text("Purple: how full the card's memory is\nWhite: how busy the card is");
         }
     }
 
@@ -417,13 +445,13 @@ impl PerfPage {
         nice_top(max, least)
     }
 
-    fn entry(&mut self, ui: &mut Ui, part: Part, name: &str, lines: [String; 2], series: &[Series], top: f64) {
+    fn entry(&mut self, ui: &mut Ui, part: Part, name: &str, lines: [String; 2], series: &[Series], top: f64) -> egui::Response {
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width() - 6.0, 64.0), Sense::click());
         if resp.clicked() {
             self.part = part;
         }
         if !ui.is_rect_visible(rect) {
-            return;
+            return resp;
         }
         let p = ui.painter();
         if self.part == part {
@@ -439,6 +467,7 @@ impl PerfPage {
         for (text, y) in lines.iter().zip([34.0, 49.0]) {
             fit_text(p, pos2(x, rect.top() + y), Align2::LEFT_CENTER, text, FontId::proportional(12.0), LOOK.text_soft, width);
         }
+        resp
     }
 
     fn cpu(&self, ui: &mut Ui, view: Vec2, now: &Snapshot) {
@@ -471,7 +500,7 @@ impl PerfPage {
         );
         let at = page(ui, view, "CPU", &d.cpu_name, 130.0, &figures);
         let series = [line("CPU", &|s| Some(s.cpu.pct as f64), look::CPU)];
-        chart(ui, at, &self.history, &Chart { title: "% Utilization over 60 seconds", right: "100%".into(), series: &series, top: 100.0, show: &percent });
+        chart(ui, at, &self.history, &Chart { title: "Utilization", right: "100%".into(), series: &series, top: 100.0, show: &percent });
     }
 
     fn memory(&self, ui: &mut Ui, view: Vec2, now: &Snapshot) {
@@ -493,7 +522,7 @@ impl PerfPage {
         let bar = Rect::from_min_max(pos2(at.left(), at.bottom() - 66.0), at.max);
         let graph = Rect::from_min_max(at.min, pos2(at.right(), bar.top() - GAP));
         let series = [line("In use", &|s| Some(s.memory.used as f64), look::MEMORY)];
-        chart(ui, graph, &self.history, &Chart { title: "Memory usage over 60 seconds", right: gib(m.total), series: &series, top: m.total as f64, show: &size });
+        chart(ui, graph, &self.history, &Chart { title: "Memory in use", right: gib(m.total), series: &series, top: m.total as f64, show: &size });
         memory_bar(ui, bar, m);
     }
 
@@ -521,10 +550,10 @@ impl PerfPage {
         let write = move |s: &Snapshot| disk(s, n).map(|d| d.write);
         let [upper, lower] = stack(at, [0.6, 0.4]);
         let series = [line("Active time", &active, look::DISK)];
-        chart(ui, upper, &self.history, &Chart { title: "Active time over 60 seconds", right: "100%".into(), series: &series, top: 100.0, show: &percent });
+        chart(ui, upper, &self.history, &Chart { title: "Active time", right: "100%".into(), series: &series, top: 100.0, show: &percent });
         let top = self.top(&[&read, &write], 102_400.0);
         let series = [line("Read", &read, look::DISK), line("Write", &write, look::DISK_WRITE)];
-        chart(ui, lower, &self.history, &Chart { title: "Disk transfer rate over 60 seconds", right: speed(top), series: &series, top, show: &speed });
+        chart(ui, lower, &self.history, &Chart { title: "Transfer rate", right: speed(top), series: &series, top, show: &speed });
     }
 
     fn net(&self, ui: &mut Ui, view: Vec2, n: &Net) {
@@ -543,7 +572,7 @@ impl PerfPage {
         let sent = move |s: &Snapshot| net(s, i).map(|n| n.sent);
         let top = self.top(&[&received, &sent], 12_500.0);
         let series = [line("Receive", &received, look::NET), line("Send", &sent, look::NET_SEND)];
-        chart(ui, at, &self.history, &Chart { title: "Throughput over 60 seconds", right: bits(top), series: &series, top, show: &bits });
+        chart(ui, at, &self.history, &Chart { title: "Throughput", right: bits(top), series: &series, top, show: &bits });
     }
 
     fn gpu(&self, ui: &mut Ui, view: Vec2, g: &Gpu, now: &Snapshot) {
@@ -565,7 +594,7 @@ impl PerfPage {
             vec![("Driver version:", now.details.gpu_driver.clone()), ("Driver date:", now.details.gpu_driver_date.clone())],
         );
         let at = page(ui, view, "GPU", &g.name, 330.0, &figures);
-        let [first, second, dedicated_at, shared_at] = stack(at, [1.0, 1.0, 0.62, 0.62]);
+        let [first, second, dedicated_at, shared_at] = stack(at, [1.15, 0.75, 0.8, 0.6]);
         for (row, pair) in [first, second].into_iter().zip([[0, 1], [2, 3]]) {
             let width = (row.width() - GAP) / 2.0;
             for (column, i) in pair.into_iter().enumerate() {
@@ -573,8 +602,7 @@ impl PerfPage {
                 let place = Rect::from_min_size(pos2(left, row.top()), vec2(width, row.height()));
                 let read = move |s: &Snapshot| s.gpu.as_ref().map(|g| g.engines[i] as f64);
                 let series = [line(ENGINES[i], &read, look::GPU)];
-                let right = percent(g.engines[i] as f64);
-                chart(ui, place, &self.history, &Chart { title: ENGINES[i], right, series: &series, top: 100.0, show: &percent });
+                chart(ui, place, &self.history, &Chart { title: ENGINES[i], right: "100%".into(), series: &series, top: 100.0, show: &percent });
             }
         }
         let dedicated = |s: &Snapshot| s.gpu.as_ref().map(|g| g.dedicated as f64);
@@ -612,7 +640,7 @@ fn memory_bar(ui: &mut Ui, at: Rect, m: &perf::Memory) {
             .on_hover_text(format!("{name}: {}\n{help}", gib(bytes)));
         x = right;
     }
-    ui.painter().rect_stroke(bar, CornerRadius::ZERO, edge, StrokeKind::Inside);
+    ui.painter().rect_stroke(bar, CornerRadius::ZERO, Stroke::new(1.0_f32, Color32::from_rgb(58, 58, 58)), StrokeKind::Inside);
 }
 
 #[cfg(test)]

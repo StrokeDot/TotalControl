@@ -24,7 +24,7 @@ pub const NEON_RED: Color32 = Color32::from_rgb(244, 63, 94);
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(241, 245, 255);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(148, 163, 200);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(100, 116, 158);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(124, 139, 178);
 
 pub const NAV_ACTIVE_BG: Color32 = Color32::from_rgb(56, 36, 108);
 pub const TRACK_BG: Color32 = Color32::from_rgb(31, 38, 68);

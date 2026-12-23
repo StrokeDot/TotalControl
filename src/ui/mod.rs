@@ -484,7 +484,7 @@ impl TotalControlApp {
         self.pawnio_ref.clone()
     }
 
-    pub fn history_window(&self, seconds: usize, max_points: usize) -> Vec<TelemetryPoint> {
+    pub fn history_window(&self, seconds: usize, max_points: usize) -> Vec<(f32, TelemetryPoint)> {
         self.hw_history
             .lock()
             .map(|h| h.window(seconds, max_points))

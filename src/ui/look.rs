@@ -25,7 +25,7 @@ impl Look {
         row_hover: Color32::from_rgb(45, 45, 45),
         row_open: Color32::from_rgb(38, 38, 38),
         line: Color32::from_rgb(52, 52, 52),
-        cell_idle: Color32::from_rgb(20, 35, 61),
+        cell_idle: Color32::from_rgb(27, 32, 41),
         cell_full: Color32::from_rgb(12, 84, 178),
         accent: ACCENT,
         text: Color32::from_rgb(255, 255, 255),

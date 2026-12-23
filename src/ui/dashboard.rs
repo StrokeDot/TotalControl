@@ -1360,13 +1360,6 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
                 if ui.add(clear_btn).clicked() {
                     app.focused_metric = None;
                 }
-            } else {
-                for m in MetricSeries::ALL {
-                    let (dr, _) = ui.allocate_exact_size(vec2(8.0, 10.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dr.center(), 3.0, m.color());
-                    ui.label(RichText::new(m.label()).size(10.5).color(TEXT_MUTED));
-                    ui.add_space(4.0);
-                }
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1395,12 +1388,13 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
         let chart_w = (avail - panel_w - gap).max(240.0).floor();
 
         let s = &app.snapshot;
-        let pts = app.history_window(app.chart_window.seconds(), 90);
+        let pts = app.history_window(app.chart_window.seconds(), 150);
         let window_secs = app.chart_window.seconds();
 
         let [cpu_smooth, ram_smooth, gpu_smooth, vram_smooth] = app.perf_smooth;
         let cpu_pct = s.cpu_usage_pct;
-        let gpu_pct = s.gpu_usage_pct.unwrap_or(0.0);
+        // "–" when the card gives no figure: that is not the same as 0%
+        let gpu_text = s.gpu_usage_pct.map_or("–".to_string(), |v| format!("{v:.0}%"));
         let vram_pct = s.vram_usage_pct();
 
         let cpu_model = s.identity.clean_cpu_name();
@@ -1413,14 +1407,13 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
             (None, n) if n > 0 => format!("{n} Threads"),
             _ => "Active".into(),
         };
-        let ram_readout = format!("{:.1} / {:.1} GB", s.ram_used_gb, s.ram_total_gb);
+        let ram_readout = format!("{:.1} / {:.1} GB  ·  {:.0}%", s.ram_used_gb, s.ram_total_gb, s.ram_usage_pct);
         let gpu_model = s
             .gpu_name
             .as_deref()
             .filter(|g| !g.trim().is_empty())
             .unwrap_or(&s.identity.gpu_name)
-            .replace("NVIDIA GeForce ", "RTX ")
-            .replace("RTX RTX ", "RTX ");
+            .replace("NVIDIA GeForce ", "");
         let vram_readout = match (s.vram_used_mb, s.vram_total_mb) {
             (Some(u), Some(t)) if t > 0.0 => format!("{:.1} / {:.1} GB", u / 1024.0, t / 1024.0),
             _ => format!("{vram_pct:.0}%"),
@@ -1513,14 +1506,14 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
                     pos2(row_rect.left(), row_rect.top() + 25.0),
                     egui::Align2::LEFT_CENTER,
                     &cpu_model,
-                    egui::FontId::proportional(10.0),
+                    egui::FontId::proportional(11.0),
                     TEXT_MUTED,
                 );
                 rp.text(
                     pos2(row_rect.right(), row_rect.top() + 25.0),
                     egui::Align2::RIGHT_CENTER,
                     &cpu_meta,
-                    egui::FontId::proportional(10.0),
+                    egui::FontId::proportional(11.0),
                     TEXT_SECONDARY,
                 );
                 let bar_r = egui::Rect::from_min_max(
@@ -1606,7 +1599,7 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
                 rp.text(
                     pos2(gpu_rect.right(), gpu_rect.top() + 8.5),
                     egui::Align2::RIGHT_CENTER,
-                    format!("{gpu_pct:.0}%"),
+                    &gpu_text,
                     egui::FontId::proportional(12.5),
                     if gpu_dimmed { TEXT_MUTED } else { TEXT_PRIMARY },
                 );
@@ -1614,14 +1607,14 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
                     pos2(gpu_rect.left(), gpu_rect.top() + 25.0),
                     egui::Align2::LEFT_CENTER,
                     &gpu_model,
-                    egui::FontId::proportional(10.0),
+                    egui::FontId::proportional(11.0),
                     TEXT_MUTED,
                 );
                 rp.text(
                     pos2(gpu_rect.right(), gpu_rect.top() + 25.0),
                     egui::Align2::RIGHT_CENTER,
                     &vram_readout,
-                    egui::FontId::proportional(10.0),
+                    egui::FontId::proportional(11.0),
                     TEXT_SECONDARY,
                 );
                 let gpu_bar = egui::Rect::from_min_max(
@@ -1650,14 +1643,14 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
                     pos2(vram_rect.left(), vram_rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     "VRAM",
-                    egui::FontId::proportional(9.5),
-                    if vram_dimmed { TEXT_MUTED } else { SERIES_VRAM },
+                    egui::FontId::proportional(10.5),
+                    if vram_dimmed { TEXT_MUTED } else { TEXT_SECONDARY },
                 );
                 vp.text(
                     pos2(vram_rect.right(), vram_rect.center().y),
                     egui::Align2::RIGHT_CENTER,
                     format!("{vram_pct:.0}%"),
-                    egui::FontId::proportional(9.5),
+                    egui::FontId::proportional(10.5),
                     if vram_dimmed { TEXT_MUTED } else { TEXT_SECONDARY },
                 );
                 let vram_bar = egui::Rect::from_min_max(
@@ -1701,7 +1694,7 @@ fn render_live_performance_card(app: &mut TotalControlApp, ui: &mut Ui) {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    RichText::new("Click any tile to focus · Hover chart to inspect")
+                    RichText::new("Click CPU, RAM, GPU or VRAM to see only that line")
                         .size(10.0)
                         .color(TEXT_MUTED),
                 );

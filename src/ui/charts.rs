@@ -7,11 +7,12 @@ use crate::ui::theme::{
 };
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, Vec2, pos2, vec2};
 
-/// Refined, harmonious telemetry series palette (clean contrast without harsh neon mud).
-pub const SERIES_CPU: Color32 = Color32::from_rgb(56, 189, 248);  // Ice cyan-blue
-pub const SERIES_GPU: Color32 = Color32::from_rgb(99, 132, 255);  // Electric indigo-blue
-pub const SERIES_RAM: Color32 = Color32::from_rgb(167, 139, 250); // Architectural violet
-pub const SERIES_VRAM: Color32 = Color32::from_rgb(244, 114, 182); // Refined rose-orchid
+/// Four lines that cross each other: checked to stay apart on the dark background, also for color-blind eyes.
+pub const SERIES_CPU: Color32 = Color32::from_rgb(34, 167, 224); // blue
+pub const SERIES_GPU: Color32 = Color32::from_rgb(224, 133, 31); // orange
+pub const SERIES_RAM: Color32 = Color32::from_rgb(139, 108, 240); // violet
+pub const SERIES_VRAM: Color32 = Color32::from_rgb(31, 169, 122); // green
+const PLOT_BG: Color32 = Color32::from_rgb(10, 14, 28);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetricSeries {
@@ -81,7 +82,8 @@ pub fn smooth_curve_points(raw: &[Pos2], min_y: f32, max_y: f32, subdivisions: u
                     + (-p0.y + p2.y) * t
                     + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
                     + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
-            let y = y_raw.clamp(min_y, max_y);
+            // Never above or below the two real values it connects
+            let y = y_raw.clamp(p1.y.min(p2.y), p1.y.max(p2.y)).clamp(min_y, max_y);
             out.push(pos2(x, y));
         }
     }
@@ -101,246 +103,154 @@ fn format_time_offset(secs_ago: usize) -> String {
     }
 }
 
-/// Pro-grade smooth multi-series telemetry chart with time grid, single-layer gradient clarity,
-/// clickable metric focus support, live endpoint beacons, and interactive hover crosshair tooltip.
+/// Moves labels apart that would overlap, keeping their order. `ys` are wanted centers.
+fn spread_labels(ys: &mut [f32], gap: f32, top: f32, bottom: f32) {
+    let mut order: Vec<usize> = (0..ys.len()).collect();
+    order.sort_by(|a, b| ys[*a].total_cmp(&ys[*b]));
+    let mut least = top;
+    for &i in &order {
+        ys[i] = ys[i].max(least);
+        least = ys[i] + gap;
+    }
+    let mut most = bottom;
+    for &i in order.iter().rev() {
+        ys[i] = ys[i].min(most);
+        most = ys[i] - gap;
+    }
+}
+
+/// Usage over time in percent, newest at the right. Each line is named with its value at its end;
+/// resting the pointer on the graph shows every value at that moment.
+/// `points`: (seconds ago, values), as `TelemetryHistory::window` gives them.
 pub fn paint_performance_chart(
     ui: &mut egui::Ui,
-    points: &[TelemetryPoint],
+    points: &[(f32, TelemetryPoint)],
     height: f32,
     window_secs: usize,
     focused: Option<MetricSeries>,
 ) {
+    const NAMES: f32 = 78.0;
     let width = ui.available_width().max(260.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
     let painter = ui.painter();
-
-    // Recessed dark-glass telemetry surface with subtle top sheen
-    painter.rect_filled(rect, CornerRadius::same(12), Color32::from_rgb(10, 14, 28));
-    let top_glow = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.top() + rect.height() * 0.35));
-    painter.rect_filled(
-        top_glow,
-        CornerRadius::same(12),
-        Color32::from_rgba_unmultiplied(124, 92, 240, 8),
-    );
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(12),
-        Stroke::new(1.0_f32, Color32::from_rgb(30, 38, 66)),
-        egui::StrokeKind::Inside,
-    );
-
+    painter.rect(rect, CornerRadius::same(10), PLOT_BG, Stroke::new(1.0_f32, Color32::from_rgb(30, 38, 66)), egui::StrokeKind::Inside);
     let plot = Rect::from_min_max(
-        pos2(rect.left() + 40.0, rect.top() + 14.0),
-        pos2(rect.right() - 14.0, rect.bottom() - 24.0),
+        pos2(rect.left() + 44.0, rect.top() + 14.0),
+        pos2(rect.right() - NAMES, rect.bottom() - 26.0),
     );
 
-    // Clean horizontal percentage grid lines (0, 25, 50, 75, 100)
+    let font = FontId::proportional(11.0);
     for pct in [0, 25, 50, 75, 100] {
         let y = plot.bottom() - (pct as f32 / 100.0) * plot.height();
-        let line_alpha = if pct == 0 { 52 } else { 22 };
-        painter.line_segment(
-            [pos2(plot.left(), y), pos2(plot.right(), y)],
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, line_alpha)),
-        );
-        painter.text(
-            pos2(plot.left() - 6.0, y),
-            egui::Align2::RIGHT_CENTER,
-            format!("{pct}%"),
-            FontId::proportional(9.5),
-            Color32::from_rgb(112, 124, 154),
-        );
+        let alpha = if pct == 0 { 60 } else { 20 };
+        painter.hline(plot.x_range(), y, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, alpha)));
+        if pct % 50 == 0 || plot.height() > 110.0 {
+            painter.text(pos2(plot.left() - 8.0, y), egui::Align2::RIGHT_CENTER, format!("{pct}%"), font.clone(), TEXT_MUTED);
+        }
     }
-
-    // Subtle vertical time-axis grid & labels
-    let ticks = 4usize;
+    // Whole minutes for 5 and 15 minutes
+    let ticks = if window_secs % 300 == 0 && window_secs < 3600 { 5 } else { 4 };
     for i in 0..=ticks {
         let t = i as f32 / ticks as f32;
-        let x = plot.left() + t * plot.width();
-        if i > 0 && i < ticks {
-            painter.line_segment(
-                [pos2(x, plot.top()), pos2(x, plot.bottom())],
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(148, 163, 184, 14)),
-            );
-        }
-        let secs_ago = ((1.0 - t) * window_secs as f32).round() as usize;
-        let align = if i == 0 {
-            egui::Align2::LEFT_CENTER
-        } else if i == ticks {
-            egui::Align2::RIGHT_CENTER
-        } else {
-            egui::Align2::CENTER_CENTER
+        let ago = ((1.0 - t) * window_secs as f32).round() as usize;
+        let (align, color) = match i {
+            0 => (egui::Align2::LEFT_CENTER, TEXT_MUTED),
+            _ if i == ticks => (egui::Align2::CENTER_CENTER, TEXT_SECONDARY),
+            _ => (egui::Align2::CENTER_CENTER, TEXT_MUTED),
         };
-        painter.text(
-            pos2(x, rect.bottom() - 10.0),
-            align,
-            format_time_offset(secs_ago),
-            FontId::proportional(9.5),
-            if i == ticks { TEXT_SECONDARY } else { Color32::from_rgb(102, 114, 142) },
-        );
+        painter.text(pos2(plot.left() + t * plot.width(), rect.bottom() - 12.0), align, format_time_offset(ago), font.clone(), color);
     }
 
     if points.len() < 2 {
-        painter.text(
-            plot.center(),
-            egui::Align2::CENTER_CENTER,
-            "Collecting live telemetry…",
-            FontId::proportional(12.0),
-            TEXT_MUTED,
-        );
+        painter.text(plot.center(), egui::Align2::CENTER_CENTER, "Measuring...", FontId::proportional(13.0), TEXT_MUTED);
         return;
     }
 
-    let n = points.len();
-    let sample_x = |idx: usize| -> f32 { plot.left() + (idx as f32 / (n - 1) as f32) * plot.width() };
-    let sample_y = |pct: f32| -> f32 { plot.bottom() - (pct.clamp(0.0, 100.0) / 100.0) * plot.height() };
+    // Placed by its real age: with 40 seconds of data, a 5-minute graph is only filled at the right
+    let x_of = |ago: f32| plot.right() - (ago / window_secs.max(1) as f32).clamp(0.0, 1.0) * plot.width();
+    let y_of = |pct: f32| plot.bottom() - (pct.clamp(0.0, 100.0) / 100.0) * plot.height();
+    let shown = |s: MetricSeries| focused.is_none_or(|f| f == s);
 
-    let draw_series = |series: MetricSeries, is_spotlight: bool, is_dimmed: bool, with_area_fill: bool| {
-        let base_col = series.color();
-        let line_col = if is_dimmed {
-            Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 46)
-        } else {
-            base_col
-        };
-
-        let raw: Vec<Pos2> = points
-            .iter()
-            .enumerate()
-            .map(|(i, pt)| pos2(sample_x(i), sample_y(series.extract(pt))))
-            .collect();
+    let mut order = [MetricSeries::Vram, MetricSeries::Ram, MetricSeries::Gpu, MetricSeries::Cpu];
+    order.sort_by_key(|s| focused == Some(*s)); // the chosen one on top
+    for series in order {
+        let color = series.color();
+        let raw: Vec<Pos2> = points.iter().map(|(ago, p)| pos2(x_of(*ago), y_of(series.extract(p)))).collect();
+        let end = raw[raw.len() - 1];
         let smooth = smooth_curve_points(&raw, plot.top(), plot.bottom(), 4);
-
-        // Clean single-layer vertical gradient fill ONLY for the spotlight/primary series (zero muddy overlap!)
-        if with_area_fill && !is_dimmed {
-            let mut mesh = egui::Mesh::default();
-            let top_alpha = if is_spotlight { 68 } else { 32 };
-            let top_col = Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), top_alpha);
-            let bot_col = Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 0);
-            for w in smooth.windows(2) {
-                let base = mesh.vertices.len() as u32;
-                let p0 = w[0];
-                let p1 = w[1];
-                mesh.colored_vertex(p0, top_col);
-                mesh.colored_vertex(p1, top_col);
-                mesh.colored_vertex(pos2(p1.x, plot.bottom()), bot_col);
-                mesh.colored_vertex(pos2(p0.x, plot.bottom()), bot_col);
-                mesh.add_triangle(base, base + 1, base + 2);
-                mesh.add_triangle(base, base + 2, base + 3);
-            }
-            painter.add(Shape::mesh(mesh));
+        if !shown(series) {
+            painter.add(Shape::line(smooth, Stroke::new(1.2_f32, color.gamma_multiply(0.22))));
+            continue;
         }
-
-        // Subtle optical glow only for active spotlight series
-        if is_spotlight {
-            painter.add(Shape::line(
-                smooth.clone(),
-                Stroke::new(5.5_f32, Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 36)),
-            ));
+        // One filled area at most; more of them turn into mud
+        if focused == Some(series) {
+            painter.add(Shape::mesh(fading_area(&smooth, plot.top(), plot.bottom(), color, 0.38)));
         }
+        painter.add(Shape::line(smooth, Stroke::new(2.0_f32, color)));
+        painter.circle(end, 4.0, color, Stroke::new(2.0_f32, PLOT_BG));
+    }
 
-        let stroke_w = if is_spotlight {
-            2.3_f32
-        } else if is_dimmed {
-            1.1_f32
-        } else {
-            1.75_f32
-        };
-        painter.add(Shape::line(smooth, Stroke::new(stroke_w, line_col)));
+    // Names with the current value, at the end of the lines
+    let now = &points[points.len() - 1].1;
+    let named: Vec<MetricSeries> = MetricSeries::ALL.into_iter().filter(|s| shown(*s)).collect();
+    let mut ys: Vec<f32> = named.iter().map(|s| y_of(s.extract(now))).collect();
+    spread_labels(&mut ys, 15.0, plot.top(), plot.bottom());
+    for (s, y) in named.iter().zip(ys) {
+        let x = plot.right() + 11.0;
+        painter.rect_filled(Rect::from_center_size(pos2(x, y), vec2(3.0, 11.0)), CornerRadius::same(1), s.color());
+        painter.text(pos2(x + 6.0, y), egui::Align2::LEFT_CENTER, s.label(), font.clone(), TEXT_SECONDARY);
+        painter.text(pos2(rect.right() - 7.0, y), egui::Align2::RIGHT_CENTER, format!("{:.0}", s.extract(now)), font.clone(), TEXT_PRIMARY);
+    }
 
-        // Live endpoint beacon on the right ("Now") for active series
-        if !is_dimmed {
-            if let Some(&end) = raw.last() {
-                painter.circle_filled(
-                    end,
-                    if is_spotlight { 5.2 } else { 3.8 },
-                    Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 55),
-                );
-                painter.circle_filled(end, if is_spotlight { 2.8 } else { 2.2 }, base_col);
-            }
-        }
+    let Some(pointer) = resp.hover_pos().filter(|p| plot.expand(4.0).contains(*p)) else { return };
+    let nearest = points.iter().min_by(|a, b| (x_of(a.0) - pointer.x).abs().total_cmp(&(x_of(b.0) - pointer.x).abs()));
+    let Some((ago, point)) = nearest else { return };
+    let cx = x_of(*ago);
+    painter.vline(cx, plot.y_range(), Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(203, 213, 225, 95)));
+    for s in MetricSeries::ALL.into_iter().filter(|s| shown(*s)) {
+        painter.circle(pos2(cx, y_of(s.extract(point))), 4.5, s.color(), Stroke::new(2.0_f32, PLOT_BG));
+    }
+    let size = vec2(136.0, 98.0);
+    let left = if cx + 14.0 + size.x < plot.right() { cx + 14.0 } else { (cx - 14.0 - size.x).max(plot.left()) };
+    let tip = Rect::from_min_size(pos2(left, plot.top() + 2.0), size);
+    let edge = Stroke::new(1.0_f32, Color32::from_rgb(56, 68, 108));
+    painter.rect(tip, CornerRadius::same(8), Color32::from_rgba_unmultiplied(16, 22, 42, 245), edge, egui::StrokeKind::Inside);
+    let when = match ago.round() as usize {
+        0 => "Now".to_string(),
+        s if s < 60 => format!("{s} s ago"),
+        s => format!("{} min {:02} s ago", s / 60, s % 60),
     };
-
-    // Paint background/non-spotlight series first, then spotlight series cleanly on top
-    match focused {
-        Some(focus) => {
-            for s in MetricSeries::ALL {
-                if s != focus {
-                    draw_series(s, false, true, false);
-                }
-            }
-            draw_series(focus, true, false, true);
-        }
-        None => {
-            // Crisp readable stack: subtle area tint ONLY under CPU & GPU (RAM/VRAM stay crisp lines!)
-            draw_series(MetricSeries::Ram, false, false, false);
-            draw_series(MetricSeries::Vram, false, false, false);
-            draw_series(MetricSeries::Gpu, false, false, true);
-            draw_series(MetricSeries::Cpu, false, false, true);
+    painter.text(tip.min + vec2(10.0, 13.0), egui::Align2::LEFT_CENTER, when, font.clone(), TEXT_MUTED);
+    for (row, s) in MetricSeries::ALL.into_iter().enumerate() {
+        let y = tip.top() + 32.0 + row as f32 * 16.0;
+        let temp = match s {
+            MetricSeries::Cpu => point.cpu_temp_c,
+            MetricSeries::Gpu => point.gpu_temp_c,
+            _ => 0.0,
+        };
+        painter.rect_filled(Rect::from_center_size(pos2(tip.left() + 12.0, y), vec2(3.0, 11.0)), CornerRadius::same(1), s.color());
+        painter.text(pos2(tip.left() + 19.0, y), egui::Align2::LEFT_CENTER, s.label(), font.clone(), TEXT_SECONDARY);
+        painter.text(pos2(tip.left() + 86.0, y), egui::Align2::RIGHT_CENTER, format!("{:.0}%", s.extract(point)), font.clone(), TEXT_PRIMARY);
+        if temp > 0.0 {
+            painter.text(pos2(tip.right() - 9.0, y), egui::Align2::RIGHT_CENTER, format!("{temp:.0} °C"), font.clone(), TEXT_MUTED);
         }
     }
+}
 
-    // Interactive hover crosshair + glass tooltip showing exact values at hovered timestamp
-    if let Some(hover_pos) = resp.hover_pos() {
-        if plot.contains(hover_pos) {
-            let t = ((hover_pos.x - plot.left()) / plot.width()).clamp(0.0, 1.0);
-            let idx = (t * (n - 1) as f32).round() as usize;
-            let pt = &points[idx.min(n - 1)];
-            let cx = sample_x(idx.min(n - 1));
-
-            painter.line_segment(
-                [pos2(cx, plot.top()), pos2(cx, plot.bottom())],
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(203, 213, 225, 95)),
-            );
-
-            for s in MetricSeries::ALL {
-                let dimmed = focused.is_some_and(|f| f != s);
-                if dimmed {
-                    continue;
-                }
-                let cy = sample_y(s.extract(pt));
-                let col = s.color();
-                painter.circle_filled(pos2(cx, cy), 4.6, Color32::from_rgb(10, 14, 28));
-                painter.circle_filled(pos2(cx, cy), 3.0, col);
-                painter.circle_stroke(pos2(cx, cy), 4.6, Stroke::new(1.2_f32, col));
-            }
-
-            // Floating dark-glass readout pill (auto-flips left when near right edge)
-            let tip_w = 112.0;
-            let tip_h = 68.0;
-            let tip_x = if cx + 12.0 + tip_w < plot.right() {
-                cx + 12.0
-            } else {
-                (cx - 12.0 - tip_w).max(plot.left() + 4.0)
-            };
-            let tip_y = (plot.top() + 4.0).min(plot.bottom() - tip_h - 2.0);
-            let tip_rect = Rect::from_min_size(pos2(tip_x, tip_y), vec2(tip_w, tip_h));
-            painter.rect_filled(tip_rect, CornerRadius::same(8), Color32::from_rgba_unmultiplied(11, 16, 32, 236));
-            painter.rect_stroke(
-                tip_rect,
-                CornerRadius::same(8),
-                Stroke::new(1.0_f32, Color32::from_rgb(56, 68, 108)),
-                egui::StrokeKind::Inside,
-            );
-            for (row, s) in MetricSeries::ALL.iter().enumerate() {
-                let ry = tip_rect.top() + 11.0 + (row as f32) * 14.5;
-                let col = s.color();
-                painter.circle_filled(pos2(tip_rect.left() + 10.0, ry), 2.8, col);
-                painter.text(
-                    pos2(tip_rect.left() + 18.0, ry),
-                    egui::Align2::LEFT_CENTER,
-                    s.label(),
-                    FontId::proportional(10.0),
-                    TEXT_SECONDARY,
-                );
-                painter.text(
-                    pos2(tip_rect.right() - 9.0, ry),
-                    egui::Align2::RIGHT_CENTER,
-                    format!("{:.0}%", s.extract(pt)),
-                    FontId::proportional(10.5),
-                    TEXT_PRIMARY,
-                );
-            }
+/// The area under a line, strongest at the top of the plot and gone at its bottom.
+pub fn fading_area(line: &[Pos2], top: f32, bottom: f32, color: Color32, strength: f32) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    for (i, p) in line.iter().enumerate() {
+        let share = ((bottom - p.y) / (bottom - top).max(1.0)).clamp(0.0, 1.0);
+        mesh.colored_vertex(*p, color.gamma_multiply(strength * (0.35 + 0.65 * share)));
+        mesh.colored_vertex(pos2(p.x, bottom), color.gamma_multiply(strength * 0.12));
+        if i > 0 {
+            let n = i as u32 * 2;
+            mesh.add_triangle(n - 2, n - 1, n);
+            mesh.add_triangle(n - 1, n, n + 1);
         }
     }
+    mesh
 }
 
 /// Interactive fan curve visualizer showing temperature vs duty % and live operating dot.
@@ -481,5 +391,17 @@ mod tests {
         assert_eq!(format_time_offset(0), "Now");
         assert_eq!(format_time_offset(45), "-45s");
         assert_eq!(format_time_offset(300), "-5m");
+    }
+
+    #[test]
+    fn labels_at_the_same_height_are_moved_apart_and_stay_inside() {
+        for wanted in [[50.0, 50.0, 50.0, 50.0], [0.0, 1.0, 99.0, 100.0], [100.0, 98.0, 96.0, 10.0]] {
+            let mut ys = wanted;
+            spread_labels(&mut ys, 15.0, 0.0, 100.0);
+            let mut sorted = ys;
+            sorted.sort_by(f32::total_cmp);
+            assert!(sorted.windows(2).all(|w| w[1] - w[0] >= 14.99), "{ys:?}");
+            assert!(sorted[0] >= 0.0 && sorted[3] <= 100.0, "{ys:?}");
+        }
     }
 }

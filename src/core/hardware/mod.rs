@@ -506,6 +506,8 @@ impl HardwareSnapshot {
 pub struct TelemetryHistory {
     samples: VecDeque<TelemetryPoint>,
     capacity: usize,
+    /// How many were ever added; gives every sample a fixed number.
+    pushed: u64,
 }
 
 impl TelemetryHistory {
@@ -513,6 +515,7 @@ impl TelemetryHistory {
         Self {
             samples: VecDeque::with_capacity(capacity),
             capacity,
+            pushed: 0,
         }
     }
 
@@ -521,26 +524,44 @@ impl TelemetryHistory {
             self.samples.pop_front();
         }
         self.samples.push_back(point);
+        self.pushed += 1;
     }
 
-    /// Return up to `max_points` downsampled evenly across the trailing `window_secs`.
-    pub fn window(&self, window_secs: usize, max_points: usize) -> Vec<TelemetryPoint> {
+    /// The trailing `window_secs` as (seconds ago, values), oldest first, ending with the newest
+    /// sample at 0. Longer windows are averaged in blocks of whole seconds; the blocks stay in place
+    /// while time moves on, so the line slides instead of trembling.
+    pub fn window(&self, window_secs: usize, max_points: usize) -> Vec<(f32, TelemetryPoint)> {
         let len = self.samples.len();
         if len == 0 || max_points == 0 {
             return Vec::new();
         }
         let take = len.min(window_secs.max(1));
-        let start = len - take;
-        if take <= max_points {
-            return self.samples.iter().skip(start).cloned().collect();
+        let block = window_secs.max(1).div_ceil(max_points) as u64;
+        let first = self.pushed - take as u64;
+        let mut out: Vec<(f32, TelemetryPoint)> = Vec::with_capacity(take / block as usize + 2);
+        let mut at = first;
+        while at < self.pushed {
+            let end = ((at / block + 1) * block).min(self.pushed);
+            let part = (at..end).map(|n| &self.samples[len - (self.pushed - n) as usize]);
+            let mean = |of: fn(&TelemetryPoint) -> f32| part.clone().map(of).sum::<f32>() / (end - at) as f32;
+            let middle = (at + end - 1) as f32 / 2.0 - first as f32;
+            out.push((
+                (take - 1) as f32 - middle,
+                TelemetryPoint {
+                    cpu_pct: mean(|p| p.cpu_pct),
+                    gpu_pct: mean(|p| p.gpu_pct),
+                    ram_pct: mean(|p| p.ram_pct),
+                    vram_pct: mean(|p| p.vram_pct),
+                    cpu_temp_c: mean(|p| p.cpu_temp_c),
+                    gpu_temp_c: mean(|p| p.gpu_temp_c),
+                },
+            ));
+            at = end;
         }
-        let step = take as f32 / max_points as f32;
-        (0..max_points)
-            .map(|i| {
-                let idx = start + ((i as f32 * step) as usize).min(take - 1);
-                self.samples[idx].clone()
-            })
-            .collect()
+        if let (Some(last), Some(now)) = (out.last_mut(), self.samples.back()) {
+            *last = (0.0, now.clone());
+        }
+        out
     }
 
     #[cfg(test)]
@@ -920,7 +941,12 @@ mod tests {
         assert_eq!(h.len(), 100);
         let w = h.window(60, 20);
         assert_eq!(w.len(), 20);
-        assert!((w[0].cpu_pct - 90.0).abs() < 1.0);
-        assert!((w[19].cpu_pct - 147.0).abs() < 4.0);
+        assert_eq!((w[0].0, w[0].1.cpu_pct), (58.0, 91.0), "average of 90, 91 and 92");
+        assert_eq!((w[19].0, w[19].1.cpu_pct), (0.0, 149.0), "ends with the newest sample");
+        // Not running for long yet: only as far back as there is data
+        let mut h = TelemetryHistory::new(100);
+        (0..10).for_each(|_| h.push(w[0].1.clone()));
+        let w = h.window(60, 60);
+        assert_eq!((w.len(), w[0].0, w[9].0), (10, 9.0, 0.0));
     }
 }
