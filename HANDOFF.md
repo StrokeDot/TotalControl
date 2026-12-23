@@ -8,7 +8,7 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 ## What the owner wants
 - One fast, good-looking app for cooling, lighting, monitoring, drivers and the phone monitor, plus its own Task Manager. "You have to aim for a very high quality design." Dark, one look everywhere.
 - **"End task should be end task, no matter if you're doing that with task manager or with total control."** (2026-12-23; also reported in F048: it went to the background, then Close app, then Force close.)
-- Better live performance graphs, and a better look in general (2026-12-23). About 0.13.0: "The animation of the graphic is bad", "I didn't like the change". The graph and the bars must **move smoothly**, only while the window is open; closed, it must not use memory or VRAM for it.
+- Better live performance graphs, and a better look in general (2026-12-23). About 0.13.0: "The animation of the graphic is bad", "I didn't like the change". The graph and the bars must **move smoothly**, only while the window is open; closed, it must not use memory or VRAM for it. About 0.13.1: "I like the animation, but I don't like how it's presented visually", "they're just lines". Shown three moving styles, chose A: glow and depth (0.13.2).
 - **Colors must make sense and be the same everywhere**: "Why RAM is yellow up", and another color below. Leave the logos alone.
 - One row per app, with everything it runs inside it; end one piece without closing the rest (F039, F042).
 - Restart an app or Windows Explorer from the right-click menu, and Force close all there (2026-12-23).
@@ -18,7 +18,8 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 - Keep screens simple. No pile of old installers in `dist\` (F051).
 
 ## Current state
-- **NOT PUSHED**: everything after `cb92d56` (0.12.3), up to and including 0.13.1 (`d86542b`) and this handoff. Push only after the owner's OK.
+- **NOT PUSHED**: everything after `cb92d56` (0.12.3), up to and including 0.13.2 and this handoff. Push only after the owner's OK.
+- **0.13.2 is built, not installed yet** (the app was open): `dist\TotalControl-Setup-0.13.2.exe`. The installer cuts the app off, so the owner closes it first. After installing: `icacls` on the exe.
 - **Installed: 0.13.1** in `C:\Program Files\Total Control\` (2026-12-23), not started, not yet tested by the owner.
 - Roll back: with the app closed, copy `dist\TotalControl-0.13.0-installed-backup.exe` (or the 0.12.6 one) over the installed `TotalControl.exe` (as administrator). The 0.12.6 one is the build with HENRY IV's restart menu. Older: `dist\TotalControl-Setup-0.12.6.exe`.
 - 119 tests pass. `target\` 1.4 GB. `AGENTS.md` has an uncommitted rules sync, not from this session.
@@ -26,7 +27,7 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 ## Open: the owner tests or decides
 1. End task: an app that asks something while closing (Opera did) must be gone about 3 seconds later.
 2. End task in Windows' Task Manager on Total Control **or** on its Task Manager window (0.13.1): both must go, also by the clock. [X] on the Task Manager closes only that window; [X] on Total Control hides it. If an icon still stays by the clock, does it vanish when the pointer touches it? (Then it is only Windows' leftover picture.)
-3. Movement of the graph and the bars, and the colors (0.13.1): Dashboard, Performance, and the big graphs in the Task Manager.
+3. The look of the live graph (0.13.2, style A; Dashboard and Performance; the Task Manager graphs still have the old look). Movement is liked. Colors (0.13.1): Dashboard, Performance, and the big graphs in the Task Manager.
 4. Restart app / Restart Windows Explorer / Force close all in the right-click menu (HENRY IV, `9731a98`, `573f83c`, `a652788`).
 5. Quit in the tray closes the Task Manager window too (H051).
 6. VRAM tab (H050). GameVault games switch to full speed (H049); unlocking with any real game (H047).

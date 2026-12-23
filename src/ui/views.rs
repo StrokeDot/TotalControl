@@ -1822,5 +1822,11 @@ mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| performance_page(ui, &s, &points, &mut ChartWindow::OneMin, &mut focus, [31.0, 70.0, 48.0, 45.0], 1.6));
             });
         }
+        // The sizes the Dashboard uses, smallest and usual window
+        for (name, width) in [("dash", 700.0), ("dash-small", 440.0)] {
+            crate::ui::snapshot::save(&ctx, &mut textures, &folder.join(format!("{name}.png")), vec2(width + 16.0, 200.0), 1.5, None, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| paint_performance_chart(ui, &points, 184.0, 60, None, 1.6));
+            });
+        }
     }
 }

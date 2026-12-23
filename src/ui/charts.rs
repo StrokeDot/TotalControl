@@ -5,6 +5,7 @@ use crate::core::hardware::TelemetryPoint;
 use crate::ui::theme::{
     BORDER_SUBTLE, CARD_BG_ALT, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
+use egui::epaint::PathStroke;
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, Vec2, pos2, vec2};
 
 /// One color per part, the same everywhere in the app: the strip at the top of the Dashboard, the
@@ -213,14 +214,16 @@ pub fn paint_performance_chart(
     focused: Option<MetricSeries>,
     behind: f32,
 ) {
-    const NAMES: f32 = 78.0;
     let width = ui.available_width().max(260.0);
+    // Room for large values beside the graph, unless it is a narrow one
+    let roomy = width >= 420.0 && height >= 160.0;
+    let names = if roomy { 116.0 } else { 78.0 };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect(rect, CornerRadius::same(10), PLOT_BG, Stroke::new(1.0_f32, Color32::from_rgb(30, 38, 66)), egui::StrokeKind::Inside);
     let plot = Rect::from_min_max(
         pos2(rect.left() + 44.0, rect.top() + 14.0),
-        pos2(rect.right() - NAMES, rect.bottom() - 26.0),
+        pos2(rect.right() - names, rect.bottom() - 26.0),
     );
 
     let font = FontId::proportional(11.0);
@@ -258,6 +261,8 @@ pub fn paint_performance_chart(
     // The lines slide in at the right edge and out at the left one
     let window = Rect::from_x_y_ranges(plot.x_range(), plot.top() - 2.0..=plot.bottom() + 2.0);
     let inside = painter.with_clip_rect(window.intersect(painter.clip_rect()));
+    // 0 = the graph stands still (Low-GPU mode), so the live end does too
+    let (live, time) = (behind > 0.0, ui.input(|i| i.time));
     let mut ends = [plot.bottom(); 4];
     let mut order = [MetricSeries::Vram, MetricSeries::Ram, MetricSeries::Gpu, MetricSeries::Cpu];
     order.sort_by_key(|s| focused == Some(*s)); // the chosen one on top
@@ -271,26 +276,43 @@ pub fn paint_performance_chart(
             inside.add(Shape::line(smooth, Stroke::new(1.2_f32, color.gamma_multiply(0.22))));
             continue;
         }
-        // One filled area at most; more of them turn into mud
-        if focused == Some(series) {
-            inside.add(Shape::mesh(fading_area(&smooth, plot.top(), plot.bottom(), color, 0.38)));
+        // Faint while all four are shown; stronger ones on top of each other turn into mud
+        let (body, thick) = match series {
+            _ if focused == Some(series) => (0.42, 2.6_f32),
+            MetricSeries::Cpu => (0.26, 2.4_f32),
+            _ => (0.14, 2.4_f32),
+        };
+        inside.add(Shape::mesh(body_under(&smooth, plot.bottom(), color, body)));
+        inside.add(Shape::mesh(glow_along(&smooth, 7.0, color, 0.34)));
+        let (left, wide) = (plot.left(), plot.width().max(1.0));
+        let aging = PathStroke::new_uv(thick, move |_, at| color.gamma_multiply(brightness((at.x - left) / wide)));
+        inside.add(Shape::line(smooth, aging));
+        if live {
+            // A ring leaves the live end every two seconds
+            let t = (time / 2.0).fract() as f32;
+            painter.circle_filled(end, 5.0 + 9.0 * t, color.gamma_multiply(0.3 * (1.0 - t)));
         }
-        inside.add(Shape::line(smooth, Stroke::new(2.0_f32, color)));
-        painter.circle(end, 4.0, color, Stroke::new(2.0_f32, PLOT_BG));
+        painter.circle(end, 4.0, Color32::WHITE, Stroke::new(2.0_f32, color));
     }
 
     // Names with the current value, at the end of the lines
     let now = &points[points.len() - 1].1;
     let named: Vec<MetricSeries> = MetricSeries::ALL.into_iter().filter(|s| shown(*s)).collect();
     let mut ys: Vec<f32> = named.iter().map(|s| ends[*s as usize]).collect();
-    spread_labels(&mut ys, 15.0, plot.top(), plot.bottom());
+    let (gap, edge) = if roomy { (34.0, 9.0) } else { (15.0, 0.0) };
+    spread_labels(&mut ys, gap, plot.top() + edge, plot.bottom() - edge);
     for (s, y) in named.iter().zip(ys) {
-        let x = plot.right() + 11.0;
+        let x = plot.right() + if roomy { 19.0 } else { 11.0 };
         // Names change places softly when two lines cross
         let y = ui.ctx().animate_value_with_time(resp.id.with(s.label()), y, 0.3);
-        painter.rect_filled(Rect::from_center_size(pos2(x, y), vec2(3.0, 11.0)), CornerRadius::same(1), s.color());
-        painter.text(pos2(x + 6.0, y), egui::Align2::LEFT_CENTER, s.label(), font.clone(), TEXT_SECONDARY);
-        painter.text(pos2(rect.right() - 7.0, y), egui::Align2::RIGHT_CENTER, format!("{:.0}", s.extract(now)), font.clone(), TEXT_PRIMARY);
+        let (mark, name, value, text) = if roomy {
+            (22.0, 12.0, 19.0, format!("{:.0}%", s.extract(now)))
+        } else {
+            (11.0, 11.0, 11.0, format!("{:.0}", s.extract(now)))
+        };
+        painter.rect_filled(Rect::from_center_size(pos2(x, y), vec2(3.0, mark)), CornerRadius::same(1), s.color());
+        painter.text(pos2(x + 7.0, y), egui::Align2::LEFT_CENTER, s.label(), FontId::proportional(name), TEXT_SECONDARY);
+        painter.text(pos2(rect.right() - 8.0, y), egui::Align2::RIGHT_CENTER, text, FontId::proportional(value), TEXT_PRIMARY);
     }
 
     let Some(pointer) = resp.hover_pos().filter(|p| plot.expand(4.0).contains(*p)) else { return };
@@ -326,6 +348,49 @@ pub fn paint_performance_chart(
             painter.text(pos2(tip.right() - 9.0, y), egui::Align2::RIGHT_CENTER, format!("{temp:.0} °C"), font.clone(), TEXT_MUTED);
         }
     }
+}
+
+/// How bright a line is along the graph: 0 = oldest, 1 = now.
+fn brightness(share: f32) -> f32 {
+    0.35 + 0.65 * (share / 0.7).clamp(0.0, 1.0)
+}
+
+/// Color under a line, strongest at its highest point and gone at the bottom.
+fn body_under(line: &[Pos2], bottom: f32, color: Color32, strength: f32) -> egui::Mesh {
+    let top = line.iter().fold(bottom, |top, p| top.min(p.y));
+    let mut mesh = egui::Mesh::default();
+    for (i, p) in line.iter().enumerate() {
+        let share = ((bottom - p.y) / (bottom - top).max(1.0)).clamp(0.0, 1.0);
+        mesh.colored_vertex(*p, color.gamma_multiply(strength * share));
+        mesh.colored_vertex(pos2(p.x, bottom), Color32::TRANSPARENT);
+        if i > 0 {
+            let n = i as u32 * 2;
+            mesh.add_triangle(n - 2, n - 1, n);
+            mesh.add_triangle(n - 1, n, n + 1);
+        }
+    }
+    mesh
+}
+
+/// A soft glow on both sides of a line. One mesh, much cheaper than several wide lines.
+fn glow_along(line: &[Pos2], reach: f32, color: Color32, strength: f32) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    let core = color.gamma_multiply(strength);
+    for (i, p) in line.iter().enumerate() {
+        let (before, after) = (line[i.saturating_sub(1)], line[(i + 1).min(line.len() - 1)]);
+        let side = (after - before).normalized().rot90() * reach;
+        mesh.colored_vertex(*p + side, Color32::TRANSPARENT);
+        mesh.colored_vertex(*p, core);
+        mesh.colored_vertex(*p - side, Color32::TRANSPARENT);
+        if i > 0 {
+            let n = i as u32 * 3;
+            for k in [0, 1] {
+                mesh.add_triangle(n - 3 + k, n - 2 + k, n + k);
+                mesh.add_triangle(n - 2 + k, n + k, n + 1 + k);
+            }
+        }
+    }
+    mesh
 }
 
 /// The area under a line, strongest at the top of the plot and gone at its bottom.
