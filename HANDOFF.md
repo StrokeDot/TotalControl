@@ -19,9 +19,9 @@ Older versions: git log -p -- HANDOFF.md. Before that: the handoffs folder (H = 
 - Keep screens simple. No pile of old installers in `dist\` (F051).
 
 ## Current state
-- **NOT PUSHED**: `bea03c0` (0.13.6, built, not installed), `05459a5` and this note. Pushed 2026-12-24 by HENRY II on the owner's OK: everything up to `5200cc0` (0.13.5, installed), GitHub `main` (public repo). No release.
-- **Installed: 0.13.5** in `C:\Program Files\Total Control\` (2026-12-23), in use. **Built, not installed: `dist\TotalControl-Setup-0.13.6.exe`** (Total Control was running).
-- Roll back: with the app closed, copy `dist\TotalControl-0.13.4-installed-backup.exe` (or the 0.13.3, 0.13.2, 0.13.1, 0.13.0 or 0.12.6 one) over the installed `TotalControl.exe` (as administrator). The 0.12.6 one is the build with HENRY IV's restart menu. Older: `dist\TotalControl-Setup-0.12.6.exe`.
+- Pushed 2026-12-24 by HENRY II on the owner's OK: everything up to 0.13.6 (`bea03c0`) and this note, GitHub `main` (public repo). No release.
+- **Installed: 0.13.6** in `C:\Program Files\Total Control\` (2026-12-24, at the owner's request), same file as the build, only administrators can change it. Not started by an AI; the owner has not tried it yet.
+- Roll back: with the app closed, copy `dist\TotalControl-0.13.5-installed-backup.exe` (or the 0.13.4, 0.13.3, 0.13.2, 0.13.1, 0.13.0 or 0.12.6 one) over the installed `TotalControl.exe` (as administrator). The 0.12.6 one is the build with HENRY IV's restart menu. Older: `dist\TotalControl-Setup-0.12.6.exe`.
 - 125 tests pass. `target\` 1.4 GB. `AGENTS.md` has an uncommitted rules sync, not from this session.
 
 ## Open: the owner tests or decides
